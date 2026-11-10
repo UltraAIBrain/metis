@@ -150,7 +150,7 @@ metis/
 **运行时**：无（全部逻辑走本地代码 + 原生 `fetch`）。
 
 **开发/构建**：`electron` `electron-vite` `electron-builder` `vite` `@vitejs/plugin-react` `react` `react-dom` `typescript` `@types/*` `tsx`。
-另外 `postject` 只在 `npm run dist:cli`（打终端版单文件 exe）时需要，按需 `npm i -D postject`，不进默认依赖。
+`postject` 作为 devDependency 引入，仅 `npm run dist:cli`（打终端版单文件 exe）用到。
 
 ## 6. 运行 / 构建 / 打包
 
@@ -179,7 +179,7 @@ npm run dist:cli   # 终端版单文件 exe（release-cli/metis.exe，Node SEA�
 | 方式 | 命令 | 产物 | 要求 |
 | --- | --- | --- | --- |
 | 全局命令（推荐自用） | `npm link` | `metis` / `metis.cmd` / `metis.ps1` shim | 本机有 Node ≥ 20；改完源码 `npm run build` 即生效 |
-| 独立 exe（分发用） | `npm i -D postject && npm run dist:cli` | `release-cli/metis.exe`，约 90MB | 无需目标机装 Node |
+| 独立 exe（分发用） | `npm run dist:cli` | `release-cli/metis.exe`，约 90MB | 无需目标机装 Node |
 
 `dist:cli` 用 esbuild 把 `src/cli/index.ts` 重新打成**单文件** CJS（electron-vite 的产物会把
 共享模块拆进 `out/main/chunks/`，SEA 只收一个文件），再经 `--experimental-sea-config` 生成
@@ -198,6 +198,11 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 > 打包注意：某个 `release*/win-unpacked` 目录一旦被启动过，Windows 上它的 `app.asar`
 > 可能被索引/杀软长期占用，导致再次打包时报 `cannot access the file`。
 > 重启机器后删掉旧的 `release*` 目录再打包即可。
+>
+> 若**确认没有运行中的实例**、`app.asar` 仍报「正由另一进程使用」（安全软件扫 `.asar` 时就是这样，
+> 连刚打出来的那份也会被锁），换一个输出目录即可绕开旧目录：
+> `npx electron-builder --win nsis -c.directories.output=release-next`，再把
+> `release-next/*.exe` 覆盖回 `release/`。旧目录等重启后再清。
 
 ## 7. 配置
 
