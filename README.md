@@ -57,6 +57,7 @@ metis/
 ├── tsconfig.web.json            # 渲染进程
 ├── scripts/smoke.ts             # 端到端冒烟测试（含假模型服务）
 ├── scripts/electron-smoke-main.cjs  # 真实 Electron 启动：窗口 / 沙箱 / preload / IPC
+├── scripts/ui-e2e-main.cjs      # 真应用 UI 端到端：真主进程 + 假模型 + 真点击
 ├── scripts/make-icon.cjs        # 由 icon.svg 渲染 png / 多尺寸 ico
 ├── build/                       # 打包资源：icon.svg / icon.png / icon.ico
 └── src/
@@ -161,9 +162,10 @@ npm run metis         # 终端版（纯 Node REPL，与桌面版共用全部核�
 npm run dev        # 开发模式（渲染层 HMR）
 npm run build      # 编译到 out/
 npm start          # 以生产产物启动（本地预览）
-npm run verify     # 一键验证：typecheck → build → smoke → smoke:electron
+npm run verify     # 一键验证：typecheck → build → smoke → smoke:electron → smoke:ui
 npm run smoke      # 端到端冒烟测试（主进程领域逻辑，无需真实 API Key）
 npm run smoke:electron  # 真实 Electron 启动：窗口 + 沙箱 + preload + IPC
+npm run smoke:ui   # 真应用 UI 端到端：真主进程 + 假模型服务 + 真点击（需先 build）
 npm run typecheck  # 主进程 + 渲染进程类型检查
 npm run icon       # 由 build/icon.svg 重新生成 png / ico / 尺寸检视表
 
@@ -553,6 +555,11 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 基础 IPC（bootstrap / 建会话 / 列表），以及注入夹具会话后的 **UI 断言**——侧栏右键菜单
 （重命名 / 资源管理器 / 置顶 / 删除四项齐全）与 Markdown 渲染结构（标题 / 列表含嵌套缩进 /
 引用 / 表格 / 代码块 / 分隔线 / 粗斜删 / 链接 / snake_case 完好）。
+
+`npm run smoke:ui` 再进一步：**不桩任何东西**——起真主进程 + 假模型服务（临时 `METIS_HOME`，
+不碰真实会话），用真实 DOM 点击走完整链路：起始页新建 → 草稿不写侧栏 → 发送 → 流式文本 →
+工具卡片 → JSONL 落盘 → 运行中追加消息进排队并被注入 → 失败块 →「重试这一步」→ 上下文压缩切摘要分支。
+三层分工：`smoke` 证逻辑、`smoke:electron` 证挂载与 IPC、`smoke:ui` 证「人点下去真的能用」。
 
 ## 11. 已知限制
 
