@@ -188,6 +188,7 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
   let server: Server | null = null
   let timer: NodeJS.Timeout | null = null
   let settled = false
+  let failLogin: ((err: Error) => void) | null = null
 
   const cleanup = (): void => {
     if (timer) clearTimeout(timer)
@@ -203,6 +204,7 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
       cleanup()
       reject(err)
     }
+    failLogin = fail
 
     server = createServer((req, res) => {
       const u = new URL(req.url ?? '/', `http://localhost:${port}`)
@@ -213,11 +215,17 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
       const code = u.searchParams.get('code')
       const errParam = u.searchParams.get('error')
       const backState = u.searchParams.get('state')
+      // 先验 state 再处理 error/code：跨站请求不能靠伪造 error 中止一次有效登录。
+      if (backState !== state) {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('登录 state 不匹配，本次请求已忽略。')
+        return
+      }
       // 先给浏览器回话，再处理结果，用户不用等服务端
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
       res.end(
         '<html><body style="font-family:system-ui;padding:40px;text-align:center">' +
-          (code && backState === state
+          (code
             ? '<h2>登录成功</h2><p>可以回到 Metis 继续使用。</p>'
             : '<h2>登录未完成</h2><p>请回到应用重试。</p>') +
           '</body></html>'
@@ -228,10 +236,6 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
       }
       if (!code) {
         fail(new Error('回调缺少授权码'))
-        return
-      }
-      if (backState !== state) {
-        fail(new Error('回调 state 不匹配（可能不是本次登录发起的请求）'))
         return
       }
       exchangeCode(code, verifier, opts)
@@ -262,9 +266,11 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
   return {
     promise,
     cancel: (reason) => {
-      /* promise 无法外部 reject，这里只负责关服务；调用方对 promise 的 await 会随超时/异常结束 */
+      const message = reason ?? '用户取消登录'
+      logger.info('oauth.login_cancelled', { reason: message })
+      // 只 cleanup 不 reject 会让调用方继续挂到超时；取消必须让 promise 立即失败。
+      failLogin?.(new Error(message))
       cleanup()
-      logger.info('oauth.login_cancelled', { reason: reason ?? 'user' })
     }
   }
 }
@@ -281,6 +287,8 @@ export function hasOAuth(profile: StoredProfile): boolean {
  * 其余走 API Key / 环境变量。runner 每次构造 provider 前调用。
  * opts 只用于测试注入假端点，生产调用不传。
  */
+const refreshFlights = new Map<string, Promise<OAuthTokens>>()
+
 export async function resolveBearer(
   config: ConfigStore,
   profile: StoredProfile,
@@ -293,9 +301,27 @@ export async function resolveBearer(
       // 过期（或快过期）才刷新：提前 60s，避免临界请求带着将失效的 token
       if (!tokens.accessToken || (tokens.expiresAt ?? 0) - 60_000 < Date.now()) {
         try {
-          tokens = await refreshTokens(tokens.refreshToken, opts)
-          config.setOAuth(profile.id, tokens)
-          logger.info('oauth.token_refreshed', { profile: profile.id, account: tokens.account })
+          let flight = refreshFlights.get(profile.id)
+          if (!flight) {
+            const expectedRefresh = stored.refreshToken
+            flight = (async (): Promise<OAuthTokens> => {
+              const refreshed = await refreshTokens(expectedRefresh, opts)
+              // 刷新期间用户可能已 logout 或重新登录：旧响应不得把凭据写回去。
+              // 另一进程若已完成轮换，直接采用它写入的新 token。
+              const current = config.oauthFor(profile.id)
+              if (!current) throw new Error('登录状态已改变，已丢弃过期的刷新结果')
+              if (current.refreshToken !== expectedRefresh) return current
+              config.setOAuth(profile.id, refreshed)
+              logger.info('oauth.token_refreshed', { profile: profile.id, account: refreshed.account })
+              return refreshed
+            })()
+            refreshFlights.set(profile.id, flight)
+            const cleanup = (): void => {
+              if (refreshFlights.get(profile.id) === flight) refreshFlights.delete(profile.id)
+            }
+            void flight.then(cleanup, cleanup)
+          }
+          tokens = await flight
         } catch (err) {
           logger.warn('oauth.refresh_failed', { profile: profile.id, message: (err as Error).message })
           throw new Error(

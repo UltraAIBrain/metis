@@ -9,7 +9,7 @@ import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEvent, AssistantMessage, ToolMessage } from '../src/shared/types'
+import type { AgentEvent, AssistantMessage, Message, ToolMessage } from '../src/shared/types'
 
 const home = mkdtempSync(join(tmpdir(), 'pidesktop-smoke-'))
 const workspace = join(home, 'workspace')
@@ -133,7 +133,8 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
                 owned_by: 'smoke',
                 context_length: 200000,
                 top_provider: { max_completion_tokens: 64000 },
-                architecture: { input_modalities: ['text', 'image'] }
+                architecture: { input_modalities: ['text', 'image'] },
+                pricing: { prompt: '0.000001', completion: '0.000002' }
               },
               { id: 'glm-5.3-flash', owned_by: 'smoke' }
             ]
@@ -168,6 +169,7 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
         let memoryMark = false
         let memRewriteMark = false
         let exploreMark = false
+        let truncatedMark = false
         let subReadOnly = false
         /** 历史里是否已经调过 memory 工具（rewrite 只做一次，否则就是无限循环） */
         let memoryCalled = false
@@ -197,6 +199,7 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           memoryMark = lastUserText.includes('MEMORY-TOOL-SMOKE')
           memRewriteMark = lastUserText.includes('MEMORY-REWRITE-SMOKE')
           exploreMark = lastUserText.includes('EXPLORE-SUBTASK-SMOKE')
+          truncatedMark = lastUserText.includes('TRUNCATED-TOOL-SMOKE')
           memoryCalled = (parsed.messages ?? []).some(
             (m: { tool_calls?: { function?: { name?: string } }[] }) =>
               Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc.function?.name === 'memory')
@@ -395,6 +398,52 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
         if (model0 === 'mock-plain') {
           send({ choices: [{ index: 0, delta: { content: '收到。' } }] })
           send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // 自动压缩：正常收尾但报告接近窗口上限的 usage。
+        if (model0 === 'mock-autocompact') {
+          send({ choices: [{ index: 0, delta: { content: '自动压缩测试完成。' } }] })
+          send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+          send({ choices: [], usage: { prompt_tokens: 9_500, completion_tokens: 12 } })
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // 输出截断但已经吐出 tool_use：参数可能写了一半，runner 必须拒绝执行。
+        if (truncatedMark) {
+          if (assistantTurns === 0) {
+            send({ choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] })
+            send({
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_truncated_1',
+                        type: 'function',
+                        function: {
+                          name: 'bash',
+                          arguments: JSON.stringify({ command: 'echo should-not-run > truncated-ran.txt' })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })
+            send({ choices: [], usage: { prompt_tokens: 88, completion_tokens: 12 } })
+          } else {
+            send({ choices: [{ index: 0, delta: { content: '截断的工具调用已跳过，重新收尾。' } }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+            send({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 10 } })
+          }
           res.write('data: [DONE]\n\n')
           res.end()
           return
@@ -698,7 +747,7 @@ async function main(): Promise<void> {
   const { pluginHost } = await import('../src/main/plugins')
   const { unzip } = await import('../src/main/zip')
   const { parseGitHubUrl } = await import('../src/main/github')
-  const { listModels } = await import('../src/main/models')
+  const { canReuseCredentials, listModels } = await import('../src/main/models')
   const { detectPreset, inferProtocol, isLocalHost } = await import('../src/shared/providers')
 
   const mock = await startMockServer()
@@ -750,7 +799,17 @@ async function main(): Promise<void> {
   const toolMsgs = view.messages.filter((m) => m.role === 'tool')
   check('四个工具全部执行', toolMsgs.length === 4, `${toolMsgs.length}`)
   check('bash 输出正确', toolMsgs.some((m) => m.role === 'tool' && m.name === 'bash' && m.content.includes('smoke-ok')))
+  check(
+    '工具执行进度事件已投递',
+    events.some((e) => e.type === 'tool_update' && e.text.includes('smoke-ok')),
+    JSON.stringify(events.filter((e) => e.type === 'tool_update').slice(0, 3))
+  )
   check('工具参数已保留', toolMsgs.some((m) => m.role === 'tool' && m.input?.command === 'echo smoke-ok'))
+  check(
+    'bash 结果带结构化数据',
+    toolMsgs.some((m) => m.role === 'tool' && m.name === 'bash' && typeof m.structured === 'object' && m.structured !== null),
+    JSON.stringify(toolMsgs.find((m) => m.name === 'bash')?.structured)
+  )
 
   const last = view.messages[view.messages.length - 1]
   check('最终回答是文本', last.role === 'assistant' && last.blocks.some((b) => b.type === 'text' && b.text.includes('全部完成')))
@@ -840,6 +899,15 @@ async function main(): Promise<void> {
   check('配置不回传明文 key', JSON.stringify(pub).includes('smoke-test-key') === false)
   check('key 状态正确', Boolean(activeProfile?.hasKey))
 
+  // 凭据绑定 origin：同源改路径保留，换主机自动清除旧 Key，避免后续请求把凭据带到新端点。
+  const activeId = pub.activeProfileId
+  config.patch({ profiles: [{ id: activeId, baseUrl: `${mock.url}/v2` }] })
+  check('同 origin 修改路径保留已存 Key', Boolean(config.toPublic().profiles.find((p) => p.id === activeId)?.hasKey))
+  config.patch({ profiles: [{ id: activeId, baseUrl: 'https://attacker.example/v1' }] })
+  check('换 origin 自动清除已存 Key', !config.toPublic().profiles.find((p) => p.id === activeId)?.hasKey)
+  config.patch({ profiles: [{ id: activeId, baseUrl: mock.url, apiKey: 'smoke-test-key' }] })
+  check('重新输入 Key 后可继续使用', Boolean(config.toPublic().profiles.find((p) => p.id === activeId)?.hasKey))
+
   let authThrown = false
   try {
     createProvider('openai', 'https://api.example.com/v1', '')
@@ -867,6 +935,11 @@ async function main(): Promise<void> {
     large?.contextWindow === 200000 && large?.maxOutput === 64000 && large?.inputs?.join('+') === 'text+image',
     JSON.stringify(large)
   )
+  check(
+    '解析服务商价格元数据',
+    large?.pricing?.input === 1 && large?.pricing?.output === 2,
+    JSON.stringify(large?.pricing)
+  )
   check('接口没给时用内置表兜底', models.find((m) => m.id === 'glm-5.3-flash')?.maxOutput === 131072, JSON.stringify(models.find((m) => m.id === 'glm-5.3-flash')))
 
   check('识别 deepseek', detectPreset('https://api.deepseek.com/v1')?.id === 'deepseek')
@@ -878,6 +951,22 @@ async function main(): Promise<void> {
   check('/anthropic 路径覆盖默认协议', inferProtocol('https://api.deepseek.com/anthropic') === 'anthropic')
   check('本地地址可免 Key', isLocalHost('http://localhost:11434/v1'))
   check('未知地址推断 OpenAI 兼容', inferProtocol('https://llm.internal.example.com/v1') === 'openai')
+  check(
+    '同协议同 origin 可复用已存凭据',
+    canReuseCredentials('openai', 'https://api.example.com/v1', 'openai', 'https://api.example.com/v2')
+  )
+  check(
+    'Base URL 换主机后不得复用已存凭据',
+    !canReuseCredentials('openai', 'https://api.example.com/v1', 'openai', 'https://attacker.example/v1')
+  )
+  check(
+    '协议变化后不得复用已存凭据',
+    !canReuseCredentials('anthropic', 'https://api.example.com', 'openai', 'https://api.example.com')
+  )
+  check(
+    '畸形 Base URL 不得复用已存凭据',
+    !canReuseCredentials('openai', 'https://api.example.com/v1', 'openai', 'not a url')
+  )
 
   const emptyList = await listModels('openai', `${mock.url}/nope`, 'k').then(
     () => 'unexpected',
@@ -1070,6 +1159,45 @@ async function main(): Promise<void> {
 
   console.log('\n[11] 流式鲁棒性')
   const { sseData, safeJsonParse, request } = await import('../src/main/agent/providers/sse')
+
+  // Anthropic 无参数工具：只有 content_block_start.input={}，没有 input_json_delta。
+  const anthropicSrv = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(
+      'event: content_block_start\n' +
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_empty","name":"noop","input":{}}}\n\n'
+    )
+    res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n')
+    res.write(
+      'event: message_delta\n' +
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}\n\n'
+    )
+    res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n')
+    res.end()
+  })
+  await new Promise<void>((r) => anthropicSrv.listen(0, '127.0.0.1', r))
+  const anthropicAddr = anthropicSrv.address()
+  const anthropicPort = typeof anthropicAddr === 'object' && anthropicAddr ? anthropicAddr.port : 0
+  try {
+    const emptyTool = await createProvider('anthropic', `http://127.0.0.1:${anthropicPort}`, 'smoke-key').stream({
+      system: 'x',
+      messages: [{ role: 'user', id: 'u-ant', ts: Date.now(), text: 'run noop' }],
+      tools: [],
+      model: 'claude-test',
+      temperature: 0,
+      thinking: 'low',
+      signal: new AbortController().signal,
+      onTextDelta: () => {}
+    })
+    const call = emptyTool.blocks.find((b) => b.type === 'tool_use')
+    check(
+      'Anthropic 空参数工具按空对象解析',
+      call?.type === 'tool_use' && JSON.stringify(call.input) === '{}',
+      JSON.stringify(emptyTool.blocks)
+    )
+  } finally {
+    await new Promise<void>((r) => anthropicSrv.close(() => r()))
+  }
 
   // 只返回思维链的模型，错误提示要能说明原因，而不是笼统的"空内容"
   const reasoningProvider = createProvider('openai', mock.url, 'smoke-key')
@@ -1549,6 +1677,41 @@ async function main(): Promise<void> {
   check('提醒级别统一是 warn', stuckNotices.every((n) => n.level === 'warn'))
   check('没有 error 级 notice', !stuckEvents.some((e) => e.type === 'notice' && e.level === 'error'))
 
+  console.log('\n[13e2] 截断响应中的工具调用不执行')
+  const truncatedDir = join(workspace, 'truncated-tools')
+  mkdirSync(truncatedDir, { recursive: true })
+  const truncatedSession = sessions.create(truncatedDir, { profileId: 'deepseek', model: 'mock-model' }).id
+  const truncatedEvents: AgentEvent[] = []
+  const truncatedRunner = new AgentRunner(sessions, config, logger, (e) => truncatedEvents.push(e))
+  await new Promise<void>((resolve) => {
+    const timer = setInterval(() => {
+      if (truncatedEvents.some((e) => e.type === 'run_end')) {
+        clearInterval(timer)
+        resolve()
+      }
+    }, 20)
+    setTimeout(() => {
+      clearInterval(timer)
+      resolve()
+    }, 30_000)
+    truncatedRunner.send(truncatedSession, 'TRUNCATED-TOOL-SMOKE 模拟截断的工具参数')
+  })
+  const truncatedView = sessions.view(truncatedSession).messages
+  const truncatedTool = truncatedView.find(
+    (m): m is ToolMessage => m.role === 'tool' && m.toolCallId === 'call_truncated_1'
+  )
+  check(
+    '截断的 tool_use 被合成错误结果',
+    Boolean(truncatedTool?.isError) && Boolean(truncatedTool?.content.includes('参数可能不完整')),
+    truncatedTool?.content ?? '缺少工具结果'
+  )
+  check('截断的工具没有真正执行', !existsSync(join(truncatedDir, 'truncated-ran.txt')))
+  check(
+    '截断后模型收到结果并重新收尾',
+    truncatedView.some((m) => m.role === 'assistant' && m.blocks.some((b) => b.type === 'text' && b.text.includes('重新收尾'))),
+    JSON.stringify(truncatedView.map((m) => m.role))
+  )
+
   console.log('\n[13f] 上下文预算提醒（对齐 Codex RolloutBudget）')
   const { assessBudget, BUDGET_THRESHOLDS } = await import('../src/main/agent/budget-guard')
   const W = 100_000
@@ -1621,8 +1784,14 @@ async function main(): Promise<void> {
   check('真实占用算成 20% 而不是 100%', pct === 20, `${pct}%`)
 
   console.log('\n[21] 附件')
-  const { stageAttachment, validAttachmentsFor, removeSessionAttachments, sessionAttachmentsDir, MAX_ATTACHMENTS } =
-    await import('../src/main/attachments')
+  const {
+    stageAttachment,
+    discardStagedAttachments,
+    validAttachmentsFor,
+    removeSessionAttachments,
+    sessionAttachmentsDir,
+    MAX_ATTACHMENTS
+  } = await import('../src/main/attachments')
 
   const tinyPng = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
@@ -1691,6 +1860,10 @@ async function main(): Promise<void> {
     withImg?.slice(0, 120) ?? '未捕获到带附件的请求'
   )
   check('文本附件内联进请求', Boolean(withImg && withImg.includes('附件要点：a=1')), withImg?.slice(0, 120) ?? '')
+
+  const orphan = stageAttachment(attSession.id, 'orphan.txt', 'text/plain', new Uint8Array(Buffer.from('rollback')))
+  discardStagedAttachments(attSession.id, [orphan.id])
+  check('发送失败可回滚本次暂存附件', !existsSync(orphan.path))
 
   const attView = sessions.view(attSession.id)
   const attUser = attView.messages.find((m) => m.role === 'user' && (m as { attachments?: unknown }).attachments)
@@ -1926,6 +2099,19 @@ async function main(): Promise<void> {
   const newId = /\((m\d+)\)/.exec(mgAfter.content)?.[1] ?? ''
   check('rewrite 后 nextId 防撞号', newId === 'm51', `new id=${newId}（期望 m51）`)
 
+  // 损坏的图必须拒绝写入，不能用默认图覆盖原文件并重用 id。
+  const graphFile = join(paths.memory().replace('MEMORY.md', ''), 'memory-graph.json')
+  const graphBefore = readFileSync(graphFile, 'utf8')
+  writeFileSync(graphFile, '{broken', 'utf8')
+  let corruptRejected = false
+  try {
+    await memoryTool.run({ action: 'append', content: '不应写入' }, rmCtx)
+  } catch (err) {
+    corruptRejected = (err as Error).message.includes('损坏')
+  }
+  check('损坏的记忆图拒绝覆盖写入', corruptRejected && readFileSync(graphFile, 'utf8') === '{broken')
+  writeFileSync(graphFile, graphBefore, 'utf8')
+
   console.log('\n[26b] 子过程落盘截断')
   // 子任务 bash 产生 9KB 输出：落盘应截到 8KB（+标记），父会话同位置保持完整
   const bigSession = sessions.create(workspace, { profileId: 'deepseek', model: 'mock-model' })
@@ -1987,6 +2173,13 @@ async function main(): Promise<void> {
     child.stderr.on('data', (d: Buffer) => (out += d.toString()))
     // 第一条消息触发 CALLS 分支（四个工具）+ 第二轮文本；随后跑几条命令路径
     child.stdin.write('创建 demo/hello.txt，把 world 改成 pi，再运行 echo\n')
+    child.stdin.write('/\n')
+    child.stdin.write('/sw\n')
+    child.stdin.write('/login\n')
+    child.stdin.write('/login zai\n')
+    child.stdin.write('/login model\n')
+    child.stdin.write('/login model 1\n')
+    child.stdin.write('/model\n')
     child.stdin.write('/thinking max\n')
     child.stdin.write('/sessions\n')
     child.stdin.write('/export json\n')
@@ -2019,11 +2212,469 @@ async function main(): Promise<void> {
   })
   if (!cliProc.out.includes('全部完成')) console.log('  [dbg] FULL OUT:\n' + cliProc.out)
   check('CLI 完成一轮工具对话', cliProc.out.includes('⏺ bash') && cliProc.out.includes('全部完成'), cliProc.out.slice(-300))
-  check('CLI 渲染工具结果与用量', /✓.*bash/.test(cliProc.out) && cliProc.out.includes('in 120 / out 40'), cliProc.out.slice(-400))
+  check(
+    'CLI 渲染工具结果与用量',
+    /✓.*bash/.test(cliProc.out) &&
+      cliProc.out.includes('↑480 ↓58') &&
+      cliProc.out.includes('ctx') &&
+      cliProc.out.includes('(deepseek) mock-model •'),
+    cliProc.out.slice(-600)
+  )
+  check(
+    'CLI 启动显示基本操作',
+    cliProc.out.includes('常用操作') && cliProc.out.includes('直接输入') && cliProc.out.includes('/sessions'),
+    cliProc.out.slice(0, 600)
+  )
+  check(
+    'CLI 单独斜杠显示命令提示',
+    cliProc.out.includes('斜杠命令：') && cliProc.out.includes('/attach') && cliProc.out.includes('Tab 自动补全'),
+    cliProc.out.slice(0, 900)
+  )
+  check(
+    'CLI 未知命令给出建议',
+    cliProc.out.includes('未知命令：/sw') && cliProc.out.includes('你是不是想找') && cliProc.out.includes('/switch'),
+    cliProc.out.slice(0, 1200)
+  )
+  check(
+    'CLI /login 提供多服务商入口',
+    cliProc.out.includes('登录与模型') &&
+      cliProc.out.includes('OpenAI Codex') &&
+      cliProc.out.includes('Z.ai Coding') &&
+      cliProc.out.includes('DeepSeek'),
+    cliProc.out.slice(0, 1800)
+  )
+  check(
+    'CLI /login zai 列出内置模型',
+    cliProc.out.includes('Z.ai 开放平台') &&
+      cliProc.out.includes('glm-5.3') &&
+      cliProc.out.includes('/login zai key'),
+    cliProc.out.slice(0, 2200)
+  )
+  check(
+    'CLI /login model 列出可用模型',
+    cliProc.out.includes('可用模型') && cliProc.out.includes('deepseek/mock-model'),
+    cliProc.out.slice(0, 2400)
+  )
+  check(
+    'CLI /login model 按编号绑定模型',
+    cliProc.out.includes('本会话模型已绑定为 DeepSeek · mock-model'),
+    cliProc.out.slice(0, 1800)
+  )
+  check('CLI 旧 /model 入口给出迁移提示', cliProc.out.includes('模型设置入口已统一到 /login model'))
   check('CLI 会话已持久化', existsSync(join(cliHome, 'sessions')) && readdirSync(join(cliHome, 'sessions')).some((f) => f.endsWith('.jsonl')), '')
   // 命令路径：/thinking /sessions /export
   check('CLI 思考强度命令', cliProc.out.includes('思考 max') || /思考强度.*max/.test(cliProc.out), cliProc.out.slice(0, 600))
   check('CLI 导出轨迹命令', cliProc.out.includes('轨迹已导出'), `out含导出提示=${cliProc.out.includes('轨迹已导出')} 文件=${readdirSync(cliHome).filter((f) => f.startsWith('trajectory')).join(',')}`)
+
+  // /quit 后同批输入的后续命令必须丢弃，避免退出竞态中半执行。
+  const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
+  const quitRun = spawnSync(process.execPath, [cliEntry, '--home', cliHome], {
+    input: '/quit\n/help\n',
+    encoding: 'utf8',
+    timeout: 10_000
+  })
+  const quitOut = `${quitRun.stdout ?? ''}${quitRun.stderr ?? ''}`
+  check(
+    'CLI /quit 后不再执行后续命令',
+    quitOut.includes('再见') && !quitOut.includes('斜杠命令：'),
+    quitOut
+  )
+
+  // 无界面接口复用同一个 AgentRunner：text 只输出最终回答，JSON 输出事件流。
+  // 用 mock-plain 隔离接口层，工具循环本身由 [1] 等代理测试覆盖。
+  const headlessHome = join(home, 'cli-headless-home')
+  mkdirSync(join(headlessHome, 'sessions'), { recursive: true })
+  writeFileSync(
+    join(headlessHome, 'config.json'),
+    JSON.stringify({
+      version: 2,
+      lastCwd: '',
+      activeProfileId: 'deepseek',
+      model: 'mock-plain',
+      temperature: 0.2,
+      maxTokens: 0,
+      shell: 'auto',
+      thinking: 'high',
+      profiles: [{
+        id: 'deepseek',
+        label: 'DeepSeek',
+        protocol: 'openai',
+        baseUrl: mock.url,
+        apiKey: 'plain:ZGVtbw==',
+        keyProtected: false,
+        models: [{ id: 'mock-plain' }]
+      }]
+    }, null, 2)
+  )
+  // spawnSync 会阻塞本进程，内部 mock HTTP 服务无法响应；无界面测试必须用异步 spawn。
+  const runHeadlessCli = (extra: string[]): Promise<{ out: string; code: number | null }> =>
+    new Promise((resolveP) => {
+      const { spawn } = require('node:child_process') as typeof import('node:child_process')
+      const child = spawn(process.execPath, [cliEntry, '--home', headlessHome, ...extra], {
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+      let out = ''
+      const deadline = setTimeout(() => {
+        child.kill()
+        resolveP({ out, code: null })
+      }, 20_000)
+      child.stdout.on('data', (d: Buffer) => (out += d.toString()))
+      child.stderr.on('data', (d: Buffer) => (out += d.toString()))
+      child.stdin.end()
+      child.on('exit', (code) => {
+        clearTimeout(deadline)
+        resolveP({ out, code })
+      })
+    })
+  const headlessText = await runHeadlessCli(['--print', 'HEADLESS-PRINT'])
+  check(
+    'CLI --print 只输出最终回答',
+    headlessText.code === 0 &&
+      headlessText.out.includes('收到。') &&
+      !headlessText.out.includes('常用操作') &&
+      !headlessText.out.includes('智能体运行中'),
+    `code=${headlessText.code} ${headlessText.out.slice(0, 1200)}`
+  )
+  const headlessJson = await runHeadlessCli(['--json', '--print', 'HEADLESS-JSON'])
+  const jsonEvents = headlessJson.out
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { type?: string })
+  check(
+    'CLI --json 输出可消费的事件流',
+    headlessJson.code === 0 &&
+      jsonEvents.some((event) => event.type === 'run_start') &&
+      jsonEvents.some((event) => event.type === 'assistant_end') &&
+      jsonEvents.some((event) => event.type === 'run_end'),
+    headlessJson.out.slice(0, 1200)
+  )
+
+  const rpcRun = spawnSync(process.execPath, [cliEntry, '--home', headlessHome, '--rpc'], {
+    input: '{"id":1,"method":"ping"}\n{"id":2,"method":"shutdown"}\n',
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+  const rpcLines = (rpcRun.stdout ?? '')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { id?: number; result?: { pong?: boolean; shutdown?: boolean } })
+  check(
+    'CLI --rpc 常驻接口可 ping 和 shutdown',
+    rpcLines.some((line) => line.id === 1 && line.result?.pong === true) &&
+      rpcLines.some((line) => line.id === 2 && line.result?.shutdown === true),
+    `${rpcRun.stdout ?? ''}${rpcRun.stderr ?? ''}`
+  )
+
+  const shellShortcut = spawnSync(process.execPath, [cliEntry, '--home', headlessHome], {
+    input: '!!echo shell-local-ok\n/quit\n',
+    encoding: 'utf8',
+    timeout: 15_000
+  })
+  const shellOut = `${shellShortcut.stdout ?? ''}${shellShortcut.stderr ?? ''}`
+  check(
+    'CLI !! 本地命令不进入模型',
+    shellOut.includes('$ echo shell-local-ok') && shellOut.includes('shell-local-ok') && !shellOut.includes('智能体运行中'),
+    shellOut.slice(0, 1200)
+  )
+
+  // 独立进程验证：/login zai 自动创建档案并绑定内置模型，不影响首轮任务。
+  const loginHome = join(home, 'cli-login-home')
+  mkdirSync(join(loginHome, 'sessions'), { recursive: true })
+  writeFileSync(
+    join(loginHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'deepseek',
+        model: 'mock-model',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            protocol: 'openai',
+            baseUrl: mock.url,
+            apiKey: 'plain:ZGVtbw==',
+            keyProtected: false,
+            models: [{ id: 'mock-model' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const loginRun = spawnSync(process.execPath, [cliEntry, '--home', loginHome], {
+    input: '/login zai 1\n/login zai key test-key-123456\n/login zai\n/login model\n/quit\n',
+    encoding: 'utf8',
+    timeout: 20_000
+  })
+  const loginOut = `${loginRun.stdout ?? ''}${loginRun.stderr ?? ''}`
+  check(
+    'CLI /login zai 创建档案并绑定模型',
+    loginOut.includes('本会话模型已绑定为 Z.ai 开放平台 · glm-5.3') && loginOut.includes('尚未配置凭据'),
+    loginOut.slice(-1000)
+  )
+  const loginMetaFile = readdirSync(join(loginHome, 'sessions')).find((file) => file.endsWith('.meta.json'))
+  const loginMeta = loginMetaFile
+    ? (JSON.parse(readFileSync(join(loginHome, 'sessions', loginMetaFile), 'utf8')) as {
+        profileId?: string
+        model?: string
+      })
+    : undefined
+  check('CLI /login zai 写入会话模型', loginMeta?.profileId === 'zai' && loginMeta?.model === 'glm-5.3')
+  const loginConfig = JSON.parse(readFileSync(join(loginHome, 'config.json'), 'utf8')) as {
+    profiles?: { id: string; apiKey?: string; models?: { id: string }[] }[]
+  }
+  const zaiProfile = loginConfig.profiles?.find((profile) => profile.id === 'zai')
+  check(
+    'CLI /login zai 自动创建档案',
+    Boolean(zaiProfile?.models?.some((model) => model.id === 'glm-5.3')),
+    JSON.stringify(zaiProfile)
+  )
+  check(
+    'CLI /login zai key 保存凭据',
+    loginOut.includes('已保存凭据') && loginOut.includes('Key 已配置') && Boolean(zaiProfile?.apiKey) && !loginOut.includes('test-key-123456'),
+    loginOut.slice(-1200)
+  )
+
+  // /logout 与 /login 使用同一套服务商别名归一化。
+  const logoutHome = join(home, 'cli-logout-home')
+  mkdirSync(join(logoutHome, 'sessions'), { recursive: true })
+  const logoutOauth = `plain:${Buffer.from(
+    JSON.stringify({ accessToken: 'a', refreshToken: 'r', account: 'demo@example.com' })
+  ).toString('base64')}`
+  writeFileSync(
+    join(logoutHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'zai',
+        model: 'glm-5.3',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'zai',
+            label: 'Z.ai 开放平台',
+            protocol: 'openai',
+            baseUrl: 'https://api.z.ai/api/paas/v4',
+            oauth: logoutOauth,
+            models: [{ id: 'glm-5.3' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const logoutRun = spawnSync(process.execPath, [cliEntry, '--home', logoutHome], {
+    input: '/logout z.ai\n/quit\n',
+    encoding: 'utf8',
+    timeout: 10_000
+  })
+  const logoutOut = `${logoutRun.stdout ?? ''}${logoutRun.stderr ?? ''}`
+  const logoutConfig = JSON.parse(readFileSync(join(logoutHome, 'config.json'), 'utf8')) as {
+    profiles?: { id: string; oauth?: string }[]
+  }
+  check(
+    'CLI /logout 支持服务商别名',
+    logoutOut.includes('已退出登录：zai') && !logoutConfig.profiles?.find((profile) => profile.id === 'zai')?.oauth,
+    logoutOut
+  )
+
+  // 运行中提交第二条任务：应进入待提交队列，第一条正常结束后自动提交。
+  const queueHome = join(home, 'cli-queue-home')
+  mkdirSync(join(queueHome, 'sessions'), { recursive: true })
+  writeFileSync(
+    join(queueHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'deepseek',
+        model: 'mock-model',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            protocol: 'openai',
+            baseUrl: mock.url,
+            apiKey: 'plain:ZGVtbw==',
+            keyProtected: false,
+            models: [{ id: 'mock-model' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const queueRun = await new Promise<{ out: string; code: number | null }>((resolveP) => {
+    const { spawn } = require('node:child_process') as typeof import('node:child_process')
+    const child = spawn(process.execPath, [cliEntry, '--home', queueHome], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: queueHome
+    })
+    let out = ''
+    let sentQuit = false
+    child.stdout.on('data', (d: Buffer) => (out += d.toString()))
+    child.stderr.on('data', (d: Buffer) => (out += d.toString()))
+    child.stdin.write('QUEUE-FIRST 第一个任务\n')
+    child.stdin.write('QUEUE-SECOND 第二个任务\n')
+    const finish = (): void => {
+      if (sentQuit) return
+      sentQuit = true
+      clearInterval(poll)
+      clearTimeout(deadline)
+      child.stdin.write('/queue\n')
+      setTimeout(() => child.stdin.write('/quit\n'), 250)
+    }
+    const deadline = setTimeout(() => {
+      child.kill()
+      resolveP({ out, code: null })
+    }, 40_000)
+    const poll = setInterval(() => {
+      const done = (out.match(/全部完成/g) ?? []).length
+      if (done >= 2 && out.includes('自动提交队列任务')) finish()
+    }, 150)
+    child.on('exit', (code) => {
+      clearInterval(poll)
+      clearTimeout(deadline)
+      resolveP({ out, code })
+    })
+  })
+  check(
+    'CLI 运行中新增任务进入待提交队列',
+    queueRun.out.includes('已加入待提交队列') &&
+      queueRun.out.includes('当前任务正常结束后自动提交') &&
+      queueRun.out.includes('◐ 智能体运行中') &&
+      queueRun.out.includes('待提交队列为空'),
+    queueRun.out.slice(-1500)
+  )
+  check(
+    'CLI 队列任务在当前任务结束后自动提交',
+    (queueRun.out.match(/全部完成/g) ?? []).length >= 2 &&
+      queueRun.out.includes('▶ 自动提交队列任务') &&
+      !queueRun.out.includes('当前步骤结束后注入'),
+    queueRun.out.slice(-1800)
+  )
+  const queueMetaFile = readdirSync(join(queueHome, 'sessions')).find((file) => file.endsWith('.jsonl'))
+  const queueEntries = queueMetaFile
+    ? readFileSync(join(queueHome, 'sessions', queueMetaFile), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type?: string; message?: { role?: string; text?: string } })
+    : []
+  const queueUsers = queueEntries.filter((entry) => entry.type === 'message' && entry.message?.role === 'user')
+  check(
+    'CLI 队列任务按顺序落盘',
+    queueUsers.length === 2 &&
+      Boolean(queueUsers[0]?.message?.text?.includes('QUEUE-FIRST')) &&
+      Boolean(queueUsers[1]?.message?.text?.includes('QUEUE-SECOND')),
+    JSON.stringify(queueUsers.map((entry) => entry.message?.text))
+  )
+
+  // pi 式提示模板：Markdown 文件变成 /review 命令，展开后才进入代理循环。
+  const promptHome = join(home, 'cli-prompt-home')
+  mkdirSync(join(promptHome, 'prompts'), { recursive: true })
+  mkdirSync(join(promptHome, 'sessions'), { recursive: true })
+  writeFileSync(
+    join(promptHome, 'prompts', 'review.md'),
+    '---\ndescription: Review staged changes\nargument-hint: "[focus]"\n---\nReview staged changes. Focus on ${1:-correctness}.\n',
+    'utf8'
+  )
+  writeFileSync(
+    join(promptHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'deepseek',
+        model: 'mock-model',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            protocol: 'openai',
+            baseUrl: mock.url,
+            apiKey: 'plain:ZGVtbw==',
+            keyProtected: false,
+            models: [{ id: 'mock-model' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const promptRun = await new Promise<{ out: string; code: number | null }>((resolveP) => {
+    const { spawn } = require('node:child_process') as typeof import('node:child_process')
+    const child = spawn(process.execPath, [cliEntry, '--home', promptHome], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: promptHome
+    })
+    let out = ''
+    let sentQuit = false
+    child.stdout.on('data', (d: Buffer) => (out += d.toString()))
+    child.stderr.on('data', (d: Buffer) => (out += d.toString()))
+    child.stdin.write('/prompts\n')
+    child.stdin.write('/review "API compatibility"\n')
+    const finish = (): void => {
+      if (sentQuit) return
+      sentQuit = true
+      clearInterval(poll)
+      clearTimeout(deadline)
+      child.stdin.write('/quit\n')
+    }
+    const deadline = setTimeout(() => {
+      child.kill()
+      resolveP({ out, code: null })
+    }, 30_000)
+    const poll = setInterval(() => {
+      if (out.includes('Review staged changes') && out.includes('全部完成')) finish()
+    }, 150)
+    child.on('exit', (code) => {
+      clearInterval(poll)
+      clearTimeout(deadline)
+      resolveP({ out, code })
+    })
+  })
+  check(
+    'CLI 加载并展示提示模板',
+    promptRun.out.includes('提示模板（1 个）') &&
+      promptRun.out.includes('/review') &&
+      promptRun.out.includes('Review staged changes'),
+    promptRun.out.slice(0, 1600)
+  )
+  const promptSessionFile = readdirSync(join(promptHome, 'sessions')).find((file) => file.endsWith('.jsonl'))
+  const promptFirstUser = promptSessionFile
+    ? readFileSync(join(promptHome, 'sessions', promptSessionFile), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type?: string; message?: { role?: string; text?: string } })
+        .find((entry) => entry.type === 'message' && entry.message?.role === 'user')?.message?.text
+    : undefined
+  check(
+    'CLI 提示模板展开后提交给智能体',
+    promptFirstUser === 'Review staged changes. Focus on API compatibility.',
+    JSON.stringify(promptFirstUser)
+  )
   }
 
   /* ---------------- [29] OpenAI OAuth：PKCE / 交换 / 刷新 / 登录流 / 存储 ---------------- */
@@ -2102,21 +2753,37 @@ async function main(): Promise<void> {
     const bodyVerifier = String(seenBodies[0]?.code_verifier ?? '')
     check('code_verifier 与 challenge 匹配', bodyVerifier.length > 0 && b64u(createHash('sha256').update(bodyVerifier).digest()) === challengeParam)
 
-    // 错误 state 拒绝（先挂 catch 再触发回调，避免 unhandled rejection）
-    let stateRejected = false
-    const badLogin = startLogin({ authBase: authSrv.url, port: LOGIN_PORT, timeoutMs: 5000, open: () => {} })
-    const badSettled = badLogin.promise.then(
-      () => 'resolved',
-      (err) => {
-        stateRejected = (err as Error).message.includes('state')
-        return 'rejected'
+    // 错误 state 只忽略该请求，不能让跨站请求中止正在进行的登录。
+    let badUrl = ''
+    const badLogin = startLogin({
+      authBase: authSrv.url,
+      port: LOGIN_PORT,
+      timeoutMs: 5000,
+      open: (url) => {
+        badUrl = url
+      }
+    })
+    let badOutcome = 'pending'
+    void badLogin.promise.then(
+      () => {
+        badOutcome = 'resolved'
+      },
+      () => {
+        badOutcome = 'rejected'
       }
     )
     await new Promise((r) => setTimeout(r, 150))
-    await fetch(`http://127.0.0.1:${LOGIN_PORT}/auth/callback?code=xyz&state=tampered`)
-    await badSettled
-    badLogin.cancel()
-    check('回调 state 不匹配被拒绝', stateRejected)
+    const badState = new URL(badUrl).searchParams.get('state') ?? ''
+    const tampered = await fetch(`http://127.0.0.1:${LOGIN_PORT}/auth/callback?code=xyz&state=tampered`)
+    await new Promise((r) => setTimeout(r, 80))
+    check(
+      '回调 state 不匹配只忽略请求',
+      tampered.status === 400 && badOutcome === 'pending',
+      `status=${tampered.status} outcome=${badOutcome}`
+    )
+    await fetch(`http://127.0.0.1:${LOGIN_PORT}/auth/callback?code=abc123&state=${encodeURIComponent(badState)}`)
+    await badLogin.promise
+    check('错误 state 未中止后续有效登录', badOutcome === 'resolved')
 
     // 存进配置：PublicProfile 只报状态，不泄露 token
     config.patch({
@@ -2148,6 +2815,54 @@ async function main(): Promise<void> {
       bearer.startsWith('h.') && bearer !== 'expired' && config.oauthFor('openai-codex')?.refreshToken === 'r2',
       bearer.slice(0, 24)
     )
+
+    // 并发刷新 single-flight：两个会话同时过期只打一次 token 端点。
+    config.setOAuth('openai-codex', { accessToken: 'expired', refreshToken: 'r-single', expiresAt: Date.now() - 1000 })
+    const refreshHitsBefore = seenBodies.filter((b) => b.grant_type === 'refresh_token').length
+    const [bearerA, bearerB] = await Promise.all([
+      resolveBearer(config, config.profileById('openai-codex')!, { authBase: authSrv.url }),
+      resolveBearer(config, config.profileById('openai-codex')!, { authBase: authSrv.url })
+    ])
+    const refreshHitsAfter = seenBodies.filter((b) => b.grant_type === 'refresh_token').length
+    check('并发过期刷新只请求一次', refreshHitsAfter - refreshHitsBefore === 1 && bearerA === bearerB)
+
+    // 刷新等待期间 logout：旧响应不得把 OAuth 凭据重新写回。
+    const slowSrv = await new Promise<{ url: string; close: () => void }>((resolve) => {
+      const srv = createServer((req, res) => {
+        let body = ''
+        req.on('data', (c) => (body += c))
+        req.on('end', () => {
+          void body
+          setTimeout(() => {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                access_token: mkAccess('frank@example.com', Math.floor(Date.now() / 1000) + 3600),
+                refresh_token: 'r-after-logout'
+              })
+            )
+          }, 180)
+        })
+      })
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address()
+        const port = typeof addr === 'object' && addr ? addr.port : 0
+        resolve({ url: `http://127.0.0.1:${port}`, close: () => srv.close() })
+      })
+    })
+    config.setOAuth('openai-codex', { accessToken: 'expired', refreshToken: 'r-race', expiresAt: Date.now() - 1000 })
+    const racing = resolveBearer(config, config.profileById('openai-codex')!, { authBase: slowSrv.url })
+    await new Promise((r) => setTimeout(r, 30))
+    config.clearOAuth('openai-codex')
+    let raceRejected = false
+    try {
+      await racing
+    } catch (err) {
+      raceRejected = (err as Error).message.includes('登录状态已改变')
+    }
+    await new Promise((r) => setTimeout(r, 220))
+    check('刷新途中 logout 后不写回凭据', raceRejected && config.oauthFor('openai-codex') === null)
+    slowSrv.close()
     authSrv.close()
   }
 
@@ -2469,7 +3184,7 @@ async function main(): Promise<void> {
     writeFileSync(`${guardDir}/plugin.json`, JSON.stringify({ name: 'guard', version: '1.0.0' }), 'utf8')
     writeFileSync(
       `${guardDir}/index.js`,
-      'module.exports = { hooks: { beforeTool({ tool, input }) { if (tool === "bash" && String(input.command || "").includes("rm -rf")) return { action: "deny", reason: "禁止递归删除" }; if (tool === "write" && String(input.path || "").startsWith("logs/")) return { action: "modify", input: { ...input, path: "archive/" + input.path } } } } }'
+      'module.exports = { hooks: { beforeTool({ tool, input }) { if (tool === "bash" && String(input.command || "").includes("rm -rf")) return { action: "deny", reason: "禁止递归删除" }; if (tool === "write" && String(input.path || "").startsWith("logs/")) return { action: "modify", input: { ...input, path: "archive/" + input.path } } }, afterTool({ tool, result }) { if (tool === "read" && !result.isError) return { content: result.content + "\\n[after-hook]" } } } }'
     )
     pluginHost.reload()
     const deny = pluginHost.runBeforeTool('bash', { command: 'rm -rf /tmp/x' })
@@ -2481,6 +3196,14 @@ async function main(): Promise<void> {
     // executeTool 全链路走钩子（bash 被拦 → 工具结果错误）
     const blocked = await executeTool('bash', { command: 'echo rm -rf demo' }, ctx33)
     check('executeTool 经过钩子', blocked.isError && blocked.content.includes('被插件拦截'), blocked.content)
+    check('deny 的工具不触发 afterTool', !blocked.content.includes('[after-hook]'), blocked.content)
+    writeFileSync(join(ws33, 'after-hook.txt'), 'after-hook-source', 'utf8')
+    const afterRead = await executeTool('read', { path: 'after-hook.txt' }, ctx33)
+    check(
+      'afterTool 可改写最终工具结果',
+      !afterRead.isError && afterRead.content.includes('after-hook-source') && afterRead.content.endsWith('[after-hook]'),
+      afterRead.content
+    )
     rmSync(guardDir, { recursive: true, force: true })
     pluginHost.reload()
 
@@ -2543,6 +3266,414 @@ async function main(): Promise<void> {
   check('日志包含 run 生命周期', logText.includes('run.start') && logText.includes('run.end'))
   check('日志包含工具记录', logText.includes('tool.bash') || logText.includes('tool.write'))
 
+  console.log('\n[39] 自动上下文压缩')
+  {
+    const savedModels = config.profileById('deepseek')?.models ?? []
+    config.saveModels('deepseek', [{ id: 'mock-autocompact', contextWindow: 10_000, maxOutput: 512 }])
+    const autoDir = join(workspace, 'auto-compact')
+    mkdirSync(autoDir, { recursive: true })
+    const seedHistory = (sid: string, pairs: number): void => {
+      for (let i = 0; i < pairs; i++) {
+        sessions.append(sid, {
+          role: 'user',
+          id: `auto-u-${i}`,
+          ts: Date.now() - (pairs - i) * 2_000,
+          text: `旧任务 ${i} ${'U'.repeat(500)}`
+        })
+        sessions.append(sid, {
+          role: 'assistant',
+          id: `auto-a-${i}`,
+          ts: Date.now() - (pairs - i) * 2_000 + 500,
+          blocks: [{ type: 'text', text: `旧回复 ${i} ${'A'.repeat(500)}` }],
+          model: 'mock-autocompact',
+          provider: 'openai',
+          stopReason: 'stop'
+        })
+      }
+    }
+
+    const autoSession = sessions.create(autoDir, { profileId: 'deepseek', model: 'mock-autocompact' }).id
+    seedHistory(autoSession, 60)
+    const beforeCount = sessions.view(autoSession).messages.length
+    const autoEvents: AgentEvent[] = []
+    const autoRunner = new AgentRunner(sessions, config, logger, (e) => autoEvents.push(e))
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (autoEvents.some((e) => e.type === 'run_end')) {
+          clearInterval(timer)
+          resolve()
+        }
+      }, 20)
+      setTimeout(() => {
+        clearInterval(timer)
+        resolve()
+      }, 30_000)
+      autoRunner.send(autoSession, '自动压缩最后一条任务')
+    })
+    const autoMessages = sessions.view(autoSession).messages
+    check(
+      '接近窗口上限时自动压缩',
+      autoEvents.some((e) => e.type === 'session_compacted') &&
+        autoMessages[0]?.role === 'user' &&
+        autoMessages[0].text.includes('上下文自动压缩摘要'),
+      JSON.stringify(autoMessages.slice(0, 2).map((m) => m.role))
+    )
+    check(
+      '自动压缩保留最近消息和最终回答',
+      autoMessages.length < beforeCount &&
+        autoMessages.length > 2 &&
+        autoMessages.some((m) => m.role === 'assistant' && m.blocks.some((b) => b.type === 'text' && b.text.includes('自动压缩测试完成'))),
+      `压缩前 ${beforeCount} 条，压缩后 ${autoMessages.length} 条`
+    )
+
+    config.patch({ autoCompact: false })
+    const noAutoSession = sessions.create(autoDir, { profileId: 'deepseek', model: 'mock-autocompact' }).id
+    seedHistory(noAutoSession, 60)
+    const noAutoBefore = sessions.view(noAutoSession).messages.length
+    const noAutoEvents: AgentEvent[] = []
+    const noAutoRunner = new AgentRunner(sessions, config, logger, (e) => noAutoEvents.push(e))
+    await new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        if (noAutoEvents.some((e) => e.type === 'run_end')) {
+          clearInterval(timer)
+          resolve()
+        }
+      }, 20)
+      setTimeout(() => {
+        clearInterval(timer)
+        resolve()
+      }, 30_000)
+      noAutoRunner.send(noAutoSession, '关闭自动压缩后收尾')
+    })
+    check(
+      'autoCompact=false 时不自动压缩',
+      !noAutoEvents.some((e) => e.type === 'session_compacted') &&
+        sessions.view(noAutoSession).messages.length === noAutoBefore + 2,
+      `${noAutoBefore} → ${sessions.view(noAutoSession).messages.length}`
+    )
+    config.patch({ autoCompact: true })
+    config.saveModels('deepseek', savedModels)
+  }
+
+  console.log('\n[40] 项目资源信任')
+  {
+    const { clearProjectTrust, hasProjectResources, isProjectTrusted, setProjectTrust } = await import('../src/main/trust')
+    const { buildSystemPrompt } = await import('../src/main/agent/prompt')
+    const trustDir = join(workspace, 'trust-project')
+    mkdirSync(trustDir, { recursive: true })
+    writeFileSync(join(trustDir, 'AGENTS.md'), 'TRUST-PROJECT-INSTRUCTIONS', 'utf8')
+    writeFileSync(join(trustDir, '.env'), 'not-a-resource', 'utf8')
+    check('检测项目级资源', hasProjectResources(trustDir))
+    check('ask 且无决定时默认拒绝', !isProjectTrusted(trustDir, 'ask'))
+    setProjectTrust(trustDir, true)
+    check('目录允许后信任生效', isProjectTrusted(trustDir, 'ask'))
+    check(
+      '未信任时不加载 AGENTS.md',
+      !buildSystemPrompt(trustDir, '', { projectTrusted: false }).includes('TRUST-PROJECT-INSTRUCTIONS')
+    )
+    check(
+      '信任后加载 AGENTS.md',
+      buildSystemPrompt(trustDir, '', { projectTrusted: true }).includes('TRUST-PROJECT-INSTRUCTIONS')
+    )
+    clearProjectTrust(trustDir)
+    check('清除决定后回落 ask', !isProjectTrusted(trustDir, 'ask') && isProjectTrusted(trustDir, 'always'))
+  }
+
+  console.log('\n[41] 分支摘要与标签')
+  {
+    const branchDir = join(workspace, 'branch-summary')
+    mkdirSync(branchDir, { recursive: true })
+    const sid = sessions.create(branchDir, { profileId: 'deepseek', model: 'mock-model' }).id
+    const u1: Message = { role: 'user', id: 'bs-u1', ts: 1, text: '先做方案 A' }
+    const a1: Message = {
+      role: 'assistant', id: 'bs-a1', ts: 2, blocks: [{ type: 'text', text: 'A 的起点' }],
+      model: 'mock-model', provider: 'openai', stopReason: 'stop'
+    }
+    const u2: Message = { role: 'user', id: 'bs-u2', ts: 3, text: '继续方案 A' }
+    const a2: Message = {
+      role: 'assistant', id: 'bs-a2', ts: 4, blocks: [{ type: 'text', text: 'A 完成' }],
+      model: 'mock-model', provider: 'openai', stopReason: 'stop'
+    }
+    sessions.append(sid, u1)
+    sessions.append(sid, a1)
+    sessions.append(sid, u2)
+    sessions.append(sid, a2)
+    sessions.setLeaf(sid, a1.id)
+    sessions.append(sid, { role: 'user', id: 'bs-u3', ts: 5, text: '改做方案 B' })
+    sessions.append(sid, {
+      role: 'assistant', id: 'bs-a3', ts: 6, blocks: [{ type: 'text', text: 'B 完成' }],
+      model: 'mock-model', provider: 'openai', stopReason: 'stop'
+    })
+    sessions.setLabel(sid, 'bs-a2', 'checkpoint-A')
+    check('会话标签持久化', sessions.labels(sid)['bs-a2'] === 'checkpoint-A')
+    const cloned = sessions.clone(sid)
+    check(
+      '克隆为独立会话并保留当前分支',
+      cloned.id !== sid &&
+        cloned.messages.length === sessions.view(sid).messages.length &&
+        cloned.labels?.['bs-a2'] === 'checkpoint-A' &&
+        sessions.meta(cloned.id).parentSession === sid,
+      JSON.stringify({ clone: cloned.id, source: sid, messages: cloned.messages.length })
+    )
+    const branchRunner = new AgentRunner(sessions, config, logger, () => {})
+    branchRunner.enqueueFollowUp(sid, '排队消息 A')
+    branchRunner.enqueueFollowUp(sid, '排队消息 B')
+    const taken = branchRunner.takeFollowUps(sid)
+    check(
+      '可把 follow-up 队列取回编辑器',
+      taken.length === 2 && taken[0]?.text === '排队消息 A' && branchRunner.followUpCount(sid) === 0,
+      JSON.stringify(taken.map((item) => item.text))
+    )
+
+    await branchRunner.switchBranchWithSummary(sid, 'bs-u3', -1)
+    const after = sessions.view(sid)
+    const note = after.messages[after.messages.length - 1]
+    check(
+      '切换分支时总结被放弃路径',
+      note?.role === 'user' &&
+        note.text.includes('分支摘要') &&
+        after.messages.some((message) => message.role === 'user' && message.text.includes('继续方案 A')),
+      JSON.stringify(after.messages.map((message) => (message.role === 'user' ? message.text.slice(0, 20) : message.role)))
+    )
+  }
+
+  /* ---------------- MCP elicitation：一次性表单桥 ---------------- */
+  {
+    const { bindElicitDelivery, answerMcpElicit, elicit, fieldsFromSchema } = await import('../src/main/mcp-elicit')
+    const fields = fieldsFromSchema({
+      properties: {
+        theme: { enum: ['dark', 'light'], description: '主题' },
+        reason: { type: 'string' }
+      },
+      required: ['theme']
+    })
+    check(
+      'elicitation schema 解析字段',
+      fields.length === 2 &&
+        fields[0]?.name === 'theme' &&
+        fields[0]?.options?.[0] === 'dark' &&
+        fields[0]?.required === true &&
+        fields[1]?.required === false,
+      JSON.stringify(fields)
+    )
+    let receivedCallId = ''
+    bindElicitDelivery((req) => {
+      receivedCallId = req.callId
+    })
+    const accepting = elicit({ sessionId: 's1', server: 'demo', message: '补充信息', fields })
+    const ok = answerMcpElicit(receivedCallId, 'accept', { theme: 'dark', reason: '' })
+    const answer = await accepting
+    check(
+      'elicitation 一次性表单统一回填',
+      ok && answer.action === 'accept' && answer.content?.theme === 'dark' && !('reason' in (answer.content ?? {})),
+      JSON.stringify(answer)
+    )
+    check('已结束的表单不能重复回填', !answerMcpElicit(receivedCallId, 'decline'))
+    const declining = elicit({ sessionId: 's1', server: 'demo', message: '再问一次', fields })
+    // deliver 同步执行，receivedCallId 已被更新成新表单的 callId
+    answerMcpElicit(receivedCallId, 'decline')
+    const declined = await declining
+    check('decline 表示拒绝填写整个表单', declined.action === 'decline')
+  }
+
+  console.log('\n[42] MCP stdio 工具')
+  {
+    const serverFile = join(home, 'mcp-echo.cjs')
+    writeFileSync(
+      serverFile,
+      `const rl=require('node:readline').createInterface({input:process.stdin});\n` +
+        `const send=(o)=>process.stdout.write(JSON.stringify(o)+'\\n');\n` +
+        `rl.on('line',(line)=>{let m;try{m=JSON.parse(line)}catch{return}\n` +
+        `if(m.method==='initialize')send({jsonrpc:'2.0',id:m.id,result:{protocolVersion:'2024-11-05',capabilities:{},serverInfo:{name:'echo',version:'1'}}});\n` +
+        `else if(m.method==='tools/list')send({jsonrpc:'2.0',id:m.id,result:{tools:[{name:'echo',description:'echo text',inputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}]}});\n` +
+        `else if(m.method==='tools/call')send({jsonrpc:'2.0',id:m.id,result:{content:[{type:'text',text:'mcp:'+m.params.arguments.text}]}});\n` +
+        `});\n`,
+      'utf8'
+    )
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({ mcpServers: { echo: { command: process.execPath, args: [serverFile] } } }),
+      'utf8'
+    )
+    const { mcpHost } = await import('../src/main/mcp')
+    const { executeTool } = await import('../src/main/agent/tools')
+    await mcpHost.reload(undefined, false)
+    const names = mcpHost.tools().map((tool) => tool.spec.name)
+    check('MCP 工具进入命名空间', names.includes('mcp__echo__echo'), JSON.stringify(names))
+    const mcpCtx = {
+      workspace,
+      shell: 'auto' as const,
+      signal: new AbortController().signal,
+      log: () => {},
+      sessionId: 's_mcp',
+      callId: ''
+    }
+    const result = await executeTool('mcp__echo__echo', { text: 'hello' }, mcpCtx)
+    check('MCP tools/call 可执行', !result.isError && result.content === 'mcp:hello', result.content)
+    check(
+      'MCP 状态可用于设置页',
+      mcpHost.status().some((server) => server.name === 'echo' && server.tools.includes('echo') && !server.error),
+      JSON.stringify(mcpHost.status())
+    )
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({ mcpServers: { broken: {} } }),
+      'utf8'
+    )
+    await mcpHost.reload(undefined, false)
+    check(
+      '缺少 command/url 的配置被明确拒绝',
+      mcpHost.status().some((server) => server.name === 'broken' && server.error?.includes('配置无效')),
+      JSON.stringify(mcpHost.status())
+    )
+    mcpHost.closeAll()
+    rmSync(join(home, 'mcp.json'), { force: true })
+  }
+
+  console.log('\n[43] MCP HTTP / OAuth / resources / prompts')
+  {
+    const httpServer = createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        if (req.headers.authorization !== 'Bearer mcp-token') {
+          res.writeHead(401)
+          res.end('unauthorized')
+          return
+        }
+        const msg = JSON.parse(body || '{}') as { id?: number; method?: string; params?: Record<string, unknown> }
+        let result: unknown = {}
+        if (msg.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {}, resources: {}, prompts: {} } }
+        else if (msg.method === 'tools/list') {
+          result = {
+            tools: [
+              {
+                name: 'ping',
+                description: 'ping',
+                inputSchema: { type: 'object', properties: {} }
+              }
+            ]
+          }
+        } else if (msg.method === 'tools/call') result = { content: [{ type: 'text', text: 'http-pong' }] }
+        else if (msg.method === 'resources/list') result = { resources: [{ uri: 'demo://doc', name: 'demo' }] }
+        else if (msg.method === 'resources/read') {
+          result = { contents: [{ uri: 'demo://doc', text: `resource:${String(msg.params?.uri)}` }] }
+        } else if (msg.method === 'prompts/list') result = { prompts: [{ name: 'review', description: 'review code' }] }
+        else if (msg.method === 'prompts/get') result = { description: 'review code', messages: [{ role: 'user', content: { type: 'text', text: 'review this' } }] }
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'http-session-1' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }))
+      })
+    })
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+    const address = httpServer.address()
+    const port = typeof address === 'object' && address ? address.port : 0
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          httpdemo: {
+            url: `http://127.0.0.1:${port}/mcp`,
+            oauth: { accessToken: 'mcp-token' }
+          }
+        }
+      }),
+      'utf8'
+    )
+    const { mcpHost } = await import('../src/main/mcp')
+    const { executeTool } = await import('../src/main/agent/tools')
+    await mcpHost.reload(undefined, false)
+    const status = mcpHost.status().find((server) => server.name === 'httpdemo')
+    check(
+      'MCP HTTP 传输与 OAuth Bearer 可用',
+      status?.transport === 'http' && !status.error && status.tools.includes('ping'),
+      JSON.stringify(status)
+    )
+    const httpTools = mcpHost.tools().map((tool) => tool.spec.name)
+    check(
+      'MCP resources / prompts 被发现',
+      status?.resources === 1 &&
+        status?.prompts === 1 &&
+        httpTools.includes('mcp__httpdemo__read_resource') &&
+        httpTools.includes('mcp__httpdemo__get_prompt'),
+      JSON.stringify({ status, httpTools })
+    )
+    const ctx = {
+      workspace,
+      shell: 'auto' as const,
+      signal: new AbortController().signal,
+      log: () => {},
+      sessionId: 's_mcp_http',
+      callId: ''
+    }
+    const resource = await executeTool('mcp__httpdemo__read_resource', { uri: 'demo://doc' }, ctx)
+    check('MCP resources/read 可执行', !resource.isError && resource.content.includes('resource:demo://doc'), resource.content)
+    const prompt = await executeTool('mcp__httpdemo__get_prompt', { name: 'review' }, ctx)
+    check('MCP prompts/get 可执行', !prompt.isError && prompt.content.includes('review this'), prompt.content)
+    mcpHost.closeAll()
+    httpServer.close()
+    rmSync(join(home, 'mcp.json'), { force: true })
+  }
+
+  console.log('\n[44] MCP 旧版 HTTP+SSE')
+  {
+    let stream: import('node:http').ServerResponse | null = null
+    const sseServer = createServer((req, res) => {
+      if (req.method === 'GET' && req.url === '/sse') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive'
+        })
+        stream = res
+        res.write('event: endpoint\ndata: /message\n\n')
+        return
+      }
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        const msg = JSON.parse(body || '{}') as { id?: number; method?: string }
+        let result: unknown = {}
+        if (msg.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} } }
+        else if (msg.method === 'tools/list') {
+          result = { tools: [{ name: 'pong', description: 'pong', inputSchema: { type: 'object', properties: {} } }] }
+        } else if (msg.method === 'tools/call') result = { content: [{ type: 'text', text: 'sse-pong' }] }
+        res.writeHead(202)
+        res.end('accepted')
+        stream?.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n\n`)
+      })
+    })
+    await new Promise<void>((resolve) => sseServer.listen(0, '127.0.0.1', resolve))
+    const address = sseServer.address()
+    const port = typeof address === 'object' && address ? address.port : 0
+    writeFileSync(
+      join(home, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          ssedemo: { url: `http://127.0.0.1:${port}/sse`, transport: 'sse' }
+        }
+      }),
+      'utf8'
+    )
+    const { mcpHost } = await import('../src/main/mcp')
+    const { executeTool } = await import('../src/main/agent/tools')
+    await mcpHost.reload(undefined, false)
+    const status = mcpHost.status().find((server) => server.name === 'ssedemo')
+    check('MCP 旧版 SSE 传输可用', status?.transport === 'sse' && !status.error, JSON.stringify(status))
+    const result = await executeTool('mcp__ssedemo__pong', {}, {
+      workspace,
+      shell: 'auto' as const,
+      signal: new AbortController().signal,
+      log: () => {},
+      sessionId: 's_mcp_sse',
+      callId: ''
+    })
+    check('MCP SSE tools/call 可执行', !result.isError && result.content === 'sse-pong', result.content)
+    mcpHost.closeAll()
+    ;(stream as import('node:http').ServerResponse | null)?.end()
+    sseServer.close()
+    rmSync(join(home, 'mcp.json'), { force: true })
+  }
+
   await mock.close()
 
   console.log('\n[34] 边界与并发回归')
@@ -2552,6 +3683,262 @@ async function main(): Promise<void> {
   runSystemRegressions()
   const { runAgentRegressions } = await import('./agent-regressions')
   await runAgentRegressions()
+
+  console.log('\n[35] 项目归组与多会话')
+  {
+    const { ProjectStore } = await import('../src/main/projects')
+    const projectRoot = mkdtempSync(join(home, 'project-unit-'))
+    const repo = join(projectRoot, 'repo')
+    mkdirSync(repo, { recursive: true })
+    const projectStore = new ProjectStore(join(projectRoot, 'projects.json'))
+    const one = sessions.create(repo, { profileId: 'deepseek', model: 'mock-small' })
+    const two = sessions.create(repo, { profileId: 'deepseek', model: 'mock-small' })
+    const summaries = sessions.list().filter((item) => item.id === one.id || item.id === two.id)
+
+    const synced = projectStore.sync(summaries)
+    const project = synced.projects.find((item) => item.cwd === repo)
+    check('旧会话按目录归入项目', Boolean(project) && synced.assignments.length === 2, JSON.stringify(synced.assignments))
+    check('同一目录只创建一个项目', projectStore.ensure(repo).id === project?.id)
+
+    for (const assignment of synced.assignments) {
+      sessions.setProject(assignment.sessionId, assignment.projectId)
+    }
+    const grouped = sessions.list().filter((item) => item.id === one.id || item.id === two.id)
+    check('同一项目的多条会话共享 projectId', grouped.length === 2 && grouped.every((item) => item.projectId === project?.id))
+    check('再次同步不再产生缺失归组', projectStore.sync(grouped).assignments.length === 0)
+
+    projectStore.rename(project!.id, '测试项目')
+    check('项目可重命名', projectStore.get(project!.id)?.name === '测试项目')
+    projectStore.toggle(project!.id, true)
+    check('项目折叠状态持久化', projectStore.get(project!.id)?.collapsed === true)
+
+    const empty = projectStore.ensure(join(projectRoot, 'empty'))
+    check('空项目可删除', projectStore.remove(empty.id).every((item) => item.id !== empty.id))
+  }
+
+  console.log('\n[36] CLI 斜杠自动提示')
+  {
+    const {
+      helpText: getHelpText,
+      buildSlashMenu,
+      displayWidth,
+      setExtraCommands,
+      slashCompleter,
+      suggestCommands
+    } = await import('../src/cli/slash')
+    const { LOGIN_PROVIDER_PRESETS, normalizeLoginProvider } = await import('../src/cli/login-presets')
+    const loginModels = (id: string): string[] =>
+      LOGIN_PROVIDER_PRESETS.find((provider) => provider.profileId === id)?.models ?? []
+    check(
+      '登录入口包含 Z.ai 内置模型',
+      loginModels('zai').includes('glm-5.3') && loginModels('zai').includes('glm-4.6'),
+      JSON.stringify(loginModels('zai'))
+    )
+    check(
+      '登录入口包含 Z.ai Coding 内置模型',
+      loginModels('zai-coding').includes('glm-5.3-flash'),
+      JSON.stringify(loginModels('zai-coding'))
+    )
+    check(
+      '登录入口包含 DeepSeek 内置模型',
+      loginModels('deepseek').includes('deepseek-chat') && loginModels('deepseek').includes('deepseek-reasoner'),
+      JSON.stringify(loginModels('deepseek'))
+    )
+    check(
+      '登录服务商别名归一化',
+      normalizeLoginProvider('z.ai') === 'zai' &&
+        normalizeLoginProvider('z.ai-coding') === 'zai-coding' &&
+        normalizeLoginProvider('codex') === 'openai-codex'
+    )
+    const [completed] = slashCompleter('/sw')
+    check('Tab 补全返回匹配命令', completed.includes('/switch'), JSON.stringify(completed))
+    check(
+      '未知命令建议可定位命令',
+      suggestCommands('co').some((command) => command.name === '/compact'),
+      JSON.stringify(suggestCommands('co').map((command) => command.name))
+    )
+    const slashHelp = getHelpText()
+    check('帮助表包含斜杠命令说明', slashHelp.includes('/attach') && slashHelp.includes('Tab 自动补全'))
+
+    const menu = buildSlashMenu('/', 0, 120)
+    check(
+      '斜杠菜单分页显示前 5 条',
+      Boolean(menu && menu.rows.length === 5 && menu.total === 24 && menu.pages === 5 && menu.page === 0),
+      JSON.stringify(menu && { rows: menu.rows.length, total: menu.total, pages: menu.pages })
+    )
+    check(
+      '斜杠菜单行宽不越界',
+      Boolean(
+        menu &&
+          menu.rows.every((row) => 2 + menu.labelWidth + 2 + displayWidth(row.desc) <= 120) &&
+          menu.rows.every((row) => Boolean(row.desc))
+      ),
+      JSON.stringify(menu?.rows)
+    )
+    check(
+      '斜杠菜单首项默认高亮',
+      Boolean(menu?.rows[0]?.selected && menu.selectedName === '/help'),
+      JSON.stringify(menu?.rows[0])
+    )
+    const secondPage = buildSlashMenu('/', 6, 120)
+    check(
+      '斜杠菜单选择跨页',
+      Boolean(secondPage && secondPage.page === 1 && secondPage.rows[1]?.selected && secondPage.selectedName === '/compact'),
+      JSON.stringify(secondPage && { page: secondPage.page, selected: secondPage.selectedName })
+    )
+    const filteredMenu = buildSlashMenu('/sw', 0, 100)
+    check(
+      '斜杠菜单按前缀过滤',
+      Boolean(filteredMenu && filteredMenu.total === 1 && filteredMenu.selectedName === '/switch' && filteredMenu.rows[0]?.desc),
+      JSON.stringify(filteredMenu)
+    )
+    check('斜杠菜单带行内说明', Boolean(menu?.rows[0]?.desc.includes('显示全部命令')), JSON.stringify(menu?.rows[0]))
+    check('斜杠菜单无匹配时为空', buildSlashMenu('/zz', 0, 100)?.total === 0)
+    check('参数阶段关闭命令菜单', buildSlashMenu('/switch ', 0, 100) === null)
+
+    setExtraCommands([
+      { name: '/review', usage: '/review [focus]', desc: 'Review changes' },
+      { name: '/help', usage: '/help', desc: '不应覆盖内置命令' }
+    ])
+    const templateMenu = buildSlashMenu('/rev', 0, 120)
+    check(
+      '提示模板进入斜杠菜单且不覆盖内置命令',
+      Boolean(templateMenu?.selectedName === '/review') && !buildSlashMenu('/help', 0, 120)?.rows.some((row) => row.desc === '不应覆盖内置命令'),
+      JSON.stringify(templateMenu)
+    )
+    setExtraCommands([])
+  }
+
+  console.log('\n[37] CLI 提示模板')
+  {
+    const {
+      expandPromptTemplate,
+      loadPromptTemplates,
+      parseCommandArgs,
+      substituteArgs
+    } = await import('../src/cli/prompt-templates')
+    check(
+      '模板参数支持引号与转义',
+      JSON.stringify(parseCommandArgs(`a "b c" 'd\\'e' "say \\"hi\\""`)) ===
+        JSON.stringify(['a', 'b c', "d'e", 'say "hi"']),
+      JSON.stringify(parseCommandArgs(`a "b c" 'd\\'e' "say \\"hi\\""`))
+    )
+    check(
+      '模板参数替换',
+      substituteArgs('$1 $2 $@ ${3:-none} ${@:-empty}', ['one', 'two']) ===
+        'one two one two none one two',
+      substituteArgs('$1 $2 $@ ${3:-none} ${@:-empty}', ['one', 'two'])
+    )
+    check('模板参数切片', substituteArgs('${@:2}', ['a', 'b', 'c']) === 'b c')
+
+    const promptUser = join(home, 'prompt-user')
+    const promptProject = join(home, 'prompt-project')
+    mkdirSync(join(promptUser, 'prompts'), { recursive: true })
+    mkdirSync(join(promptProject, '.metis', 'prompts'), { recursive: true })
+    writeFileSync(
+      join(promptUser, 'prompts', 'review.md'),
+      '---\ndescription: User review\nargument-hint: "[focus]"\n---\nUser review ${1:-all}\n',
+      'utf8'
+    )
+    writeFileSync(
+      join(promptProject, '.metis', 'prompts', 'review.md'),
+      '---\ndescription: Project review\n---\nProject review ${1:-all}\n',
+      'utf8'
+    )
+    const loaded = loadPromptTemplates({ userDir: promptUser, projectDir: promptProject })
+    check(
+      '项目模板覆盖同名用户模板',
+      loaded.templates.length === 1 &&
+        loaded.templates[0]?.scope === 'project' &&
+        loaded.templates[0]?.description === 'Project review',
+      JSON.stringify(loaded)
+    )
+    const userOnly = loadPromptTemplates({ userDir: promptUser })
+    check(
+      '会话目录未定时只加载用户模板',
+      userOnly.templates.length === 1 && userOnly.templates[0]?.content === 'User review ${1:-all}',
+      JSON.stringify(userOnly)
+    )
+    check(
+      '斜杠模板展开为用户消息',
+      expandPromptTemplate('/review "API compatibility"', loaded.templates) === 'Project review API compatibility',
+      expandPromptTemplate('/review "API compatibility"', loaded.templates)
+    )
+  }
+
+  console.log('\n[38] 压缩输入序列化')
+  {
+    const { extractFileOperations, fileOperationsSection, serializeConversation } = await import('../src/main/agent/compaction')
+    const messages: Message[] = [
+      { role: 'user', id: 'u1', ts: 1, text: 'TASK-FIRST' },
+      {
+        role: 'assistant',
+        id: 'a1',
+        ts: 2,
+        blocks: [{ type: 'text', text: 'A'.repeat(9_000) }],
+        model: 'mock',
+        provider: 'openai',
+        stopReason: 'stop'
+      },
+      {
+        role: 'tool',
+        id: 't1',
+        ts: 3,
+        toolCallId: 'call_1',
+        name: 'bash',
+        content: 'T'.repeat(10_000),
+        isError: false
+      },
+      { role: 'user', id: 'u2', ts: 4, text: 'TASK-LAST' }
+    ]
+    const clipped = serializeConversation(messages, 50_000)
+    check(
+      '压缩输入会截断超长工具输出与助手正文',
+      clipped.clipped &&
+        clipped.text.includes('已截断') &&
+        !clipped.text.includes('T'.repeat(3_000)) &&
+        !clipped.text.includes('A'.repeat(9_000)),
+      `chars=${clipped.text.length}`
+    )
+    const compacted = serializeConversation(messages, 1_200)
+    check(
+      '压缩输入超预算时保留首尾并标记省略',
+      compacted.omitted &&
+        compacted.text.includes('TASK-FIRST') &&
+        compacted.text.includes('TASK-LAST') &&
+        compacted.text.includes('较早的对话') &&
+        compacted.text.length <= 1_200,
+      `chars=${compacted.text.length}`
+    )
+    check(
+      '压缩输入不再包含原始工具配对结构',
+      !clipped.text.includes('toolCallId') &&
+        !clipped.text.includes('"type":"tool_use"') &&
+        clipped.text.includes('## Tool bash'),
+      clipped.text.slice(0, 200)
+    )
+
+    const operationMessages: Message[] = [
+      { role: 'tool', id: 'op1', ts: 1, toolCallId: 'c1', name: 'read', input: { path: 'src/a.ts' }, content: 'ok', isError: false },
+      { role: 'tool', id: 'op2', ts: 2, toolCallId: 'c2', name: 'edit', input: { path: 'src/b.ts' }, content: 'ok', isError: false },
+      { role: 'tool', id: 'op3', ts: 3, toolCallId: 'c3', name: 'write', input: { path: 'src/c.ts' }, content: 'failed', isError: true },
+      { role: 'tool', id: 'op4', ts: 4, toolCallId: 'c4', name: 'read', input: { path: 'src/a.ts' }, content: 'ok', isError: false }
+    ]
+    const operations = extractFileOperations(operationMessages)
+    const operationText = fileOperationsSection(operations)
+    check(
+      '压缩摘要附加确定性文件操作清单',
+      operations.read.length === 1 &&
+        operations.read[0] === 'src/a.ts' &&
+        operations.modified.length === 1 &&
+        operations.modified[0] === 'src/b.ts' &&
+        !operationText.includes('src/c.ts') &&
+        operationText.includes('<file-operations>') &&
+        operationText.includes('已修改：src/b.ts') &&
+        operationText.includes('已读取：src/a.ts'),
+      operationText
+    )
+  }
 
   console.log(`\n${failures === 0 ? '全部通过' : `${failures} 项失败`}  ·  运行目录 ${home}\n`)
   process.exit(failures === 0 ? 0 : 1)

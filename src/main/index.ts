@@ -1,4 +1,4 @@
-import { BrowserWindow, Menu, Tray, app, shell } from 'electron'
+import { BrowserWindow, Menu, Tray, app, session, shell, type Session } from 'electron'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -18,6 +18,22 @@ let tray: Tray | null = null
 let quitting = false
 
 const getWindow = (): BrowserWindow | null => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null)
+
+function isAllowedDevUrl(url: string): boolean {
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  if (!devUrl) return false
+  try {
+    return new URL(url).origin === new URL(devUrl).origin
+  } catch {
+    return false
+  }
+}
+
+/** webview 可打开任意站点：应用层默认拒绝所有设备/隐私权限，站点不能静默升级能力。 */
+function installPermissionPolicy(target: Session): void {
+  target.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  target.setPermissionCheckHandler(() => false)
+}
 
 /**
  * 托盘图标：逐像素绘制的小尺寸专用图标（见 ./tray-icon）。
@@ -130,9 +146,20 @@ function createWindow(): void {
   })
 
   win.webContents.on('will-navigate', (event, url) => {
-    const devUrl = process.env['ELECTRON_RENDERER_URL']
-    if (devUrl && url.startsWith(devUrl)) return
+    if (isAllowedDevUrl(url)) return
     event.preventDefault()
+  })
+
+  // 渲染层即使被注入，也不能通过 <webview> 属性给自己挂 preload 或开启 Node。
+  win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    if (!/^https?:/i.test(params.src || '')) {
+      event.preventDefault()
+      return
+    }
+    delete webPreferences.preload
+    webPreferences.nodeIntegration = false
+    webPreferences.contextIsolation = true
+    webPreferences.sandbox = true
   })
 
   const devUrl = process.env['ELECTRON_RENDERER_URL']
@@ -178,6 +205,7 @@ function bootstrap(): void {
     }
   })
 
+  installPermissionPolicy(session.defaultSession)
   Menu.setApplicationMenu(buildMenu())
   createWindow()
   createTray()
@@ -200,6 +228,8 @@ if (!app.requestSingleInstanceLock()) {
   // 非 http(s) 一律拒绝
   app.on('web-contents-created', (_event, contents) => {
     if (contents.getType() !== 'webview') return
+    // 若未来 webview 使用独立 partition，也必须继承默认拒绝策略。
+    installPermissionPolicy(contents.session)
     contents.setWindowOpenHandler(({ url }) => {
       if (/^https?:/i.test(url)) {
         const win = getWindow()

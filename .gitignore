@@ -13,3 +13,6 @@ Thumbs.db
 # 本地工具产物（分析/打包残留），不进仓库
 .mimosa/
 .workbuddy/
+
+# 冒烟测试输出的重定向文件（npm run smoke > smoke-out.txt）
+smoke-out*.txt

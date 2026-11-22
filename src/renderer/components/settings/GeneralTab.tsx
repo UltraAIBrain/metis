@@ -5,6 +5,8 @@ export function GeneralTab(): JSX.Element {
   const session = useSlice((s) => s.session)
   const app = useSlice((s) => s.app)
   const started = hasStarted(session)
+  const managed = Boolean(session?.projectId)
+  const locked = started || managed
 
   return (
     <>
@@ -19,16 +21,18 @@ export function GeneralTab(): JSX.Element {
                 title={session.cwd || '首次运行时自动创建'}
                 placeholder="首次发送消息时自动创建"
               />
-              <button className="btn-ghost" type="button" disabled={started} onClick={() => void store.changeCwd()}>
+              <button className="btn-ghost" type="button" disabled={locked} onClick={() => void store.changeCwd()}>
                 指定…
               </button>
             </div>
             <p className="field-hint">
               {started
                 ? '会话已开始，目录已锁定。需要换目录请新建项目。'
-                : session.cwd
-                  ? '读写类工具被限制在这个目录内；bash 命令不受此限制。会话开始后不可更改。'
-                  : '还没指定目录。发送第一条消息时会在 ~/.metis/projects 下自动建一个，也可以现在指定。'}
+                : managed
+                  ? '目录由所属项目统一管理；同一项目下可以创建多条会话。'
+                  : session.cwd
+                    ? '读写类工具被限制在这个目录内；bash 命令不受此限制。会话开始后不可更改。'
+                    : '还没指定目录。发送第一条消息时会在 ~/.metis/projects 下自动建一个，也可以现在指定。'}
             </p>
           </>
         ) : (

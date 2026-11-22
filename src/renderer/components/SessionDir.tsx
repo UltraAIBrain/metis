@@ -10,7 +10,8 @@ export const SessionDir = memo(function SessionDir(): JSX.Element {
   const session = useSlice((s) => s.session)
   if (!session) return <></>
 
-  const locked = hasStarted(session)
+  const managed = Boolean(session.projectId)
+  const locked = hasStarted(session) || managed
   const cwd = session.cwd
   const label = cwd ? baseName(cwd) : '选择目录'
 
@@ -22,7 +23,10 @@ export const SessionDir = memo(function SessionDir(): JSX.Element {
 
   if (locked) {
     return (
-      <span className="dir-chip locked" title={`${cwd || '自动目录'} · 会话已开始，目录已锁定`}>
+      <span
+        className="dir-chip locked"
+        title={`${cwd || '自动目录'} · ${managed ? '目录由项目统一管理' : '会话已开始，目录已锁定'}`}
+      >
         {icon}
         <span className="dir-name">{label}</span>
         <svg className="dir-lock" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">

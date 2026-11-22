@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { PickedFile } from '@shared/types'
 import {
-  DRAFT_ID,
+  isDraftId,
   isRunning,
   modelSupportsImagesOf,
   sessionModelOf,
@@ -18,6 +18,7 @@ import { Toasts } from './components/Toasts'
 import { StartScreen } from './components/StartScreen'
 import { SidePanel } from './components/SidePanel'
 import { AskDialog } from './components/AskDialog'
+import { McpElicitDialog } from './components/McpElicitDialog'
 
 function Splash({ text }: { text: string }): JSX.Element {
   return (
@@ -118,10 +119,15 @@ export function App(): JSX.Element {
 
   const running = isRunning({ runningIds, session })
   const model = sessionModelOf({ session, config })
-  const draft = session?.id === DRAFT_ID
+  const draft = isDraftId(session?.id)
   const onFork = useCallback((id: string) => void store.fork(id), [])
   const onSwitch = useCallback((id: string, dir: -1 | 1) => void store.switchBranch(id, dir), [])
-  const onSend = useCallback((sessionId: string, text: string, files: PickedFile[]) => store.send(sessionId, text, files), [])
+  const onLabel = useCallback((id: string, label?: string) => void store.setLabel(id, label), [])
+  const onSend = useCallback(
+    (sessionId: string, text: string, files: PickedFile[], mode?: 'steer' | 'followUp') =>
+      store.send(sessionId, text, files, mode),
+    []
+  )
   const onAbort = useCallback(() => void store.abort(), [])
   const onRetry = useCallback(() => void store.retryStep(), [])
   const openSettings = useCallback(() => store.openSettings(), [])
@@ -196,6 +202,7 @@ export function App(): JSX.Element {
               running={running}
               onFork={onFork}
               onSwitch={onSwitch}
+              onLabel={onLabel}
               onRetry={onRetry}
               draft={draft}
             />
@@ -222,6 +229,7 @@ export function App(): JSX.Element {
       <StatusBar />
       <Toasts notices={notices} />
       <AskDialog />
+      <McpElicitDialog />
 
       {settingsOpen && <SettingsDialog config={config} onClose={closeSettings} />}
     </div>

@@ -26,6 +26,8 @@ export const paths = {
   logs: () => join(getDataDir(), 'logs'),
   /** 没选目录的会话在这里自动开一个 guid 目录 */
   projects: () => join(getDataDir(), 'projects'),
+  /** 项目元数据（名称/目录/折叠状态），与会话文件分离 */
+  projectsFile: () => join(getDataDir(), 'projects.json'),
   /** 会话附件暂存根目录，一个会话一个子目录 */
   attachments: () => join(getDataDir(), 'attachments'),
   /** 一个插件一个目录 */
@@ -39,6 +41,8 @@ export const paths = {
   userProfile: () => join(getDataDir(), 'USER.md'),
   /** 用户自定义人格/口吻（存在即注入 system prompt） */
   soul: () => join(getDataDir(), 'SOUL.md'),
+  /** 项目级资源信任决定 */
+  trust: () => join(getDataDir(), 'trust.json'),
   /** 技能目录（模型通过 skills 工具自建自改，agentskills.io 风格的 SKILL.md） */
   skills: () => join(getDataDir(), 'skills'),
   /** 记忆图谱与全息元数据所在目录（与 MEMORY.md 同级） */
@@ -64,6 +68,7 @@ export function migrateLegacyData(legacyRoot: string): number {
     'logs',
     'attachments',
     'projects',
+    'projects.json',
     'plugins',
     'plugins.json',
     'MEMORY.md',

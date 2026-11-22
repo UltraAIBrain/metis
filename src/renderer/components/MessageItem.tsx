@@ -1,8 +1,11 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type { AssistantMessage, BranchInfo, Message, ToolMessage } from '@shared/types'
 import { Markdown } from './Markdown'
 import { ToolCard } from './ToolCard'
 import { formatSize } from '../util'
+
+/** 智能体名称固定，不随所选模型变化。 */
+const AGENT_NAME = 'Metis'
 
 function textOf(m: AssistantMessage): string {
   return m.blocks
@@ -11,11 +14,21 @@ function textOf(m: AssistantMessage): string {
     .join('')
 }
 
+/** 回复时间按本地时区显示，历史消息使用各自持久化的 ts。 */
+function formatMessageTime(ts: number): string {
+  const date = new Date(ts)
+  if (Number.isNaN(date.getTime())) return ''
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
 interface Props {
   message: Message
   branch?: BranchInfo
   onFork: (id: string) => void
   onSwitch: (id: string, dir: -1 | 1) => void
+  onLabel: (id: string, label?: string) => void
+  label?: string
   canFork: boolean
   /** 失败的这条回复就是当前叶子时，才允许"重试这一步"（回退一格重新生成） */
   canRetry?: boolean
@@ -27,10 +40,13 @@ export const MessageItem = memo(function MessageItem({
   branch,
   onFork,
   onSwitch,
+  onLabel,
+  label,
   canFork,
   canRetry,
   onRetry
 }: Props): JSX.Element {
+  const [copied, setCopied] = useState(false)
   if (message.role === 'user') {
     return (
       <div className="msg msg-user">
@@ -57,16 +73,34 @@ export const MessageItem = memo(function MessageItem({
 
   const text = textOf(message)
   const hasTools = message.blocks.some((b) => b.type === 'tool_use')
+  // 工具调用的中间响应不单独挂“回复尾注”，避免每个工具轮都重复模型和时间。
+  const showReplyMeta = message.stopReason !== 'toolUse' || Boolean(text)
+  const timestamp = formatMessageTime(message.ts)
 
   return (
     <div className={`msg msg-assistant ${message.stopReason === 'error' ? 'failed' : ''}`}>
       <div className="msg-head">
         <span className="avatar">M</span>
-        <span className="msg-model">{message.model}</span>
+        <span className="msg-author">{AGENT_NAME}</span>
         {message.stopReason === 'aborted' && <span className="tag">已中止</span>}
         {message.stopReason === 'error' && <span className="tag err">出错</span>}
 
         <div className="msg-tools">
+          {text && (
+            <button
+              className="ghost-btn"
+              type="button"
+              title="复制这条回答"
+              onClick={() => {
+                void navigator.clipboard.writeText(text).then(() => {
+                  setCopied(true)
+                  setTimeout(() => setCopied(false), 1200)
+                })
+              }}
+            >
+              {copied ? '已复制' : '复制'}
+            </button>
+          )}
           {branch && (
             <span className="branch-switch">
               <button type="button" onClick={() => onSwitch(message.id, -1)} disabled={branch.index === 0} title="上一个分支">
@@ -85,6 +119,18 @@ export const MessageItem = memo(function MessageItem({
               </button>
             </span>
           )}
+          {label && <span className="tag msg-label"># {label}</span>}
+          <button
+            className="ghost-btn"
+            type="button"
+            onClick={() => {
+              const next = window.prompt('标签名称（留空清除）', label ?? '')
+              if (next !== null) onLabel(message.id, next.trim() || undefined)
+            }}
+            title="给这条消息加书签"
+          >
+            标签
+          </button>
           {canFork && (
             <button className="ghost-btn" type="button" onClick={() => onFork(message.id)} title="从这条消息分叉出新分支">
               分叉
@@ -108,6 +154,19 @@ export const MessageItem = memo(function MessageItem({
             >
               重试这一步
             </button>
+          )}
+        </div>
+      )}
+      {showReplyMeta && (
+        <div className="msg-meta" title={new Date(message.ts).toLocaleString()}>
+          <span className="msg-meta-model">{message.model}</span>
+          {timestamp && (
+            <>
+              <span className="msg-meta-sep">·</span>
+              <time className="msg-meta-time" dateTime={new Date(message.ts).toISOString()}>
+                {timestamp}
+              </time>
+            </>
           )}
         </div>
       )}

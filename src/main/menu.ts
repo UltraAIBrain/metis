@@ -32,9 +32,8 @@ export function buildMenu(): Menu {
     {
       label: '文件',
       submenu: [
-        { label: '新建项目…', accelerator: 'CmdOrCtrl+N', click: () => send('new-session') },
-        { label: '新建项目并选目录…', accelerator: 'CmdOrCtrl+Shift+N', click: () => send('new-session-pick') },
-        { label: '更换项目目录…', accelerator: 'CmdOrCtrl+Shift+O', click: () => send('change-cwd') },
+        { label: '新建项目…', accelerator: 'CmdOrCtrl+N', click: () => send('new-project') },
+        { label: '在当前项目新建会话', accelerator: 'CmdOrCtrl+Shift+N', click: () => send('new-session') },
         { type: 'separator' },
         { label: '设置…', accelerator: 'CmdOrCtrl+,', click: () => send('settings') },
         { type: 'separator' },

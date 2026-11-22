@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import type { Message, SubagentRun, ToolMessage, Trajectory, TrajectoryStep, TrajectoryTurn } from '@shared/types'
 import { subagentsFile, type SessionStore } from './agent/session'
 
@@ -15,12 +15,27 @@ function userTextOf(m: Extract<Message, { role: 'user' }>): string {
   return [m.text, ...names].filter(Boolean).join('\n')
 }
 
+const MAX_SUBPROCESS_BYTES = 32 * 1024 * 1024
+
+function readTrajectoryLog(file: string): string {
+  const fd = openSync(file, 'r')
+  try {
+    const size = fstatSync(fd).size
+    if (size <= MAX_SUBPROCESS_BYTES) return readFileSync(file, 'utf8')
+    const buf = Buffer.allocUnsafe(MAX_SUBPROCESS_BYTES)
+    readSync(fd, buf, 0, buf.length, size - buf.length)
+    return buf.toString('utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+
 /** 读取子任务过程记录（每个 task 完成时追加一行）；损坏的行跳过；只保留当前分支上的调用 */
 function loadSubProcesses(sessionId: string, branchCallIds: Set<string>): Record<string, SubagentRun> | undefined {
   const file = subagentsFile(sessionId)
   if (!existsSync(file)) return undefined
   const out: Record<string, SubagentRun> = {}
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
+  for (const line of readTrajectoryLog(file).split('\n')) {
     const trimmed = line.trim()
     if (!trimmed) continue
     try {

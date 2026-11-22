@@ -16,7 +16,7 @@ function timeAgo(ts: number): string {
 }
 
 export function StartScreen(): JSX.Element {
-  const hasProjects = useSlice((s) => s.sessions.length > 0)
+  const hasProjects = useSlice((s) => s.projects.length > 0)
   const [query, setQuery] = useState('')
   const [hits, setHits] = useState<SessionSearchHit[] | null>(null)
   const [searching, setSearching] = useState(false)
@@ -58,18 +58,15 @@ export function StartScreen(): JSX.Element {
   return (
     <div className="empty-state">
       <div className="empty-state-mark">M</div>
-      <h2>{hasProjects ? '没有打开的项目' : '新建项目'}</h2>
+      <h2>{hasProjects ? '没有打开的会话' : '新建项目'}</h2>
       <p>
-        每个项目绑定一个工作目录。可以直接新建——第一次发送消息时会在
-        <code>~/.metis/projects</code> 下自动建一个；也可以现在指定一个已有仓库。
+        项目绑定一个工作目录，项目下可以创建多条会话。先选择一个已有仓库或空目录，
+        再开始第一条任务。
       </p>
 
       <div className="start-actions">
-        <button className="btn-primary" type="button" onClick={() => void store.newSession('auto')}>
-          新建项目
-        </button>
-        <button className="btn-ghost" type="button" onClick={() => void store.newSession('pick')}>
-          选择目录…
+        <button className="btn-primary" type="button" onClick={() => void store.createProject()}>
+          新建项目…
         </button>
       </div>
 

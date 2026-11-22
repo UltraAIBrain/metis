@@ -16,7 +16,7 @@
  * 只为自己用的话 `npm link` 更划算，见 README §6。
  */
 const { execFileSync } = require('node:child_process')
-const { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { dirname, join, resolve } = require('node:path')
 
 const root = resolve(__dirname, '..')
@@ -106,25 +106,40 @@ execFileSync(process.execPath, ['--experimental-sea-config', seaConfigPath], { s
 /* ---------------- 4. 复制运行时并注入 ---------------- */
 
 mkdirSync(outDir, { recursive: true })
-copyFileSync(process.execPath, exePath)
+// 先在临时目录生成并验证，成功后才替换正式产物；注入失败不会毁掉上一版。
+const stagedPath = join(workDir, 'metis-staged.exe')
+copyFileSync(process.execPath, stagedPath)
 
-if (process.platform === 'win32') {
-  // node.exe 是签过名的；不摘签名就注入，产物会变成"签名失效"而不是"无签名"
-  try {
-    execFileSync('signtool', ['remove', '/s', exePath], { stdio: 'ignore' })
-    console.log('· 已摘除 node.exe 签名')
-  } catch {
-    console.warn('· 跳过摘签名（未找到 signtool）——注入失败时先执行：signtool remove /s release-cli/metis.exe')
+try {
+  if (process.platform === 'win32') {
+    // node.exe 是签过名的；不摘签名就注入，产物会变成"签名失效"而不是"无签名"
+    try {
+      execFileSync('signtool', ['remove', '/s', stagedPath], { stdio: 'ignore' })
+      console.log('· 已摘除 node.exe 签名')
+    } catch {
+      console.warn('· 跳过摘签名（未找到 signtool）——注入失败时先执行：signtool remove /s release-cli/metis.exe')
+    }
   }
-}
 
-console.log('· 注入 blob…')
-const postjectArgs = [postjectBin, exePath, 'NODE_SEA_BLOB', blobPath, '--sentinel-fuse', SEA_FUSE]
-if (process.platform === 'darwin') postjectArgs.push('--macho-segment-name', 'NODE_SEA')
-execFileSync(process.execPath, postjectArgs, { stdio: 'inherit' })
+  console.log('· 注入 blob…')
+  const postjectArgs = [postjectBin, stagedPath, 'NODE_SEA_BLOB', blobPath, '--sentinel-fuse', SEA_FUSE]
+  if (process.platform === 'darwin') postjectArgs.push('--macho-segment-name', 'NODE_SEA')
+  execFileSync(process.execPath, postjectArgs, { stdio: 'inherit' })
 
-if (process.platform === 'darwin') {
-  console.log('· macOS 需要重新签名才能运行：codesign --sign - release-cli/metis.exe')
+  if (process.platform === 'darwin') {
+    console.log('· ad-hoc 重新签名…')
+    execFileSync('codesign', ['--sign', '-', stagedPath], { stdio: 'inherit' })
+  }
+
+  // 替换前做一次真实启动烟测：blob 损坏、签名失败等都应在覆盖旧版前暴露。
+  console.log('· 验证生成的 CLI…')
+  execFileSync(stagedPath, ['--help'], { stdio: 'ignore', timeout: 30_000 })
+
+  rmSync(exePath, { force: true })
+  renameSync(stagedPath, exePath)
+} catch (err) {
+  rmSync(workDir, { recursive: true, force: true })
+  fail(`CLI 打包失败，上一版 ${exePath} 未被替换：${(err && err.message) || err}`)
 }
 
 /* ---------------- 5. 收尾 ---------------- */

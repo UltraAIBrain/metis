@@ -76,8 +76,9 @@ interface ToolCallAcc {
 }
 
 function mapFinish(reason: string | null | undefined, hasTools: boolean): StopReason {
-  if (hasTools) return 'toolUse'
+  // 长度截断优先于 toolUse：带工具调用的响应也可能被截断，调用方必须知道参数不完整。
   if (reason === 'length') return 'maxTokens'
+  if (hasTools) return 'toolUse'
   if (reason === 'content_filter') return 'stop'
   return 'stop'
 }

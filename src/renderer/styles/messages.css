@@ -2,17 +2,154 @@
 
 /* ------------------------------ 消息区 ------------------------------ */
 
+.messages-shell {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+}
+
 .messages {
   flex: 1;
+  min-width: 0;
   min-height: 0;
   overflow-y: auto;
   scroll-behavior: smooth;
 }
 
+.msg-anchor {
+  min-width: 0;
+}
+
+/* 右侧消息导航：每条用户消息一根短横线，悬停预览、点击回跳。 */
+.msg-nav {
+  position: absolute;
+  top: 50%;
+  right: 10px;
+  z-index: 8;
+  width: 30px;
+  max-height: min(72%, 520px);
+  padding: 6px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 7px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  transform: translateY(-50%);
+}
+
+.msg-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.msg-nav-hit {
+  flex: none;
+  width: 30px;
+  height: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  cursor: pointer;
+}
+
+.msg-nav-hit:focus-visible {
+  outline: 1px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+.msg-nav-bar {
+  display: block;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--muted);
+  opacity: 0.34;
+  transform-origin: right center;
+  transition: opacity 0.12s, transform 0.12s, background 0.12s;
+}
+
+.msg-nav-hit:hover .msg-nav-bar,
+.msg-nav-hit:focus-visible .msg-nav-bar {
+  background: var(--text);
+  opacity: 0.82;
+  transform: scaleX(1.15);
+}
+
+.msg-nav-hit.active .msg-nav-bar {
+  background: var(--text);
+  opacity: 0.62;
+}
+
+.msg-nav-popover {
+  position: absolute;
+  right: 50px;
+  z-index: 30;
+  width: min(320px, calc(100% - 96px));
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.14);
+  transform: translateY(-50%);
+  pointer-events: none;
+  animation: msg-nav-popover-in 0.12s ease-out;
+}
+
+.msg-nav-popover-title {
+  margin-bottom: 5px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.msg-nav-popover-text {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+
+@keyframes msg-nav-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-50%) translateX(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(-50%) translateX(0);
+  }
+}
+
+@media (max-width: 760px) {
+  .messages-inner {
+    padding-right: 28px;
+  }
+
+  .msg-nav,
+  .msg-nav-popover {
+    display: none;
+  }
+}
+
 .messages-inner {
   max-width: 900px;
   margin: 0 auto;
-  padding: 22px 28px 26px;
+  /* 右侧留出消息导航轨的点击区域，避免窄窗口下压住气泡和 diff。 */
+  padding: 22px 44px 26px 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -45,10 +182,37 @@
   flex: none;
 }
 
-.msg-model {
-  font-family: var(--mono);
-  font-size: 11.5px;
+.msg-author {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+/* 回复尾注：模型与时间属于消息元信息，不占助手名称的位置。 */
+.msg-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 10.5px;
+  line-height: 1.4;
   color: var(--muted);
+  opacity: 0.85;
+  user-select: text;
+}
+
+.msg-meta-model {
+  font-family: var(--mono);
+}
+
+.msg-meta-sep {
+  opacity: 0.5;
+}
+
+.msg-meta-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .tag {
@@ -234,8 +398,9 @@
   transform: translateY(0.5px);
 }
 
-.streaming .msg-model {
+.streaming .tag {
   color: var(--accent);
+  border-color: var(--accent-border);
 }
 
 .typing {

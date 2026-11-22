@@ -135,6 +135,7 @@ const AT_SKIP_DIRS = new Set([
   '.next', '.turbo', '.cache'
 ])
 const MAX_SCAN_FILES = 8000
+const MAX_SCAN_ENTRIES = 50_000
 const MAX_READ_BYTES = 256 * 1024
 
 /**
@@ -142,12 +143,13 @@ const MAX_READ_BYTES = 256 * 1024
  * 名字包含匹配（不区分大小写）；最多扫 8000 个文件、返回 30 条，路径短的优先。
  */
 export function searchFiles(cwd: string, query: string): string[] {
-  const q = String(query ?? '').trim().toLowerCase()
+  const q = String(query ?? '').trim().toLowerCase().slice(0, 500)
   if (!q || !existsSync(cwd)) return []
   const hits: { rel: string }[] = []
   let scanned = 0
+  let visited = 0
   const queue: { dir: string; rel: string; depth: number }[] = [{ dir: realpathSync(cwd), rel: '', depth: 0 }]
-  while (queue.length && scanned < MAX_SCAN_FILES && hits.length < 200) {
+  while (queue.length && scanned < MAX_SCAN_FILES && visited < MAX_SCAN_ENTRIES && hits.length < 200) {
     const item = queue.shift()!
     const { dir, rel, depth } = item
     let entries: Dirent[]
@@ -156,6 +158,7 @@ export function searchFiles(cwd: string, query: string): string[] {
     } catch {
       continue
     }
+    visited += entries.length + 1
     for (const e of entries) {
       if (e.isSymbolicLink()) continue
       if (e.isDirectory()) {

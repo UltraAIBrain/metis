@@ -17,6 +17,28 @@ function totalTokens(messages: { role: string; usage?: { input: number; output: 
   return { input, output }
 }
 
+/** 有服务商价格元数据时才估算；未知价格返回 0，不猜固定单价。 */
+function estimateCost(
+  messages: { role: string; model?: string; usage?: { input: number; output: number } }[],
+  pricing: Map<string, { input: number; output: number }>
+): number {
+  let total = 0
+  for (const message of messages) {
+    if (message.role !== 'assistant' || !message.usage || !message.model) continue
+    const price = pricing.get(message.model)
+    if (!price) continue
+    total += (message.usage.input * price.input + message.usage.output * price.output) / 1_000_000
+  }
+  return total
+}
+
+function formatCost(value: number): string {
+  if (value <= 0) return ''
+  if (value < 0.01) return `$${value.toFixed(4)}`
+  if (value < 1) return `$${value.toFixed(3)}`
+  return `$${value.toFixed(2)}`
+}
+
 function short(n: number): string {
   if (n < 1000) return String(n)
   if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`
@@ -61,6 +83,18 @@ export const StatusBar = memo(function StatusBar(): JSX.Element {
   const running = Boolean(id && runningIds.includes(id))
   const queued = id ? queue[id]?.length ?? 0 : 0
   const tokens = totalTokens(session?.messages ?? [])
+  const pricing = new Map<string, { input: number; output: number }>()
+  for (const profile of config.profiles) {
+    for (const option of profile.models ?? []) {
+      if (option.pricing) pricing.set(option.id, option.pricing)
+    }
+  }
+  for (const options of Object.values(modelCache)) {
+    for (const option of options) {
+      if (option.pricing) pricing.set(option.id, option.pricing)
+    }
+  }
+  const cost = estimateCost(session?.messages ?? [], pricing)
   const steps = session?.messages.filter((m) => m.role === 'assistant').length ?? 0
   const profile = sessionProfileOf({ session, config })
   const provider = profile?.label ?? '未配置提供商'
@@ -116,8 +150,16 @@ export const StatusBar = memo(function StatusBar(): JSX.Element {
         </>
       )}
       {tokens.input + tokens.output > 0 && (
-        <span className="status-tokens" title="本会话累计：模型响应步数与 token 用量">
+        <span
+          className="status-tokens"
+          title={
+            cost > 0
+              ? `本会话累计：模型响应步数、token 用量与估算成本（价格来自服务商模型元数据，仅供参考）`
+              : '本会话累计：模型响应步数与 token 用量；该模型未返回价格元数据'
+          }
+        >
           {steps} 步 · ↑{short(tokens.input)} ↓{short(tokens.output)}
+          {cost > 0 ? ` · ≈${formatCost(cost)}` : ''}
         </span>
       )}
       <span className="status-model" title={`${provider} · ${model}`}>

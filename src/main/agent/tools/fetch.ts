@@ -87,19 +87,21 @@ export const fetchTool: AgentTool = {
       throw new ToolError('只支持 http(s) 地址。')
     }
 
+    const abortMessage = (): string =>
+      ctx.signal.aborted ? `请求已中止：${url}` : `请求超时（${TIMEOUT_MS / 1000}s）：${url}`
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(TIMEOUT_MS)])
+
     let res: Response
     try {
       res = await fetch(parsed.toString(), {
         method: 'GET',
         redirect: 'follow',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal,
         headers: { 'user-agent': 'Mozilla/5.0 (compatible; MetisAgent/1.0)' }
       })
     } catch (err) {
       const name = (err as Error).name
-      if (name === 'TimeoutError' || name === 'AbortError') {
-        throw new ToolError(`请求超时（${TIMEOUT_MS / 1000}s）：${url}`)
-      }
+      if (name === 'TimeoutError' || name === 'AbortError') throw new ToolError(abortMessage())
       throw new ToolError(`请求失败：${(err as Error).message}`)
     }
 
@@ -120,24 +122,30 @@ export const fetchTool: AgentTool = {
     }
     const reader = res.body?.getReader()
     let raw = ''
-    if (reader) {
-      const decoder = new TextDecoder('utf-8', { fatal: false })
-      let received = 0
-      const chunks: string[] = []
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        received += value.byteLength
-        if (received > MAX_BODY_BYTES) {
-          await reader.cancel()
-          return { content: `响应体超过 ${MAX_BODY_BYTES} 字节上限；改用 bash 下载到文件再处理。`, isError: true }
+    try {
+      if (reader) {
+        const decoder = new TextDecoder('utf-8', { fatal: false })
+        let received = 0
+        const chunks: string[] = []
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          received += value.byteLength
+          if (received > MAX_BODY_BYTES) {
+            await reader.cancel()
+            return { content: `响应体超过 ${MAX_BODY_BYTES} 字节上限；改用 bash 下载到文件再处理。`, isError: true }
+          }
+          chunks.push(decoder.decode(value, { stream: true }))
         }
-        chunks.push(decoder.decode(value, { stream: true }))
+        chunks.push(decoder.decode())
+        raw = chunks.join('')
+      } else {
+        raw = await res.text()
       }
-      chunks.push(decoder.decode())
-      raw = chunks.join('')
-    } else {
-      raw = await res.text()
+    } catch (err) {
+      const name = (err as Error).name
+      if (name === 'TimeoutError' || name === 'AbortError') throw new ToolError(abortMessage())
+      throw new ToolError(`读取响应失败：${(err as Error).message}`)
     }
 
     const ctype = (res.headers.get('content-type') ?? '').toLowerCase()

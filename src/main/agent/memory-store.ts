@@ -1,5 +1,8 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { paths } from '../paths'
+import { atomicWriteFile } from '../atomic-write'
+import { withFileLock } from '../file-lock'
 
 /**
  * 记忆领域模块：MEMORY.md / USER.md 的读写、条目解析、图谱与全息元数据、
@@ -45,17 +48,29 @@ export function writeUser(content: string): void {
   atomicWrite(paths.userProfile(), content)
 }
 
-/** 原子写：先写临时文件再重命名，避免半截文件 */
+/** 记忆读改写事务的跨进程锁；桌面端与 CLI 可能共用同一个 home。 */
+export function withMemoryWriteLock<T>(fn: () => T): T {
+  return withFileLock(join(paths.memoryDir(), '.memory-write.lock'), fn)
+}
+
+/** 原子写：先写唯一临时文件再重命名，避免半截文件或多进程临时名冲突。 */
 function atomicWrite(file: string, content: string): void {
-  writeFileSync(file + '.tmp', content, 'utf8')
-  renameSync(file + '.tmp', file)
+  atomicWriteFile(file, content)
 }
 
 function readJson<T>(file: string, fallback: T): T {
+  let raw: string
   try {
-    return JSON.parse(readFileSync(file, 'utf8')) as T
-  } catch {
-    return fallback
+    raw = readFileSync(file, 'utf8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return fallback
+    throw err
+  }
+  try {
+    return JSON.parse(raw) as T
+  } catch (err) {
+    // 损坏与“文件不存在”必须区分：用默认值覆盖会永久丢掉图与出处。
+    throw new Error(`记忆元数据已损坏，拒绝覆盖：${file}（${(err as Error).message}）`)
   }
 }
 
@@ -165,7 +180,13 @@ export function buildMemoryInjection(query: string, budget: number): string {
   if (raw.length <= budget) return raw
 
   const entries = parseEntries(raw)
-  const graph = loadGraph()
+  // 图损坏只影响检索扩展，不能阻断整个会话；写操作仍会明确拒绝覆盖。
+  let graph: MemoryGraph
+  try {
+    graph = loadGraph()
+  } catch {
+    graph = { nextId: 1, edges: [] }
+  }
   const relevant = scoreEntries(query, entries, graph)
     .slice(0, 10)
     .map((h) => h.entry)

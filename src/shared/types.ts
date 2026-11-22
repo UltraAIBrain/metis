@@ -14,6 +14,33 @@ export type StopReason = 'stop' | 'toolUse' | 'maxTokens' | 'aborted' | 'error'
 
 export type ShellKind = 'auto' | 'powershell' | 'cmd' | 'bash'
 
+/** 项目级资源（AGENTS.md / .metis）的信任策略 */
+export type ProjectTrustPolicy = 'ask' | 'always' | 'never'
+
+/** MCP server 请求客户端采样时的授权策略 */
+export type McpSamplingPolicy = 'ask' | 'always' | 'never'
+
+/** MCP elicitation（elicitation/create）表单字段：由 requestedSchema.properties 转换而来 */
+export interface McpElicitField {
+  name: string
+  description?: string
+  /** 枚举候选值（来自 enum）；为空表示自由输入 */
+  options?: string[]
+  required?: boolean
+}
+
+/** MCP server 在设置页的状态快照 */
+export interface McpServerStatus {
+  name: string
+  tools: string[]
+  resources: number
+  prompts: number
+  transport: 'stdio' | 'http' | 'sse'
+  error?: string
+  /** OAuth 需要用户授权时给出的浏览器地址 */
+  authUrl?: string
+}
+
 /**
  * 思考强度：与 GLM-5.x 的 reasoning_effort 一一对应（low / high / max）。
  * 其他协议按各自字段映射，模型不支持时会自动退回不传。
@@ -109,6 +136,8 @@ export interface ToolMessage {
   content: string
   isError: boolean
   meta?: ToolMeta
+  /** 工具返回的结构化数据，不进入模型上下文 */
+  structured?: unknown
 }
 
 export type Message = UserMessage | AssistantMessage | ToolMessage
@@ -133,6 +162,19 @@ export interface SessionSummary {
   messageCount: number
   /** 是否置顶（置顶的排在列表最前） */
   pinned?: boolean
+  /** 所属项目；项目以工作目录为边界，一个项目可以有多条会话 */
+  projectId?: string
+}
+
+/** 项目：绑定一个工作目录，下面可以有多个会话。 */
+export interface ProjectInfo {
+  id: string
+  name: string
+  cwd: string
+  createdAt: number
+  updatedAt: number
+  /** 侧栏折叠状态 */
+  collapsed?: boolean
 }
 
 /** 某条消息在兄弟分支中的位置，用于 UI 的 1/3 切换器。 */
@@ -146,6 +188,8 @@ export interface SessionView {
   title: string
   /** 该会话（项目）绑定的工作目录 */
   cwd: string
+  /** 所属项目；旧数据或未指定目录的草稿可能为空 */
+  projectId?: string
   createdAt: number
   updatedAt: number
   leafId: string | null
@@ -157,6 +201,8 @@ export interface SessionView {
   thinking?: ThinkingEffort
   messages: Message[]
   branch: Record<string, BranchInfo>
+  /** 用户书签：messageId -> label */
+  labels?: Record<string, string>
 }
 
 /* ------------------------------------------------------------------ */
@@ -179,6 +225,8 @@ export interface ModelOption {
   maxOutput?: number
   /** 支持的输入模态 */
   inputs?: ModelInput[]
+  /** 每 1M tokens 的美元价格；仅服务商返回价格元数据时存在 */
+  pricing?: { input: number; output: number }
   /** 参数来源：api = 接口返回，catalog = 内置表推断 */
   metaSource?: 'api' | 'catalog'
 }
@@ -209,6 +257,10 @@ export interface PublicConfig {
   maxTokens: number
   shell: ShellKind
   thinking: ThinkingEffort
+  /** 上下文接近窗口上限时是否自动压缩（保留最近消息） */
+  autoCompact: boolean
+  projectTrust: ProjectTrustPolicy
+  mcpSampling: McpSamplingPolicy
   lastSessionId?: string
 }
 
@@ -231,6 +283,9 @@ export interface ConfigPatch {
   maxTokens?: number
   shell?: ShellKind
   thinking?: ThinkingEffort
+  autoCompact?: boolean
+  projectTrust?: ProjectTrustPolicy
+  mcpSampling?: McpSamplingPolicy
 }
 
 export interface ModelListRequest {
@@ -301,9 +356,19 @@ export type AgentEvent =
   | { type: 'assistant_start'; sessionId: string; messageId: string; model: string }
   | { type: 'text_delta'; sessionId: string; messageId: string; delta: string }
   | { type: 'tool_start'; sessionId: string; callId: string; name: string; input: Record<string, unknown> }
+  /** 工具执行中的一行进度（不落盘），用于长命令反馈 */
+  | { type: 'tool_update'; sessionId: string; callId: string; name: string; text: string }
   | { type: 'tool_end'; sessionId: string; message: ToolMessage }
   | { type: 'assistant_end'; sessionId: string; message: AssistantMessage }
-  | { type: 'steering_queued'; sessionId: string; text: string; pending: number }
+  | {
+      type: 'steering_queued'
+      sessionId: string
+      text: string
+      pending: number
+      /** steer = 当前任务下一步注入；followUp = 当前任务结束后提交 */
+      mode?: 'steer' | 'followUp'
+    }
+  | { type: 'follow_up_started'; sessionId: string; text: string; queuedId: string; manual?: boolean }
   /**
    * 子智能体的工具活动（只用于界面进度反馈，不落盘）。
    * taskCallId 是父会话里 task 工具调用的 id，用于 task 结束时清理。
@@ -323,6 +388,17 @@ export type AgentEvent =
   | { type: 'ask_question'; sessionId: string; callId: string; question: string; options: string[] }
   /** 提问已回答、取消或超时，移除对应的待答卡片 */
   | { type: 'ask_closed'; sessionId: string; callId: string }
+  /** MCP server 发起 elicitation 反向请求：渲染层弹一次性表单，答案经 IPC mcp:elicit-answer 回填 */
+  | {
+      type: 'mcp_elicit'
+      sessionId: string
+      callId: string
+      server: string
+      message: string
+      fields: McpElicitField[]
+    }
+  /** MCP elicitation 已回答、取消或超时，移除对应的待答表单 */
+  | { type: 'mcp_elicit_closed'; sessionId: string; callId: string }
   /** 会话第一次真正开始运行时，自动创建了项目目录 */
   | { type: 'session_cwd'; sessionId: string; cwd: string }
   /** 上下文压缩完成：当前分支已切到摘要新分支，原分支完整保留 */
@@ -345,6 +421,7 @@ export type AgentEvent =
 export interface Bootstrap {
   config: PublicConfig
   sessions: SessionSummary[]
+  projects: ProjectInfo[]
   appVersion: string
   platform: string
   dataDir: string

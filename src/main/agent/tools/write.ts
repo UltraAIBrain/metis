@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { atomicWriteFile } from '../../atomic-write'
 import type { AgentTool, ToolResult } from './types'
 import { asString, formatBytes, relPath, resolveInside } from './util'
 
@@ -28,7 +29,7 @@ export const writeTool: AgentTool = {
     const existed = existsSync(abs)
     mkdirSync(dirname(abs), { recursive: true })
     const bytes = Buffer.byteLength(content, 'utf8')
-    writeFileSync(abs, content, 'utf8')
+    atomicWriteFile(abs, content)
 
     const rel = relPath(ctx.workspace, abs)
     ctx.log('tool.write', { path: abs, bytes, existed })

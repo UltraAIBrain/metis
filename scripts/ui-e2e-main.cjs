@@ -24,7 +24,7 @@ if (process.env.ELECTRON_RUN_AS_NODE) {
   return
 }
 
-const { app, BrowserWindow } = require('electron')
+const { app, BrowserWindow, ipcMain } = require('electron')
 const http = require('node:http')
 const { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
@@ -137,6 +137,8 @@ const home = mkdtempSync(join(tmpdir(), 'metis-ui-'))
 process.env.METIS_HOME = home
 process.env.PI_DESKTOP_HOME = home // 顺带屏蔽 ~/.pidesktop 的自动迁移
 mkdirSync(join(home, 'sessions'), { recursive: true })
+const projectDir = join(home, 'project')
+mkdirSync(projectDir, { recursive: true })
 
 let win = null
 app.on('browser-window-created', (_e, w) => {
@@ -192,6 +194,10 @@ async function run() {
   }
   await sleep(400) // 等 React 首帧 + bootstrap
 
+  // 文件对话框是唯一被替换的边界；项目创建、会话落盘和侧栏分组都走真实逻辑。
+  ipcMain.removeHandler('dialog:pick-dir')
+  ipcMain.handle('dialog:pick-dir', () => projectDir)
+
   // 注意用 some 而不是 querySelector：同一条消息会渲染成多个节点，
   // 只取第一个的话，"某条助手消息含某文本"会误判
   const has = (sel, text) =>
@@ -229,6 +235,7 @@ async function run() {
   await wait(() => has('.btn-primary', '新建'), '起始页出现')
   await click('.btn-primary')
   await wait(async () => (await count('.composer textarea')) === 1, '输入区出现')
+  await wait(() => has('.project-name', 'project'), '项目出现在侧栏')
   check((await count('.session-row')) === 0, '草稿会话不写入侧栏')
 
   /* 2. 发送 → 流式 → 工具卡片 → 落盘 */
@@ -237,7 +244,30 @@ async function run() {
   await wait(() => has('.msg-user', 'WRITE-FILE'), '用户消息上屏')
   await wait(() => has('.tool-card', 'write'), '工具卡片出现')
   await wait(() => has('.msg-assistant', '全部完成'), '助手回复完成')
+  const replyChrome = await ev(`(() => {
+    const msgs = [...document.querySelectorAll('.msg-assistant')]
+    return {
+      heads: msgs.map((m) => m.querySelector('.msg-head')?.textContent ?? ''),
+      metas: msgs.map((m) => m.querySelector('.msg-meta')?.textContent ?? '')
+    }
+  })()`)
+  check(
+    replyChrome.heads.every((head) => head.includes('Metis') && !head.includes('mock-ui')),
+    '助手名称固定为智能体名',
+    JSON.stringify(replyChrome.heads)
+  )
+  check(
+    replyChrome.metas.some((meta) => meta.includes('mock-ui') && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(meta)),
+    '回复末尾显示模型与日期时间',
+    JSON.stringify(replyChrome.metas)
+  )
   check((await count('.session-row')) >= 1, '首个回合后会话出现在侧栏')
+  check((await count('.project-sessions .session-row')) === 1, '会话嵌套在项目下')
+  const firstMeta = readFileSync(
+    join(home, 'sessions', readdirSync(join(home, 'sessions')).find((f) => f.endsWith('.meta.json'))),
+    'utf8'
+  )
+  check(Boolean(JSON.parse(firstMeta).projectId), '会话记录了所属项目')
 
   const jsonl = readdirSync(join(home, 'sessions')).filter((f) => f.endsWith('.jsonl'))
   check(jsonl.length === 1, '会话 JSONL 已落盘', `${jsonl.length} 个文件`)
@@ -282,6 +312,49 @@ async function run() {
   await click('.statusbar-btn')
   await wait(() => has('.msg-user', '上下文压缩摘要'), '压缩后切到摘要分支')
   check((await count('.msg-user')) === 1, '压缩后分支只剩摘要根')
+
+  /* 6. 同一项目下创建第二条会话 */
+  await click('.project-row .project-icon-btn')
+  await wait(async () => (await count('.composer textarea')) === 1 && (await count('.msg-user')) === 0, '项目下新会话草稿')
+  await type('.composer textarea', 'SECOND 第二个会话')
+  await click('.btn-send')
+  await wait(() => has('.msg-user', 'SECOND'), '第二个会话上屏')
+  await wait(() => has('.msg-assistant', '全部完成'), '第二个会话完成')
+  await wait(async () => (await count('.session-row')) === 2, '同一项目出现两条会话')
+  check((await count('.project-row')) === 1, '两条会话共用同一个项目')
+
+  const metas = readdirSync(join(home, 'sessions'))
+    .filter((file) => file.endsWith('.meta.json'))
+    .map((file) => JSON.parse(readFileSync(join(home, 'sessions', file), 'utf8')))
+  check(metas.length === 2 && new Set(metas.map((meta) => meta.projectId)).size === 1, '两条会话属于同一项目')
+
+  /* 7. 右侧面板拖拽线与面板左边框对齐 */
+  const panelToggle = await ev(`(() => {
+    const btn = document.querySelector('.topbar-right button[aria-label="功能面板"]')
+    if (!btn) return null
+    const before = btn.getAttribute('aria-pressed')
+    // localStorage 可能让面板默认已展开；只在收起时点击，避免把已开面板关掉。
+    if (!document.querySelector('.side-panel')) btn.click()
+    return { before, hadPanel: Boolean(document.querySelector('.side-panel')) }
+  })()`)
+  await wait(
+    async () => (await count('.side-panel')) === 1,
+    `功能面板打开 ${JSON.stringify(panelToggle)}`
+  )
+  const splitAlign = await ev(`(() => {
+    const split = document.querySelector('.pane-split-panel')
+    const panel = document.querySelector('.side-panel')
+    if (!split || !panel) return null
+    const s = split.getBoundingClientRect()
+    const p = panel.getBoundingClientRect()
+    // .pane-split-panel::after 在 9px 手柄内从 3.5px 起、宽 2px，视觉中心偏移 4.5px
+    return { delta: Math.abs(s.left + 4.5 - p.left), splitLeft: s.left, panelLeft: p.left }
+  })()`)
+  check(
+    Boolean(splitAlign && splitAlign.delta <= 0.75),
+    '右侧面板拖拽线与左边框对齐',
+    JSON.stringify(splitAlign)
+  )
 }
 
 app.whenReady().then(async () => {

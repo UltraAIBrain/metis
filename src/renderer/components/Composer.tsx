@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ClipboardEvent } from 'react'
 import type { PickedFile } from '@shared/types'
-import { DRAFT_ID, store, type SendOutcome } from '../store'
+import { isDraftId, store, type SendOutcome } from '../store'
 import { formatSize } from '../util'
 import { SessionDir } from './SessionDir'
 import { SessionModelPicker } from './SessionModelPicker'
@@ -15,13 +15,24 @@ interface Props {
   model: string
   /** 当前模型是否接受图片输入；不支持时图片附件会被拦下并说明原因 */
   supportsImages: boolean
-  onSend: (sessionId: string, text: string, files: PickedFile[]) => Promise<SendOutcome | null>
+  onSend: (
+    sessionId: string,
+    text: string,
+    files: PickedFile[],
+    mode?: 'steer' | 'followUp'
+  ) => Promise<SendOutcome | null>
   onAbort: () => void
 }
 
 const MAX_PENDING = 8
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
+/** 所有会话草稿的附件字节预算；淘汰最旧的非当前草稿，避免 Uint8Array 长期堆积。 */
+const MAX_DRAFT_BYTES = 128 * 1024 * 1024
+
+function draftBytes(files: PickedFile[]): number {
+  return files.reduce((n, f) => n + f.bytes.byteLength, 0)
+}
 
 /** 输入中的 @ 引用补全状态：start/end 是 @token 在文本里的区间 */
 interface AtMenu {
@@ -62,9 +73,20 @@ export const Composer = memo(function Composer({
   useEffect(() => {
     if (previousSession.current === sessionId) return
     const previous = previousSession.current
+    const saved = [...drafts.current.values()]
+    const replacedBytes = draftBytes(drafts.current.get(previous)?.pending ?? [])
+    let totalBytes = draftBytes(pending) + saved.reduce((n, d) => n + draftBytes(d.pending), 0) - replacedBytes
+    for (const [id, draft] of [...drafts.current.entries()]) {
+      if (totalBytes <= MAX_DRAFT_BYTES) break
+      if (id === previous || id === sessionId) continue
+      drafts.current.delete(id)
+      totalBytes -= draftBytes(draft.pending)
+    }
     drafts.current.set(previous, { value, pending })
     previousSession.current = sessionId
-    if (previous === DRAFT_ID && sending) {
+    // 只把“草稿自动落盘得到的新会话”当作同一输入上下文；
+    // 用户若在 request 返回前切到已有会话，必须恢复目标会话自己的草稿并复位发送态。
+    if (isDraftId(previous) && sending && store.isDraftSendSession(sessionId)) {
       drafts.current.set(sessionId, { value, pending })
       return
     }
@@ -210,7 +232,7 @@ export const Composer = memo(function Composer({
 
   /** 发送前把 @引用 的文件内联成文本附件（草稿会话 / 读不到的保持原样，只提示一次） */
   const resolveMentions = async (text: string): Promise<PickedFile[]> => {
-    if (sessionId === DRAFT_ID || !text.includes('@')) return []
+    if (isDraftId(sessionId) || !text.includes('@')) return []
     const paths = [...new Set([...text.matchAll(MENTION_RE)].map((m) => m[1]))]
     if (!paths.length) return []
     const room = MAX_PENDING - pending.length
@@ -233,22 +255,32 @@ export const Composer = memo(function Composer({
     if (e.dataTransfer?.files?.length) void ingestFileList(e.dataTransfer.files)
   }
 
-  const submit = (): void => {
+  const submit = (mode: 'steer' | 'followUp' = 'steer'): void => {
     const text = value.trim()
     if ((!text && !pending.length) || disabled || staging || sending) return
+    if (!supportsImages && pending.some((f) => looksLikeImage(f))) {
+      store.notify('warn', '当前模型不支持图片输入，请移除图片或切换支持图片的模型')
+      return
+    }
     const originalValue = value
     const files = pending
     const targetSession = sessionId
     setSending(true)
     void resolveMentions(text)
-      .then((extra) => onSend(targetSession, text, [...files, ...extra]))
+      .then((extra) => onSend(targetSession, text, [...files, ...extra], mode))
       .then((outcome) => {
         if (!outcome) return
+        // React effect 可能晚于 IPC 返回；草稿自动落盘时即使 sessionRef 还是旧草稿，
+        // 也必须复位发送态，否则会永久卡在“发送中”。
+        const autoCreated =
+          isDraftId(targetSession) &&
+          store.isDraftSendSession(outcome.sessionId) &&
+          sessionRef.current === targetSession
+        if (sessionRef.current !== outcome.sessionId && !autoCreated) return
         if (outcome.ok) {
           drafts.current.delete(targetSession)
           drafts.current.delete(outcome.sessionId)
         }
-        if (sessionRef.current !== outcome.sessionId) return
         setSending(false)
         if (!outcome.ok) return
         setValue((current) => (current === originalValue ? '' : current))
@@ -261,6 +293,16 @@ export const Composer = memo(function Composer({
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+    // Alt+↑ 取回 follow-up 队列，放回编辑器而不是丢掉或直接执行。
+    if (e.altKey && e.key === 'ArrowUp') {
+      e.preventDefault()
+      void store.takeQueue().then((texts) => {
+        if (!texts.length) return
+        setValue((current) => [current.trim(), ...texts].filter(Boolean).join('\n'))
+        store.notify('info', `已取回 ${texts.length} 条排队消息`)
+      })
+      return
+    }
     // @ 补全菜单开着时：方向键移动、Enter/Tab 选中、Esc 关闭（此时 Enter 不发送）
     if (atMenu && atMenu.items.length) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -291,7 +333,8 @@ export const Composer = memo(function Composer({
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
-      submit()
+      // Alt+Enter 把任务放到当前任务结束之后；普通 Enter 仍作为 steering。
+      submit(running && e.altKey ? 'followUp' : 'steer')
     }
   }
 
@@ -416,7 +459,7 @@ export const Composer = memo(function Composer({
             <button
               className={`btn-send ${running ? 'queue' : ''}`}
               type="button"
-              onClick={submit}
+              onClick={() => submit('steer')}
               disabled={(!value.trim() && !pending.length) || disabled || staging || sending}
               title={running ? '追加到当前任务' : '发送（Enter）'}
             >
@@ -438,7 +481,7 @@ export const Composer = memo(function Composer({
           {running ? ' · ' : ''}
           {running ? (
             <>
-              <kbd>Esc</kbd> 停止
+              <kbd>Enter</kbd> 追加 · <kbd>Alt</kbd>+<kbd>Enter</kbd> 结束后提交 · <kbd>Alt</kbd>+<kbd>↑</kbd> 取回队列 · <kbd>Esc</kbd> 停止
             </>
           ) : null}
         </span>

@@ -1,10 +1,14 @@
-import type { ShellKind, ThinkingEffort } from '@shared/types'
+import type { McpSamplingPolicy, ProjectTrustPolicy, ShellKind, ThinkingEffort } from '@shared/types'
+import { isDraftId, store, useSlice } from '../../store'
 
 export interface RuntimeValues {
   temperature: string
   maxTokens: string
   shell: ShellKind
   thinking: ThinkingEffort
+  autoCompact: boolean
+  projectTrust: ProjectTrustPolicy
+  mcpSampling: McpSamplingPolicy
 }
 
 const LEVELS: { id: ThinkingEffort; label: string; hint: string }[] = [
@@ -20,6 +24,7 @@ export function RuntimeTab({
   values: RuntimeValues
   onChange: (patch: Partial<RuntimeValues>) => void
 }): JSX.Element {
+  const session = useSlice((state) => state.session)
   return (
     <>
       <div className="field">
@@ -67,6 +72,96 @@ export function RuntimeTab({
             onChange={(e) => onChange({ maxTokens: e.target.value })}
           />
           <p className="field-hint">0 = 自动跟随模型上限；思考也计入这里。</p>
+        </div>
+      </div>
+
+      <div className="field">
+        <label>自动压缩</label>
+        <div className="choice-row">
+          <button
+            type="button"
+            className={`choice ${values.autoCompact ? 'active' : ''}`}
+            onClick={() => onChange({ autoCompact: true })}
+          >
+            <span className="choice-label">开启</span>
+            <span className="choice-hint">接近窗口上限时自动压缩并保留最近消息</span>
+          </button>
+          <button
+            type="button"
+            className={`choice ${!values.autoCompact ? 'active' : ''}`}
+            onClick={() => onChange({ autoCompact: false })}
+          >
+            <span className="choice-label">关闭</span>
+            <span className="choice-hint">只使用手动 /compact</span>
+          </button>
+        </div>
+        <p className="field-hint">
+          仅在一轮正常收尾、队列为空且上下文剩余不足 10% 时触发；原分支完整保留。
+        </p>
+      </div>
+
+      <div className="field">
+        <label>项目资源信任</label>
+        <div className="choice-row">
+          {([
+            ['ask', '询问', '无人确认时拒绝加载'],
+            ['always', '总是信任', '自动加载 AGENTS.md 和 .metis/prompts'],
+            ['never', '从不信任', '只加载用户级资源']
+          ] as const).map(([value, label, hint]) => (
+            <button
+              key={value}
+              type="button"
+              className={`choice ${values.projectTrust === value ? 'active' : ''}`}
+              onClick={() => onChange({ projectTrust: value })}
+            >
+              <span className="choice-label">{label}</span>
+              <span className="choice-hint">{hint}</span>
+            </button>
+          ))}
+        </div>
+        <p className="field-hint">
+          项目级 AGENTS.md、.metis/prompts 和项目技能可能影响模型；CLI 可用 /trust allow|deny 按目录决定。
+        </p>
+        {session?.cwd && !isDraftId(session.id) && (
+          <div className="choice-row" style={{ marginTop: 8 }}>
+            <button
+              type="button"
+              className="choice"
+              onClick={() => void store.setProjectTrust(true)}
+            >
+              <span className="choice-label">信任当前项目</span>
+              <span className="choice-hint">{session.cwd}</span>
+            </button>
+            <button
+              type="button"
+              className="choice"
+              onClick={() => void store.setProjectTrust(false)}
+            >
+              <span className="choice-label">取消当前项目信任</span>
+              <span className="choice-hint">下一次运行恢复为未信任</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="field">
+        <label>MCP sampling</label>
+        <div className="choice-row">
+          {([
+            ['ask', '逐次询问', '每次 MCP 请求采样都先确认'],
+            ['always', '自动允许', '直接用当前模型响应，消耗额度'],
+            ['never', '禁止', '拒绝所有 MCP 采样请求']
+          ] as const).map(([value, label, hint]) => (
+            <button
+              key={value}
+              type="button"
+              className={`choice ${values.mcpSampling === value ? 'active' : ''}`}
+              onClick={() => onChange({ mcpSampling: value })}
+            >
+              <span className="choice-label">{label}</span>
+              <span className="choice-hint">{hint}</span>
+            </button>
+          ))}
         </div>
       </div>
 

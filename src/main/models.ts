@@ -93,6 +93,17 @@ interface ApiMeta {
   contextWindow?: number
   maxOutput?: number
   inputs?: ModelInput[]
+  pricing?: { input: number; output: number }
+}
+
+/** OpenRouter 风格 pricing 是“每 token 美元”，统一换算成每 1M tokens。 */
+function pickPricing(obj: Record<string, unknown>): { input: number; output: number } | undefined {
+  const raw = obj.pricing as Record<string, unknown> | undefined
+  if (!raw) return undefined
+  const input = Number(raw.prompt ?? raw.input)
+  const output = Number(raw.completion ?? raw.output)
+  if (!Number.isFinite(input) || !Number.isFinite(output) || input < 0 || output < 0) return undefined
+  return { input: input * 1_000_000, output: output * 1_000_000 }
 }
 
 function apiMeta(obj: Record<string, unknown>): ApiMeta {
@@ -110,7 +121,8 @@ function apiMeta(obj: Record<string, unknown>): ApiMeta {
       'top_provider.max_completion_tokens',
       'limits.max_output_tokens'
     ]),
-    inputs: pickInputs(obj)
+    inputs: pickInputs(obj),
+    pricing: pickPricing(obj)
   }
 }
 
@@ -126,6 +138,7 @@ function withMeta(id: string, base: ModelOption, meta: ApiMeta): ModelOption {
     contextWindow,
     maxOutput,
     inputs: meta.inputs ?? cat.inputs,
+    pricing: meta.pricing,
     metaSource: fromApi ? 'api' : contextWindow || maxOutput ? 'catalog' : undefined
   }
 }
@@ -168,6 +181,21 @@ function normalizeAnthropic(payload: unknown): ModelOption[] {
     out.push(withMeta(id, { id, label: asString(obj.display_name) || undefined }, apiMeta(obj)))
   }
   return out
+}
+
+/** 保存的凭据只能复用于同一协议和同一 origin，不能跟随用户临时输入的 Base URL 转发。 */
+export function canReuseCredentials(
+  savedProtocol: Protocol,
+  savedBaseUrl: string,
+  requestedProtocol: Protocol,
+  requestedBaseUrl: string
+): boolean {
+  if (savedProtocol !== requestedProtocol) return false
+  try {
+    return new URL(savedBaseUrl).origin === new URL(requestedBaseUrl).origin
+  } catch {
+    return false
+  }
 }
 
 /**

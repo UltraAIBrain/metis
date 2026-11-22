@@ -103,6 +103,75 @@ function seedMarkdownSession() {
     id: 's_otherfixture', title: '另一回归会话', cwd: '', createdAt: now - 8000,
     updatedAt: now - 7000, leafId: null, entryCount: 0, model: 'smoke-model'
   }), 'utf8')
+  seedNavigatorSession(now)
+  writeFileSync(join(home, 'config.json'), JSON.stringify({
+    version: 2,
+    lastCwd: '',
+    activeProfileId: 'mock',
+    profiles: [{
+      id: 'mock', label: 'Mock', protocol: 'openai',
+      baseUrl: 'http://127.0.0.1:1/v1', models: [{ id: 'smoke-model' }]
+    }],
+    model: 'smoke-model',
+    temperature: 0.2,
+    maxTokens: 0,
+    shell: 'auto',
+    thinking: 'high'
+  }, null, 2), 'utf8')
+  writeFileSync(join(home, 'rogue.html'), '<!doctype html><html><body>rogue frame</body></html>', 'utf8')
+  mkdirSync(join(home, 'workspace'), { recursive: true })
+}
+
+/** 右侧消息导航夹具：三条用户消息 + 足够长的回复，确保初始位于底部且可回跳。 */
+function seedNavigatorSession(now) {
+  const messages = []
+  for (let i = 1; i <= 3; i++) {
+    messages.push({
+      role: 'user',
+      id: `u-nav-${i}`,
+      ts: now - 10000 + i * 100,
+      text: `第${['一', '二', '三'][i - 1]}个问题`
+    })
+    messages.push({
+      role: 'assistant',
+      id: `a-nav-${i}`,
+      ts: now - 10000 + i * 100 + 10,
+      model: 'smoke-model',
+      provider: 'openai',
+      stopReason: 'stop',
+      usage: { input: 20, output: 30 },
+      blocks: [{
+        type: 'text',
+        text: `第${['一', '二', '三'][i - 1]}个回答\n\n${'导航预览内容用于验证右侧消息轨道。'.repeat(18)}`
+      }]
+    })
+  }
+  const entries = messages.map((message, index) => ({
+    type: 'message',
+    id: message.id,
+    parentId: index === 0 ? null : messages[index - 1].id,
+    ts: message.ts,
+    message
+  }))
+  writeFileSync(
+    join(home, 'sessions', 's_navfixture.jsonl'),
+    entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n',
+    'utf8'
+  )
+  writeFileSync(
+    join(home, 'sessions', 's_navfixture.meta.json'),
+    JSON.stringify({
+      id: 's_navfixture',
+      title: '导航回归会话',
+      cwd: '',
+      createdAt: now - 10000,
+      updatedAt: now - 9000,
+      leafId: messages[messages.length - 1].id,
+      entryCount: messages.length,
+      model: 'smoke-model'
+    }, null, 2),
+    'utf8'
+  )
 }
 
 const rendererErrors = []
@@ -187,16 +256,97 @@ async function rendererRegressions(win) {
     ipcMain.handle(channel, handler)
   }
 
+  // 原生目录选择在自动测试里固定到夹具目录；项目创建/持久化仍走真实 IPC。
+  replace('dialog:pick-dir', () => join(home, 'workspace'))
+
+  // 右侧消息导航：用户消息计数、悬停预览、点击回跳到对应轮次。
+  await selectSession('导航回归会话')
+  await waitFor(
+    () => evaluate("document.querySelectorAll('.msg-nav-hit').length === 3"),
+    'message navigator marks'
+  )
+  await waitFor(
+    () => evaluate("document.querySelector('.messages').scrollTop > 100"),
+    'navigator fixture scrolled to bottom'
+  )
+  await evaluate(`(() => {
+    const hit = document.querySelectorAll('.msg-nav-hit')[1]
+    hit.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+  })()`)
+  await visible('.msg-nav-popover-title', '第二个问题')
+  await visible('.msg-nav-popover-text', '第二个回答')
+  await click('.msg-nav-hit')
+  await waitFor(
+    () => evaluate("document.querySelector('.messages').scrollTop < 40"),
+    'navigator click jump'
+  )
+
+  // 重复“新建项目”必须拿到新的内存草稿，不能把上一项目的输入带过去。
+  await selectSession('渲染自检会话')
+  await click('.project-head-add')
+  await visible('.project-name', 'workspace')
+  await input('.composer textarea', '旧草稿不能带到新项目')
+  await click('.project-head-add')
+  await waitFor(
+    () => evaluate("document.querySelector('.composer textarea').value === ''"),
+    'new draft input reset'
+  )
+  await selectSession('渲染自检会话')
+
+  // 草稿发送中切到已有会话：目标会话的草稿与发送按钮不能被草稿会话污染。
+  await selectSession('另一回归会话')
+  await input('.composer textarea', 'B 的草稿')
+  await selectSession('渲染自检会话')
+  let releaseNew
+  let newStarted = false
+  const createdView = (id) => ({
+    id,
+    title: '',
+    cwd: '',
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    leafId: null,
+    messages: [],
+    branch: {}
+  })
+  replace('session:new', () => {
+    newStarted = true
+    return new Promise((resolve) => {
+      releaseNew = () => resolve(createdView('s_createddraft'))
+    })
+  })
+  const sent = []
+  replace('chat:send', (_event, id, text) => { sent.push({ id, text }); return { queued: false } })
+  await click('.project-head-add')
+  await waitFor(
+    () => evaluate("document.querySelector('.project-row.active .project-name')?.textContent.includes('workspace')"),
+    'project draft active'
+  )
+  await input('.composer textarea', 'A 正在发送')
+  await click('.btn-send')
+  await waitFor(() => newStarted, 'draft session creation started')
+  await selectSession('另一回归会话')
+  await waitFor(
+    () => evaluate("document.querySelector('.composer textarea').value === 'B 的草稿'"),
+    'target draft restored during in-flight draft creation'
+  )
+  releaseNew()
+  await delay(120)
+  check(
+    await evaluate("document.querySelector('.composer textarea').value === 'B 的草稿' && !document.querySelector('.btn-send').disabled"),
+    'in-flight draft send overwrote target session draft or kept send disabled'
+  )
+  await selectSession('渲染自检会话')
+  sent.length = 0
+
   // A delayed @ reference must never send A's text or attachment to session B.
   let releaseRead
   let readStarted = false
-  const sent = []
   replace('fs:search', () => [])
   replace('fs:read', async () => {
     readStarted = true
     return new Promise((resolve) => { releaseRead = resolve })
   })
-  replace('chat:send', (_event, id, text) => { sent.push({ id, text }); return { queued: false } })
   await input('.composer textarea', '读取 @fixture.txt')
   await click('.btn-send')
   await waitFor(() => readStarted, '@ reference read started')
@@ -318,7 +468,7 @@ async function rendererRegressions(win) {
   await waitFor(() => retryCalls.length === 1, 'retry requested')
   check(retryCalls[0] === 's_mdfixture', 'retry dispatched to the active session')
 
-  console.log('Renderer regressions passed · @ reference session switch + ask lifecycle + file request races + browser address commit + retry step')
+  console.log('Renderer regressions passed · message navigator + draft isolation + @ reference switch + ask lifecycle + file request races + browser address commit + retry step')
 }
 
 async function run() {
@@ -418,10 +568,36 @@ async function run() {
   check(ui.snakeIntact, 'snake_case_name was mangled by italic parsing')
 
   await rendererRegressions(win)
+
+  // 即使另一个窗口拿到了同一份 preload，也不能调用主窗口的特权 IPC。
+  const rogue = new BrowserWindow({
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, '../out/preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true
+    }
+  })
+  try {
+    await rogue.loadFile(join(home, 'rogue.html'))
+    const denied = await rogue.webContents.executeJavaScript(`(async () => {
+      try {
+        await window.pi.bootstrap()
+        return false
+      } catch (err) {
+        return String(err).includes('拒绝')
+      }
+    })()`)
+    check(denied, 'untrusted BrowserWindow was allowed to invoke privileged IPC')
+  } finally {
+    rogue.destroy()
+  }
+
   check(rendererErrors.length === 0, `renderer errors: ${rendererErrors.join(' | ')}`)
 
   finished = true
-  console.log(`Electron smoke passed · window + sandbox + preload + IPC + context menu + markdown · ${home}`)
+  console.log(`Electron smoke passed · window + sandbox + preload + IPC isolation + context menu + markdown · ${home}`)
   app.quit()
 }
 

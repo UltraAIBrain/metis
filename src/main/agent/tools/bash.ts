@@ -1,16 +1,19 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ShellKind } from '@shared/types'
 import type { AgentTool, ToolResult } from './types'
 import { asOptionalNumber, asString, ToolError } from './util'
 
 const MAX_OUTPUT_BYTES = 200_000
+/** 完整输出落盘上限；模型看到截断文本，UI / 脚本可取回完整内容。 */
+const FULL_OUTPUT_BYTES = 5_000_000
 const DEFAULT_TIMEOUT_SEC = 120
 const MAX_TIMEOUT_SEC = 600
 
 interface ShellPlan {
-  mode: 'encoded' | 'shell'
+  mode: 'encoded' | 'shell' | 'argv'
   file: string
   args: string[]
 }
@@ -51,7 +54,8 @@ function planFor(kind: ShellKind, command: string): ShellPlan {
     return { mode: 'shell', file: 'cmd.exe', args: [] }
   }
 
-  return { mode: 'shell', file: isWin ? 'bash.exe' : '/bin/bash', args: [] }
+  // bash 必须直接走 argv；Windows 的通用 shell 路径会按 cmd.exe 规则拼 /d /s /c。
+  return { mode: 'argv', file: isWin ? 'bash.exe' : '/bin/bash', args: ['-c', command] }
 }
 
 /**
@@ -84,9 +88,14 @@ function killTree(child: ChildProcess): void {
     }
   } else {
     try {
-      child.kill('SIGKILL')
+      // POSIX 子进程以独立进程组启动；负 PID 才会连同 shell 的后台子进程一起终止。
+      process.kill(-child.pid, 'SIGKILL')
     } catch {
-      /* 已退出 */
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* 已退出 */
+      }
     }
   }
 }
@@ -120,9 +129,10 @@ export const bashTool: AgentTool = {
     return await new Promise<ToolResult>((resolve) => {
       let child: ChildProcess
       try {
+        const detached = process.platform !== 'win32'
         child =
-          plan.mode === 'encoded'
-            ? spawn(plan.file, plan.args, { cwd: ctx.workspace, windowsHide: true, env: shellEnv() })
+          plan.mode === 'encoded' || plan.mode === 'argv'
+            ? spawn(plan.file, plan.args, { cwd: ctx.workspace, windowsHide: true, env: shellEnv(), detached })
             : spawn(command, { cwd: ctx.workspace, shell: plan.file, windowsHide: true, env: shellEnv() })
       } catch (err) {
         resolve({ content: `Error: 无法启动 shell：${(err as Error).message}`, isError: true })
@@ -130,12 +140,21 @@ export const bashTool: AgentTool = {
       }
 
       const chunks: Buffer[] = []
+      const fullChunks: Buffer[] = []
       let bytes = 0
+      let fullBytes = 0
       let truncated = false
       let timedOut = false
       let settled = false
+      let lastProgressAt = 0
 
       const append = (b: Buffer): void => {
+        if (fullBytes < FULL_OUTPUT_BYTES) {
+          const room = FULL_OUTPUT_BYTES - fullBytes
+          const kept = b.subarray(0, room)
+          fullChunks.push(kept)
+          fullBytes += kept.length
+        }
         if (bytes + b.length > MAX_OUTPUT_BYTES) {
           const room = MAX_OUTPUT_BYTES - bytes
           if (room > 0) chunks.push(b.subarray(0, room))
@@ -147,8 +166,32 @@ export const bashTool: AgentTool = {
         bytes += b.length
       }
 
-      child.stdout?.on('data', append)
-      child.stderr?.on('data', append)
+      // 长命令每 800ms 上报最后一行，既能让界面“活起来”，又不会刷爆事件流。
+      const reportProgress = (b: Buffer): void => {
+        if (settled || !ctx.progress) return
+        const lines = b
+          .toString('utf8')
+          .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          // PowerShell 的非交互输出会带 CLIXML 包装，不能当命令进度展示。
+          .filter((line) => Boolean(line) && !/^(#< CLIXML|<Objs|<S S=|<\/Objs>)/.test(line))
+        const text = lines[lines.length - 1]?.slice(0, 160)
+        if (!text) return
+        const now = Date.now()
+        if (now - lastProgressAt < 800) return
+        lastProgressAt = now
+        ctx.progress(text)
+      }
+
+      child.stdout?.on('data', (b: Buffer) => {
+        append(b)
+        reportProgress(b)
+      })
+      child.stderr?.on('data', (b: Buffer) => {
+        append(b)
+        reportProgress(b)
+      })
 
       const timer = setTimeout(() => {
         timedOut = true
@@ -182,12 +225,32 @@ export const bashTool: AgentTool = {
 
         const body = output || '(no output)'
         const isError = aborted || timedOut || (code !== null && code !== 0)
+        // 模型只看到 200KB 截断文本；更长的完整输出写到临时文件，供 UI / codemode 读取。
+        let fullOutputPath: string | undefined
+        if (fullBytes > MAX_OUTPUT_BYTES) {
+          try {
+            fullOutputPath = join(tmpdir(), `metis-bash-${Date.now()}-${process.pid}.log`)
+            writeFileSync(fullOutputPath, Buffer.concat(fullChunks))
+            footerParts.push(`完整输出：${fullOutputPath}`)
+          } catch {
+            fullOutputPath = undefined
+          }
+        }
         ctx.log('tool.bash', { cmd: command.slice(0, 200), code, durationMs, truncated, timedOut, aborted })
 
         resolve({
           content: `${body}\n\n[${footerParts.join(' · ')}]`,
           isError,
-          meta: { kind: 'bash', exitCode: code, durationMs, truncated, timedOut }
+          meta: { kind: 'bash', exitCode: code, durationMs, truncated, timedOut },
+          structured: {
+            output,
+            truncated,
+            fullOutputPath,
+            exitCode: code,
+            durationMs,
+            timedOut,
+            aborted
+          }
         })
       }
 

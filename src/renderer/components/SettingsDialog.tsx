@@ -43,7 +43,10 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
 
     maxTokens: String(config.maxTokens),
     shell: config.shell,
-    thinking: config.thinking
+    thinking: config.thinking,
+    autoCompact: config.autoCompact !== false,
+    projectTrust: config.projectTrust ?? 'ask',
+    mcpSampling: config.mcpSampling ?? 'ask'
   })
 
   const api = useModelDrafts(config)
@@ -126,7 +129,10 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
 
       maxTokens: Number(runtime.maxTokens) || 0,
       shell: runtime.shell as ShellKind,
-      thinking: runtime.thinking
+      thinking: runtime.thinking,
+      autoCompact: runtime.autoCompact,
+      projectTrust: runtime.projectTrust,
+      mcpSampling: runtime.mcpSampling
     })
     if (!ok) setSaving(false)
   }

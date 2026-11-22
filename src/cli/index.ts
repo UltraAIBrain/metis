@@ -8,21 +8,65 @@
  * 上面的 shebang 是 `npm link` / `npm i -g` 后能直接敲 metis 的前提（Windows 的 .cmd
  * shim 不需要它，macOS/Linux 的符号链接需要）。rollup / esbuild 都会把它提到产物首行。
  */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import readline from 'node:readline'
-import { initPaths, paths } from '../main/paths'
+import { spawnSync } from 'node:child_process'
+import pkg from '../../package.json'
+import { getDataDir, initPaths, paths } from '../main/paths'
 import { Logger } from '../main/logger'
-import { ConfigStore, fallbackSecretBox } from '../main/config'
+import { ConfigStore, fallbackSecretBox, type StoredProfile } from '../main/config'
 import { SessionStore } from '../main/agent/session'
-import { AgentRunner } from '../main/agent/runner'
+import { AgentRunner, type QueuedMessage } from '../main/agent/runner'
 import { pluginHost } from '../main/plugins'
+import { mcpHost } from '../main/mcp'
 import { attachmentLimit, MAX_ATTACHMENTS, MAX_IMAGE_BYTES, pickMime, stageAttachment } from '../main/attachments'
-import { startLogin } from '../main/oauth'
+import { startLogin, type LoginHandle } from '../main/oauth'
+import { formatTokens, resolveContextWindow } from '../shared/model-catalog'
+import { PRESETS, presetById } from '../shared/providers'
+import {
+  LOGIN_PROVIDER_PRESETS,
+  loginProviderById,
+  normalizeLoginProvider
+} from './login-presets'
 import { answerAsk, bindAskCloseDelivery, bindAskDelivery } from '../main/agent/tools/ask'
+import {
+  answerMcpElicit,
+  bindElicitCloseDelivery,
+  bindElicitDelivery,
+  elicit,
+  fieldsFromSchema
+} from '../main/mcp-elicit'
 import { buildTrajectory } from '../main/trajectory'
 import { trajectoryToMarkdown } from '../main/trajectory-md'
-import type { AgentEvent, AssistantMessage, ToolMessage } from '../shared/types'
+import {
+  SLASH_MENU_PAGE_SIZE,
+  buildSlashMenu,
+  builtinCommandNames,
+  clipDisplay,
+  displayWidth,
+  findCommand,
+  helpText,
+  padDisplay,
+  setExtraCommands,
+  slashCompleter,
+  suggestCommands
+} from './slash'
+import {
+  clearProjectTrust,
+  hasProjectResources,
+  isProjectTrusted,
+  projectTrustDecision,
+  setProjectTrust
+} from '../main/trust'
+import {
+  expandPromptTemplate,
+  loadPromptTemplates,
+  templateCommandName,
+  templateUsage,
+  type PromptTemplate
+} from './prompt-templates'
+import type { AgentEvent, AssistantMessage, Attachment, McpElicitField, ToolMessage } from '../shared/types'
 
 /* ---------------- 终端着色（检测 TTY，管道输出自动去色） ---------------- */
 
@@ -33,10 +77,45 @@ const c = {
   green: (s: string): string => (isTTY ? `\x1b[32m${s}\x1b[0m` : s),
   red: (s: string): string => (isTTY ? `\x1b[31m${s}\x1b[0m` : s),
   yellow: (s: string): string => (isTTY ? `\x1b[33m${s}\x1b[0m` : s),
-  bold: (s: string): string => (isTTY ? `\x1b[1m${s}\x1b[0m` : s)
+  bold: (s: string): string => (isTTY ? `\x1b[1m${s}\x1b[0m` : s),
+  italic: (s: string): string => (isTTY ? `\x1b[3m${s}\x1b[0m` : s)
 }
+const PROMPT = c.cyan('▌ ')
+const ANSI_RESET = isTTY ? '\x1b[0m' : ''
+const THINKING_STYLE = isTTY ? '\x1b[3m\x1b[2m' : ''
+const USER_BLOCK_STYLE = isTTY ? '\x1b[48;2;30;58;74m\x1b[38;2;235;240;245m' : ''
+let slashMenuOpen = false
+let paintingSlashMenu = false
+/** 面板占用的 6 行在关闭后仍可复用，避免反复输入 / 时每次都向下滚动。 */
+let slashPanelReserved = false
+/** 提示符显示是幂等状态：后台会话结束、ask 恢复等多条路径都会尝试重画。 */
+let promptVisible = false
+let promptMode: 'login' | 'key' | 'ask' | 'normal' | '' = ''
+
+/** 登录选择器：服务商 → 认证方式 → 模型，TTY 下用 ↑/↓ 菜单而不是平铺长列表。 */
+let loginPicker: LoginPickerState | null = null
+let loginPendingKey: { profileId: string } | null = null
+let loginPanelOpen = false
+let loginPanelReserved = false
+
 const write = (s: string): void => {
+  if (!paintingSlashMenu && s) {
+    if (slashMenuOpen) closeSlashMenu()
+    if (loginPicker) dismissLoginPicker()
+    if (loginPendingKey) dismissLoginKeyInput()
+    slashPanelReserved = false
+    promptVisible = false
+    promptMode = ''
+  }
   process.stdout.write(s)
+}
+
+/** 模型/仓库/工具输出是不可信文本：剥掉 ANSI、OSC 与其余控制字符，保留换行和制表。 */
+function terminalSafe(s: string): string {
+  return s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0080-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
 }
 
 /* ---------------- 状态 ---------------- */
@@ -46,9 +125,20 @@ const logger = new Logger('info')
 let config!: ConfigStore
 let sessions!: SessionStore
 let runner: AgentRunner
+/** 无界面模式接管事件流；为 null 时才走交互式 renderEvent。 */
+let headlessSink: ((event: AgentEvent) => void) | null = null
 let sessionId = ''
-let pendingAttachments: import('../shared/types').Attachment[] | undefined
+let pendingAttachments: Attachment[] | undefined
+/** 当前会话可用的 Markdown 提示模板；项目模板覆盖同名用户模板。 */
+let promptTemplates: PromptTemplate[] = []
+let promptTemplateWarnings: string[] = []
 let thinkingShown = false
+let thinkingStreaming = false
+let textOpen = false
+/** 本轮运行累计：最大上下文输入 + 总输出，用于底部状态栏。 */
+let runMaxInput = 0
+let runOutput = 0
+let statusShownForRun = false
 /** 正在运行的会话集合：run_start/run_end 无条件更新，与当前显示的会话解耦，切换后不会卡住 */
 const runningIds = new Set<string>()
 const toolStartedAt = new Map<string, number>()
@@ -56,14 +146,58 @@ let rlRef: readline.Interface | null = null
 let sigintPending = false
 /** 已决定退出：此后的 prompt 都跳过，免得"再见"后面再冒出一个 › */
 let quitting = false
-/** 模型反问（ask 工具）挂起时存在；此时下一行输入是答案，不是新消息 */
-let pendingAsk: { callId: string; question: string; options: string[] } | null = null
+interface CliAsk {
+  sessionId: string
+  callId: string
+  question: string
+  options: string[]
+}
 
-/** 统一退出：先关日志，留一拍让 stdout/日志流 flush，避免 process.exit 丢缓冲 */
+/** 每个会话的提问按到达顺序排队；只展示当前会话的队首，后台问题不会被错答。 */
+const askQueue: CliAsk[] = []
+let pendingAsk: CliAsk | null = null
+
+/** MCP elicitation 表单：字段顺序收集（终端版的“一次性表单”），填完统一提交。 */
+interface CliElicit {
+  sessionId: string
+  callId: string
+  server: string
+  message: string
+  fields: McpElicitField[]
+}
+const elicitQueue: CliElicit[] = []
+let pendingElicit: CliElicit | null = null
+let elicitIndex = 0
+let elicitValues: Record<string, string> = {}
+
+/** 统一退出：关闭 readline，等待 stdout 队列 flush；2 秒兜底防止异常流永久挂住。 */
 function exitSoon(code: number): void {
   quitting = true
+  commandQueue.length = 0
+  closeSlashMenu()
+  loginPicker = null
+  loginPendingKey = null
+  disableKeyMask()
+  closeLoginPanel()
+  if (titleTimer) {
+    clearInterval(titleTimer)
+    titleTimer = null
+  }
+  if (isTTY) process.stdout.write(ANSI_RESET)
   logger.close()
-  setTimeout(() => process.exit(code), 80).unref?.()
+  rlRef?.close()
+  let done = false
+  const finish = (): void => {
+    if (done) return
+    done = true
+    process.exit(code)
+  }
+  const fallback = setTimeout(finish, 2_000)
+  fallback.unref?.()
+  process.stdout.write('', () => {
+    clearTimeout(fallback)
+    finish()
+  })
 }
 
 function isRunning(): boolean {
@@ -71,7 +205,7 @@ function isRunning(): boolean {
 }
 
 function short(s: string, n = 88): string {
-  const one = s.replace(/\s+/g, ' ').trim()
+  const one = terminalSafe(s).replace(/\s+/g, ' ').trim()
   return one.length > n ? `${one.slice(0, n)}…` : one
 }
 
@@ -88,38 +222,355 @@ function metaLine(m: ToolMessage): string {
 
 /* ---------------- 事件渲染 ---------------- */
 
+function wrapDisplay(text: string, width: number): string[] {
+  const out: string[] = []
+  for (const paragraph of text.split('\n')) {
+    if (!paragraph) {
+      out.push('')
+      continue
+    }
+    let line = ''
+    let used = 0
+    for (const char of paragraph) {
+      const w = displayWidth(char)
+      if (used + w > width && line) {
+        out.push(line)
+        line = ''
+        used = 0
+      }
+      line += char
+      used += w
+    }
+    out.push(line)
+  }
+  return out.length ? out : ['']
+}
+
+/** readline 回车后会留在下一行；清掉上一块输入回显，避免用户消息出现两次。 */
+function clearInputEcho(line: string, promptWidth = 2): void {
+  const columns = process.stdout.columns || 100
+  // readline 可能收到粘贴的控制字符/制表符；按终端实际显示宽度估行，避免清行错位。
+  const visibleLine = terminalSafe(line).replace(/\r/g, '').replace(/\t/g, '  ')
+  const rows = Math.max(1, Math.ceil((promptWidth + displayWidth(visibleLine)) / Math.max(1, columns)))
+  write(`\x1b[${rows}A`)
+  for (let i = 0; i < rows; i++) {
+    write('\r\x1b[2K')
+    if (i < rows - 1) write('\x1b[1B')
+  }
+  if (rows > 1) write(`\x1b[${rows - 1}A`)
+  write('\r')
+}
+
+/** 用户消息：全宽蓝色块，和参考图的消息层级一致。管道输出不重现输入。 */
+function renderUserBlock(text: string, attachments?: import('../shared/types').Attachment[]): void {
+  if (!isTTY) return
+  const columns = process.stdout.columns || 100
+  const inner = Math.max(8, columns - 4)
+  const suffix = attachments?.length ? `\n[附件 ${attachments.length}]` : ''
+  const lines = wrapDisplay(
+    `${terminalSafe(text)}${suffix}`.replace(/\r/g, '').replace(/\t/g, '  '),
+    inner
+  )
+  write('\n')
+  for (const line of lines) {
+    write(`${USER_BLOCK_STYLE} ${padDisplay(line, inner)} ${ANSI_RESET}\n`)
+  }
+  write('\n')
+}
+
+function closeThinkingBlock(): void {
+  if (!thinkingStreaming) return
+  write(`${ANSI_RESET}\n\n`)
+  thinkingStreaming = false
+}
+
+function tokenText(n: number): string {
+  if (n <= 0) return '0'
+  if (n >= 1_000_000) {
+    const millions = n / 1_000_000
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`
+  }
+  if (n >= 1000) {
+    const thousands = n / 1000
+    return `${thousands >= 10 ? Math.round(thousands) : thousands.toFixed(1)}k`
+  }
+  return String(n)
+}
+
+/** 尽量使用系统剪贴板；无可用命令时返回 false，由调用方降级提示。 */
+function copyToClipboard(text: string): boolean {
+  const run = (command: string, args: string[]): boolean => {
+    try {
+      return spawnSync(command, args, { input: text, encoding: 'utf8' }).status === 0
+    } catch {
+      return false
+    }
+  }
+  if (process.platform === 'win32') return run('clip', [])
+  if (process.platform === 'darwin') return run('pbcopy', [])
+  return run('xclip', ['-selection', 'clipboard'])
+}
+
+/** 回答结束后的状态栏：本轮用量、上下文占用、模型与思考强度。 */
+function renderStatusBar(model?: string): void {
+  const columns = process.stdout.columns || 100
+  const binding = currentBinding()
+  const shownModel = terminalSafe(model || binding.modelId || '未选择')
+  const cached = config.profileById(binding.profileId)?.models?.find((item) => item.id === shownModel)
+  const window = resolveContextWindow(shownModel, cached)
+  const pct = window ? Math.min(999.9, (runMaxInput / window) * 100) : 0
+  const pctText = (Math.round(pct * 10) / 10).toFixed(1)
+  const windowText = window
+    ? window >= 1_000_000
+      ? `${(window / 1_000_000).toFixed(1)}M`
+      : formatTokens(window)
+    : ''
+  const auto = config.load().maxTokens === 0 ? ' (auto)' : ''
+  const context = window ? `${pctText}%/${windowText}${auto}` : `${tokenText(runMaxInput)}${auto}`
+  const price = cached?.pricing
+  const cost = price
+    ? (runMaxInput * price.input + runOutput * price.output) / 1_000_000
+    : 0
+  const costText = cost > 0 ? `  ≈$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(3)}` : ''
+  const left = `↑${tokenText(runMaxInput)} ↓${tokenText(runOutput)}  ctx ${context}${costText}`
+  const thinking = sessions.meta(sessionId).thinking ?? config.load().thinking
+  const right = `(${binding.profileId}) ${shownModel} • ${thinking}`
+  const width = Math.max(20, columns - 4)
+
+  write(`\n${c.dim('─'.repeat(width))}\n`)
+  const gap = width - displayWidth(left) - displayWidth(right)
+  if (gap >= 2) {
+    write(`  ${c.dim(left)}${' '.repeat(gap)}${c.dim(right)}\n\n`)
+  } else {
+    write(`  ${c.dim(left)}\n`)
+    write(`${' '.repeat(Math.max(0, width - displayWidth(right)))}${c.dim(right)}\n\n`)
+  }
+  statusShownForRun = true
+}
+
+function queuedCount(session: string): number {
+  return runner.followUpCount(session)
+}
+
+const RUN_SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+let runSpinnerFrame = 0
+let titleTimer: NodeJS.Timeout | null = null
+
+function updateTerminalTitle(): void {
+  if (!isTTY) return
+  const queue = queuedCount(sessionId)
+  const running = runningIds.size
+  const title =
+    running > 0
+      ? `${RUN_SPINNER[runSpinnerFrame % RUN_SPINNER.length]} metis · 运行中${
+          running > 1 ? ` ${running}` : ''
+        }${queue ? ` · 队列 ${queue}` : ''}`
+      : queue
+        ? `metis · 队列 ${queue}`
+        : 'metis'
+  if (running > 0 && !titleTimer) {
+    titleTimer = setInterval(() => {
+      runSpinnerFrame = (runSpinnerFrame + 1) % RUN_SPINNER.length
+      updateTerminalTitle()
+    }, 500)
+    titleTimer.unref?.()
+  } else if (running === 0 && titleTimer) {
+    clearInterval(titleTimer)
+    titleTimer = null
+  }
+  process.stdout.write(`\x1b]0;${title}\x07`)
+}
+
+function enqueueTask(
+  session: string,
+  text: string,
+  attachments?: Attachment[],
+  hint = '当前任务正常结束后自动提交；中止后 /queue run'
+): QueuedMessage {
+  const task = runner.enqueueFollowUp(session, text, attachments)
+  if (session === sessionId) {
+    write(
+      `\n  ${c.cyan('↳')} 已加入待提交队列 ${c.bold(`#${task.id}`)} ${c.dim(
+        `· ${hint}（共 ${queuedCount(session)} 条）`
+      )}\n`
+    )
+    write(`    ${c.dim(`${short(text, 60)} · /queue 查看 · /queue clear 清空`)}\n`)
+  }
+  updateTerminalTitle()
+  return task
+}
+
+/** 提交当前会话队列的下一条；runner 会把 follow-up 作为新任务启动。 */
+function startNextQueued(session: string, _reason: 'auto' | 'manual'): boolean {
+  if (runner.isRunning(session)) return false
+  try {
+    const started = runner.startNextFollowUp(session)
+    updateTerminalTitle()
+    return started
+  } catch (err) {
+    if (session === sessionId) write(`${c.red('提交队列任务失败：' + (err as Error).message)}\n`)
+    updateTerminalTitle()
+    return false
+  }
+}
+
+/** 统一提交用户消息：运行中入待提交队列，暂停队列时追加，空闲时直接启动。 */
+function submitUserTask(text: string, attachments?: Attachment[]): void {
+  if (!text.trim() && !attachments?.length) return
+  if (runner.isRunning(sessionId)) {
+    enqueueTask(sessionId, text, attachments)
+    return
+  }
+  if (queuedCount(sessionId) > 0) {
+    enqueueTask(sessionId, text, attachments, '队列暂停中，/queue run 继续')
+    replPrompt()
+    return
+  }
+  renderUserBlock(text, attachments)
+  try {
+    runner.send(sessionId, text, attachments)
+  } catch (err) {
+    write(`${c.red('发送失败：' + (err as Error).message)}\n`)
+    replPrompt()
+  }
+}
+
+/** `!cmd` 执行并交给模型；`!!cmd` 只执行，不把输出送进上下文。 */
+async function runShellShortcut(line: string): Promise<void> {
+  const toModel = !line.startsWith('!!')
+  const command = line.replace(/^!+/, '').trim()
+  if (!command) {
+    write('用法：!command 执行并交给模型，!!command 仅执行\n')
+    replPrompt()
+    return
+  }
+  const cwd = sessions.meta(sessionId).cwd || process.cwd()
+  write(`  ${c.dim(`$ ${command}`)}\n`)
+  try {
+    const { bashTool } = await import('../main/agent/tools/bash')
+    const result = await bashTool.run(
+      { command },
+      {
+        workspace: cwd,
+        shell: config.load().shell,
+        signal: new AbortController().signal,
+        log: () => {},
+        sessionId,
+        callId: ''
+      }
+    )
+    write(`${terminalSafe(result.content)}\n`)
+    if (toModel) {
+      submitUserTask(`[本地命令] ${command}\n\n${result.content}`)
+    } else {
+      replPrompt()
+    }
+  } catch (err) {
+    write(`${c.red(`命令执行失败：${(err as Error).message}`)}\n`)
+    replPrompt()
+  }
+}
+
+/** 正常结束后自动提交下一条；中止/出错时保留队列，等用户 /queue run。 */
+function advanceQueueAfterRun(session: string, status: 'done' | 'aborted' | 'error'): boolean {  if (status !== 'done') {
+    updateTerminalTitle()
+    return false
+  }
+  // 压缩期间不启动新任务，否则摘要新分支会被新消息插入。
+  if (session === sessionId && compacting) {
+    updateTerminalTitle()
+    return false
+  }
+  const started = startNextQueued(session, 'auto')
+  updateTerminalTitle()
+  return started
+}
+
+/** 切换显示目标或开始新 run 时，清掉上一轮的用量/思考/正文状态，避免跨会话污染状态栏。 */
+function resetRunRenderState(): void {
+  closeThinkingBlock()
+  runMaxInput = 0
+  runOutput = 0
+  statusShownForRun = false
+  thinkingShown = false
+  thinkingStreaming = false
+  textOpen = false
+}
+
 function renderEvent(e: AgentEvent): void {
+  let queueStarted = false
   // 运行状态无条件跟踪（否则切换会话后旧 run 的 run_end 被过滤，running 会永远卡住）；
   // 其余输出按当前会话路由：切走后旧会话的事件不再往新会话的终端里打
-  if (e.type === 'run_start') runningIds.add(e.sessionId)
+  if (e.type === 'run_start') {
+    runningIds.add(e.sessionId)
+    if (e.sessionId === sessionId) {
+      resetRunRenderState()
+      const queued = queuedCount(e.sessionId)
+      write(
+        `  ${c.yellow('◐ 智能体运行中')} ${c.dim(
+          `· 新输入会加入待提交队列${queued ? `（当前 ${queued} 条）` : ''} · Ctrl+C 中止`
+        )}\n`
+      )
+    }
+    updateTerminalTitle()
+  }
   if (e.type === 'run_end') {
     runningIds.delete(e.sessionId)
     // 复位必须发生在会话过滤之前：切到别的会话时下面会早退，
     // 漏掉复位会让下一次 Ctrl+C 被误判成"第二次"，直接强退、任务来不及收尾
     sigintPending = false
+    queueStarted = advanceQueueAfterRun(e.sessionId, e.status)
   }
   if ('sessionId' in e && e.sessionId !== sessionId) {
-    if (e.type === 'run_end' && runningIds.size === 0 && !quitting) rlRef?.prompt()
+    if (e.type === 'run_end' && runningIds.size === 0 && !quitting && !queueStarted) replPrompt()
     return
   }
   switch (e.type) {
     case 'session_cwd':
-      write(`  ${c.dim(`📁 工作目录：${e.cwd}`)}\n`)
+      write(
+        `  ${c.dim(
+          `📁 工作目录：${short(e.cwd, Math.max(16, (process.stdout.columns || 100) - 30))}`
+        )}\n`
+      )
+      // 惰性目录确定后才能发现项目级 .metis/prompts 与 MCP。
+      reloadPromptTemplates(false)
+      void mcpHost.reload(e.cwd, isProjectTrusted(e.cwd, config.load().projectTrust ?? 'ask'))
       break
     case 'assistant_start':
+      closeThinkingBlock()
       write('\n')
       thinkingShown = false
+      textOpen = false
       break
     case 'thinking_delta':
-      if (!thinkingShown) {
-        write(`  ${c.dim('⋯ 思考中')}\n`)
+      if (textOpen || !terminalSafe(e.delta)) break
+      if (!isTTY) {
+        if (!thinkingShown) {
+          write(`  ${c.dim('⋯ 思考中')}\n`)
+          thinkingShown = true
+        }
+        break
+      }
+      if (!thinkingStreaming) {
+        write(`  ${c.dim('思考')}\n  ${THINKING_STYLE}`)
+        thinkingStreaming = true
         thinkingShown = true
       }
+      write(terminalSafe(e.delta).replace(/\n/g, '\n  '))
       break
     case 'text_delta':
-      write(e.delta)
+      closeThinkingBlock()
+      if (e.delta) {
+        write(terminalSafe(e.delta))
+        textOpen = true
+      }
       break
     case 'tool_start': {
+      closeThinkingBlock()
+      if (textOpen) {
+        write('\n')
+        textOpen = false
+      }
       toolStartedAt.set(e.callId, Date.now())
       const input = (e.input ?? {}) as Record<string, unknown>
       const arg = typeof input.command === 'string' ? short(input.command)
@@ -127,9 +578,13 @@ function renderEvent(e: AgentEvent): void {
         : e.name === 'task' && typeof input.label === 'string' ? `子任务「${input.label}」${typeof input.prompt === 'string' ? ` · ${short(input.prompt, 60)}` : ''}`
         : e.name === 'ask' && typeof input.question === 'string' ? `「${short(input.question, 40)}」`
         : ''
-      write(`  ${c.cyan('⏺ ' + e.name)} ${c.dim(arg)}\n`)
+      // 工具活动用左侧圆点和名称，参数压暗，避免连续工具步骤盖过正文。
+      write(`  ${c.cyan('⏺')} ${c.bold(e.name)}${arg ? ` ${c.dim(arg)}` : ''}\n`)
       break
     }
+    case 'tool_update':
+      if (e.text.trim()) write(`    ${c.dim(`… ${short(e.text, Math.max(24, (process.stdout.columns || 100) - 12))}`)}\n`)
+      break
     case 'tool_end': {
       const started = toolStartedAt.get(e.message.toolCallId)
       toolStartedAt.delete(e.message.toolCallId)
@@ -141,25 +596,58 @@ function renderEvent(e: AgentEvent): void {
     }
     case 'assistant_end': {
       const m = e.message as AssistantMessage
-      const usage = m.usage ? c.dim(` · in ${m.usage.input} / out ${m.usage.output}`) : ''
-      if (m.stopReason === 'error') write(`\n  ${c.red('本轮出错：' + (m.error ?? '').split('\n')[0])}\n`)
-      write(`\n${c.dim(`  π ${m.model}${usage}`)}\n\n`)
+      if (m.usage) {
+        runMaxInput = Math.max(runMaxInput, m.usage.input)
+        runOutput += m.usage.output
+      }
+      closeThinkingBlock()
+      if (textOpen) {
+        write('\n')
+        textOpen = false
+      }
+      if (m.stopReason === 'error') write(`  ${c.red('本轮出错：' + terminalSafe((m.error ?? '').split('\n')[0]))}\n`)
+      // 工具轮（包括被截断的 tool_use）不画状态栏；最终回答后用一行汇总用量和上下文。
+      const hasToolBlocks = m.blocks.some((block) => block.type === 'tool_use')
+      if (!hasToolBlocks && m.stopReason !== 'toolUse') renderStatusBar(m.model)
       break
     }
     case 'steering_queued':
-      write(`  ${c.dim(`↳ 已排队（第 ${e.pending} 条，当前步骤结束后注入）`)}\n`)
+      // follow-up 的入队提示由 enqueueTask 统一渲染；这里只报 steering。
+      if (e.mode !== 'followUp') {
+        write(`  ${c.dim(`↳ 已排队（第 ${e.pending} 条，当前步骤结束后注入）`)}\n`)
+      }
+      break
+    case 'follow_up_started':
+      renderUserBlock(e.text)
+      write(
+        `  ${c.green('▶')} ${e.manual ? '提交队列任务' : '自动提交队列任务'} ${c.dim(
+          `· 剩余 ${queuedCount(e.sessionId)} 条`
+        )}\n`
+      )
       break
     case 'subagent_tool':
       // 子任务进度：否则长任务只有一个 spinner，像卡死
       if (e.phase === 'start') write(`    ${c.dim(`↳ [${e.label}] ${e.name}…`)}\n`)
       break
     case 'notice':
-      write(`  ${c.yellow('! ' + e.text.replace(/\n/g, ' '))}\n`)
+      write(`  ${c.yellow('! ' + terminalSafe(e.text.replace(/\n/g, ' ')))}\n`)
       break
     case 'run_end': {
+      closeThinkingBlock()
+      if (textOpen) {
+        write('\n')
+        textOpen = false
+      }
       if (e.status === 'aborted') write(`  ${c.yellow('已中止')}\n`)
+      if (!statusShownForRun && (runMaxInput > 0 || runOutput > 0)) renderStatusBar()
+      const paused = queuedCount(sessionId)
+      if (e.status !== 'done' && paused) {
+        write(
+          `  ${c.yellow('⏸')} 待提交队列已暂停（${paused} 条）· /queue run 继续 · /queue clear 清空\n`
+        )
+      }
       // 压缩自己也会发 run_end，但提示符由命令队列收尾负责（见 compacting 注释）
-      if (runningIds.size === 0 && !compacting && !quitting) rlRef?.prompt()
+      if (runningIds.size === 0 && !compacting && !quitting && !queueStarted) replPrompt()
       break
     }
     default:
@@ -169,41 +657,769 @@ function renderEvent(e: AgentEvent): void {
 
 /* ---------------- 斜杠命令 ---------------- */
 
-const HELP = [
-  '/help              显示本帮助',
-  '/new [目录]        新建会话（不传目录则自动创建）',
-  '/sessions          列出全部会话',
-  '/switch <编号|id>  切换会话',
-  '/model             查看当前模型与全部候选',
-  '/model use <档案id> <模型名>  绑定本会话模型',
-  '/thinking <low|high|max|reset>  设置思考强度',
-  '/compact           压缩上下文：当前分支总结成摘要，切到摘要新分支（原分支保留）',
-  '/retry             重试上一步：仅当最后一步是失败回复时可用（不新增消息，失败的那次留成兄弟分支）',
-  '/login [档案id]    OpenAI OAuth 登录（ChatGPT 订阅，默认 openai-codex）',
-  '/logout [档案id]   清除 OAuth 登录',
-  '/attach <文件>     给下一条消息带附件（图片 ≤10MB，文本 ≤256KB，一条消息最多 8 个）',
-  '/export [md|json]  导出当前会话运行轨迹',
-  '/memory            显示记忆文件位置（内容由模型通过 memory 工具维护）',
-  '/tools             列出可用工具',
-  '/quit              退出（Ctrl+D 同效；运行中 Ctrl+C 只中止当前任务）'
-].join('\n')
+function writeCommandSuggestions(prefix: string): void {
+  const matches = suggestCommands(prefix)
+  if (!matches.length) {
+    write(`  ${c.dim('输入 / 查看全部命令，或 /help 查看详细说明。')}\n`)
+    return
+  }
+  write(`  ${c.dim('你是不是想找：')}\n`)
+  for (const command of matches) {
+    write(`    ${c.cyan(command.usage)}  ${c.dim(command.desc)}\n`)
+  }
+}
 
-/** 解析 /login、/logout 的档案参数：不传时优先 openai-codex，其次当前激活档案 */
+/* ---------------- 斜杠命令面板 ---------------- */
+
+/** 5 条命令 + 1 行页码/操作提示。 */
+const SLASH_MENU_ROWS = SLASH_MENU_PAGE_SIZE + 1
+let slashSelected = 0
+let slashMenuLine = ''
+/** 菜单打开期间暂时卸掉历史，↑/↓ 只用于选择命令，不会把长历史行画进输入区。 */
+let suspendedHistory: string[] | null = null
+let suspendedHistoryIndex = -1
+
+function editorState(): { line: string; cursor: number; historyIndex: number; history: string[] } | null {
+  return rlRef as unknown as { line: string; cursor: number; historyIndex: number; history: string[] } | null
+}
+
+function suspendHistory(): void {
+  if (suspendedHistory) return
+  const editor = editorState()
+  if (!editor || !Array.isArray(editor.history)) return
+  suspendedHistory = editor.history
+  suspendedHistoryIndex = editor.historyIndex
+  editor.history = []
+  editor.historyIndex = -1
+}
+
+function restoreHistory(): void {
+  if (!suspendedHistory) return
+  const editor = editorState()
+  const history = suspendedHistory
+  const index = suspendedHistoryIndex
+  suspendedHistory = null
+  suspendedHistoryIndex = -1
+  if (!editor) return
+  editor.history = history
+  editor.historyIndex = index
+}
+
+function paintPanel(fn: () => void): void {
+  const previous = paintingSlashMenu
+  paintingSlashMenu = true
+  try {
+    fn()
+  } finally {
+    paintingSlashMenu = previous
+  }
+}
+
+function moveToInputEnd(line: string): void {
+  const width = 2 + displayWidth(line)
+  if (width > 0) write(`\x1b[${width}C`)
+}
+
+/** 清掉已占用的面板行，但保留占用空间，避免拖动整屏内容。 */
+function eraseSlashMenu(): void {
+  if (!isTTY || !slashMenuOpen || !rlRef) return
+  const line = rlRef.line
+  paintPanel(() => {
+    write('\x1b[1B')
+    for (let i = 0; i < SLASH_MENU_ROWS; i++) {
+      write('\r\x1b[2K')
+      if (i < SLASH_MENU_ROWS - 1) write('\x1b[1B')
+    }
+    write(`\x1b[${SLASH_MENU_ROWS}A\r`)
+    moveToInputEnd(line)
+  })
+}
+
+function closeSlashMenu(): void {
+  if (!slashMenuOpen) return
+  eraseSlashMenu()
+  slashMenuOpen = false
+  slashMenuLine = ''
+  restoreHistory()
+}
+
+/** 首次显示时在输入行下方开出固定高度；位于屏幕底部时由终端自然滚动。 */
+function reserveSlashMenu(): void {
+  if (!rlRef) return
+  suspendHistory()
+  paintPanel(() => {
+    write('\n'.repeat(SLASH_MENU_ROWS))
+    write(`\x1b[${SLASH_MENU_ROWS}A\r`)
+    moveToInputEnd(rlRef!.line)
+  })
+  slashPanelReserved = true
+  slashMenuOpen = true
+}
+
+function menuLine(row: { label: string; desc: string; selected: boolean }, labelWidth: number): string {
+  const prefix = row.selected ? c.cyan('➜ ') : '  '
+  const label = padDisplay(row.label, labelWidth)
+  return `${prefix}${row.selected ? c.cyan(label) : label}  ${c.dim(row.desc)}`
+}
+
+function paintSlashMenu(line: string): void {
+  if (!rlRef) return
+  const columns = process.stdout.columns || 100
+  const menu = buildSlashMenu(line, slashSelected, columns)
+  if (!menu) return
+  slashSelected = menu.selected
+
+  if (slashMenuOpen) eraseSlashMenu()
+  else if (!slashPanelReserved) reserveSlashMenu()
+  else {
+    slashMenuOpen = true
+    suspendHistory()
+  }
+
+  const footer = menu.total
+    ? `(${menu.page + 1}/${menu.pages})  ↑/↓ 选择 · Tab 补全 · Enter 执行`
+    : '(0/0)  无匹配命令，继续输入过滤'
+
+  paintPanel(() => {
+    write('\x1b[1B\r')
+    for (let i = 0; i < SLASH_MENU_ROWS; i++) {
+      write('\x1b[2K')
+      const row = menu.rows[i]
+      if (row) {
+        write(menuLine(row, menu.labelWidth))
+      } else if (i === 0 && !menu.rows.length) {
+        write(`  ${c.dim('无匹配命令 · 输入 / 查看全部')}`)
+      } else if (i === SLASH_MENU_ROWS - 1) {
+        write(`  ${c.dim(clipDisplay(footer, Math.max(10, columns - 4)))}`)
+      }
+      if (i < SLASH_MENU_ROWS - 1) write('\x1b[1B\r')
+    }
+    write(`\x1b[${SLASH_MENU_ROWS}A\r`)
+    moveToInputEnd(line)
+  })
+}
+
+function updateSlashMenu(): void {
+  if (!isTTY || !rlRef || pendingAsk || quitting || runner.isRunning(sessionId)) {
+    closeSlashMenu()
+    return
+  }
+  const line = rlRef.line
+  const rows = process.stdout.rows || 24
+  const columns = process.stdout.columns || 100
+  const layoutInvalid = rows < 12 || 2 + displayWidth(line) > columns - 8
+  if (layoutInvalid || rlRef.cursor !== line.length || !line.startsWith('/') || /\s/.test(line)) {
+    closeSlashMenu()
+    // 小窗口/折行会让之前预留的行位置失效，下次必须重新开辟。
+    if (layoutInvalid) slashPanelReserved = false
+    return
+  }
+  if (line !== slashMenuLine) {
+    slashSelected = 0
+    slashMenuLine = line
+  }
+  paintSlashMenu(line)
+}
+
+/** ↑/↓：readline 会先按历史记录改行；下一拍恢复原输入，再移动菜单选择。 */
+function moveSlashSelection(key: 'up' | 'down', originalLine: string): void {
+  if (!slashMenuOpen || !rlRef) return
+  const editor = editorState()
+  if (editor && editor.line !== originalLine) {
+    editor.line = originalLine
+    editor.cursor = originalLine.length
+    paintPanel(() => write(`\r\x1b[2K${PROMPT}${originalLine}`))
+  }
+
+  const columns = process.stdout.columns || 100
+  const menu = buildSlashMenu(originalLine, slashSelected, columns)
+  if (menu?.total) {
+    slashSelected = key === 'up' ? (slashSelected - 1 + menu.total) % menu.total : (slashSelected + 1) % menu.total
+  }
+  updateSlashMenu()
+}
+
+/** Tab：不交给 readline 重绘候选，直接把当前高亮项补到输入行。 */
+function completeSlashSelection(): void {
+  if (!slashMenuOpen || !rlRef) return
+  const line = rlRef.line
+  const menu = buildSlashMenu(line, slashSelected, process.stdout.columns || 100)
+  const picked = menu?.selectedName
+  if (!picked || line === picked) return
+  const editor = editorState()
+  if (!editor) return
+  editor.line = picked
+  editor.cursor = picked.length
+  paintPanel(() => write(`\r\x1b[2K${PROMPT}${picked}`))
+  updateSlashMenu()
+}
+
+/** 回车时把当前高亮命令补全为最终命令；参数仍需用户自己输入。 */
+function acceptSlashSelection(): void {
+  if (!slashMenuOpen || !rlRef) return
+  const line = rlRef.line
+  const columns = process.stdout.columns || 100
+  const menu = buildSlashMenu(line, slashSelected, columns)
+  const picked = menu?.selectedName
+  closeSlashMenu()
+  if (!picked || /\s/.test(line) || line === picked) return
+  const editor = editorState()
+  if (!editor) return
+  editor.line = picked
+  editor.cursor = picked.length
+  write(`\r\x1b[2K${PROMPT}${picked}`)
+}
+
+/** 所有提示符恢复都走这里：先清理命令面板，再让 readline 重绘输入行。 */
+function currentPromptMode(): 'login' | 'key' | 'ask' | 'normal' {
+  if (loginPicker) return 'login'
+  if (loginPendingKey) return 'key'
+  if (pendingAsk) return 'ask'
+  return 'normal'
+}
+
+function promptWidthForMode(mode: 'login' | 'key' | 'ask' | 'normal'): number {
+  if (mode === 'key') return 10
+  if (mode === 'ask') return 5
+  return 2
+}
+
+function replPrompt(): void {
+  if (!isTTY || quitting) return
+  closeSlashMenu()
+  const mode = currentPromptMode()
+  // 后台会话结束、ask 队列恢复、命令队列收尾都可能尝试重画；没有变化时不重复输出。
+  if (promptVisible && promptMode === mode) return
+  if (promptVisible && promptMode && rlRef) {
+    // ask 超时/失效这类路径没有新输出就把提示符类型换掉；先清旧行，避免同Line拼接。
+    clearInputEcho(rlRef.line, promptWidthForMode(promptMode))
+    promptVisible = false
+    promptMode = ''
+  }
+  if (mode === 'login') {
+    rlRef?.prompt()
+    promptVisible = true
+    promptMode = mode
+    paintLoginPicker()
+    return
+  }
+  if (mode === 'key') {
+    rlRef?.prompt()
+    promptVisible = true
+    promptMode = mode
+    return
+  }
+  // 当前会话还在跑时不要抢着画输入行（ask 需要回答提示符是例外）。
+  if (mode === 'normal' && runner.isRunning(sessionId)) return
+  slashPanelReserved = false
+  rlRef?.prompt()
+  promptVisible = true
+  promptMode = mode
+}
+
+/* ---------------- 登录选择器（服务商 → 认证方式 → 模型） ---------------- */
+
+type LoginPickerStep = 'provider' | 'auth' | 'model'
+type LoginAuthKind = 'oauth' | 'apiKey' | 'existing'
+
+interface LoginPickerItem {
+  kind: LoginPickerStep
+  label: string
+  hint?: string
+  status?: string
+  tone?: 'ok' | 'warn'
+  profileId?: string
+  auth?: LoginAuthKind
+  modelId?: string
+}
+
+interface LoginPickerState {
+  step: LoginPickerStep
+  items: LoginPickerItem[]
+  selected: number
+  query: string
+  profileId?: string
+}
+
+/** 选择器固定高度：标题 + 6 条候选 + 操作栏。 */
+const LOGIN_MENU_ROWS = 8
+const LOGIN_MENU_VISIBLE = LOGIN_MENU_ROWS - 2
+
+interface MaskableReadline {
+  _writeToOutput?: (this: MaskableReadline, s: string) => void
+}
+
+let maskedReadline: MaskableReadline | null = null
+let maskedWriteOriginal: ((this: MaskableReadline, s: string) => void) | null = null
+
+function clearEditorLine(): void {
+  const editor = editorState()
+  if (!editor) return
+  editor.line = ''
+  editor.cursor = 0
+}
+
+function filteredLoginItems(): LoginPickerItem[] {
+  if (!loginPicker) return []
+  const query = loginPicker.query.trim().toLowerCase()
+  if (!query) return loginPicker.items
+  return loginPicker.items.filter((item) =>
+    `${item.label} ${item.hint ?? ''} ${item.status ?? ''} ${item.profileId ?? ''} ${item.modelId ?? ''}`
+      .toLowerCase()
+      .includes(query)
+  )
+}
+
+function loginProviderLabel(profileId: string): string {
+  return loginProviderById(profileId)?.label ?? config.profileById(profileId)?.label ?? profileId
+}
+
+function providerPickerItems(): LoginPickerItem[] {
+  const current = currentBinding()
+  const items: LoginPickerItem[] = []
+  const seen = new Set<string>()
+  const add = (profileId: string, label: string): void => {
+    if (seen.has(profileId)) return
+    seen.add(profileId)
+    const status = credentialStatus(profileId)
+    items.push({
+      kind: 'provider',
+      profileId,
+      label,
+      hint: current.profileId === profileId ? '当前' : undefined,
+      status: status.configured ? '已配置' : '未配置',
+      tone: status.configured ? 'ok' : 'warn'
+    })
+  }
+  for (const preset of PRESETS) add(preset.id, preset.label)
+  for (const profile of config.load().profiles) add(profile.id, profile.label)
+  return items
+}
+
+function openLoginProviderPicker(): boolean {
+  const rows = process.stdout.rows || 24
+  if (!isTTY || !process.stdin.isTTY || rows < 14 || runner.isRunning(sessionId)) return false
+  const current = currentBinding()
+  const items = providerPickerItems()
+  const selected = Math.max(
+    0,
+    items.findIndex((item) => item.profileId === current.profileId)
+  )
+  loginPicker = { step: 'provider', items, selected, query: '' }
+  clearEditorLine()
+  return true
+}
+
+function openLoginAuthPicker(profileId: string): void {
+  const profile = config.profileById(profileId)
+  const loginProvider = loginProviderById(profileId)
+  const preset = presetById(profileId)
+  const oauth = Boolean(
+    loginProvider?.oauth || profile?.protocol === 'responses' || preset?.protocol === 'responses'
+  )
+  const status = credentialStatus(profileId)
+  const items: LoginPickerItem[] = []
+  if (oauth) {
+    items.push({
+      kind: 'auth',
+      profileId,
+      auth: 'oauth',
+      label: '账号登录',
+      hint: '浏览器 OAuth',
+      status: status.configured ? '已登录' : '未登录',
+      tone: status.configured ? 'ok' : 'warn'
+    })
+  }
+  if (!oauth) {
+    items.push({
+      kind: 'auth',
+      profileId,
+      auth: 'apiKey',
+      label: 'API Key 登录',
+      hint: status.configured ? '替换现有 Key' : '输入 API Key',
+      status: status.configured ? '已配置' : '未配置',
+      tone: status.configured ? 'ok' : 'warn'
+    })
+  }
+  if (status.configured) {
+    items.push({
+      kind: 'auth',
+      profileId,
+      auth: 'existing',
+      label: '使用已保存凭据并选择模型',
+      hint: status.text,
+      status: '可用',
+      tone: 'ok'
+    })
+  }
+  loginPicker = { step: 'auth', profileId, items, selected: 0, query: '' }
+  clearEditorLine()
+  replPrompt()
+}
+
+function openLoginModelPicker(profileId: string): void {
+  if (runner.isRunning(sessionId)) {
+    write(
+      `  ${c.yellow('凭据已保存；当前任务仍在运行，任务结束后可用 /login ' + profileId + ' 选择模型。')}\n`
+    )
+    return
+  }
+  const models = providerModels(profileId)
+  if (!models.length) {
+    closeLoginPanel()
+    loginPicker = null
+    clearEditorLine()
+    write(`  ${c.dim(`「${loginProviderLabel(profileId)}」暂无候选模型；可用 /login ${profileId} <模型名> 直接绑定。`)}\n`)
+    replPrompt()
+    return
+  }
+  const current = currentBinding()
+  const selected = Math.max(
+    0,
+    models.findIndex((model) => current.profileId === profileId && current.modelId === model)
+  )
+  loginPicker = {
+    step: 'model',
+    profileId,
+    items: models.map((model) => ({
+      kind: 'model',
+      profileId,
+      modelId: model,
+      label: model,
+      hint: current.profileId === profileId && current.modelId === model ? '当前' : undefined,
+      status: '可绑定',
+      tone: current.profileId === profileId && current.modelId === model ? 'ok' : 'warn'
+    })),
+    selected,
+    query: ''
+  }
+  clearEditorLine()
+  replPrompt()
+}
+
+function reserveLoginPanel(): void {
+  if (!rlRef) return
+  suspendHistory()
+  paintPanel(() => {
+    write('\n'.repeat(LOGIN_MENU_ROWS))
+    write(`\x1b[${LOGIN_MENU_ROWS}A\r`)
+    moveToInputEnd(rlRef!.line)
+  })
+  loginPanelReserved = true
+  loginPanelOpen = true
+}
+
+function closeLoginPanel(): void {
+  if (!loginPanelOpen) {
+    loginPanelReserved = false
+    return
+  }
+  paintPanel(() => {
+    write('\x1b[1B')
+    for (let i = 0; i < LOGIN_MENU_ROWS; i++) {
+      write('\r\x1b[2K')
+      if (i < LOGIN_MENU_ROWS - 1) write('\x1b[1B')
+    }
+    write(`\x1b[${LOGIN_MENU_ROWS}A\r\x1b[2K`)
+  })
+  loginPanelOpen = false
+  loginPanelReserved = false
+  restoreHistory()
+}
+
+function loginItemLine(item: LoginPickerItem, selected: boolean, columns: number): string {
+  const labelWidth = Math.min(34, Math.max(18, Math.floor(columns * 0.34)))
+  const prefix = selected ? c.cyan('➜ ') : '  '
+  const label = padDisplay(clipDisplay(item.label, labelWidth), labelWidth)
+  const detailPlain = [item.hint, item.status].filter(Boolean).join(' · ')
+  const detailWidth = Math.max(0, columns - labelWidth - 6)
+  const detailText = clipDisplay(detailPlain, detailWidth)
+  const detail =
+    item.tone === 'ok' ? c.green(detailText) : item.tone === 'warn' ? c.yellow(detailText) : c.dim(detailText)
+  return `${prefix}${selected ? c.cyan(label) : label}  ${detail}`
+}
+
+function paintLoginPicker(): void {
+  if (!loginPicker || !rlRef || !isTTY) return
+  const columns = process.stdout.columns || 100
+  const rows = process.stdout.rows || 24
+  if (rows < 12 || 2 + displayWidth(rlRef.line) > columns - 8) {
+    // 输入折行/窗口过矮会让固定行面板坐标失效；直接取消，避免残影和光标漂移。
+    loginPicker = null
+    closeLoginPanel()
+    clearEditorLine()
+    rlRef.setPrompt(PROMPT)
+    write(`  ${c.yellow('终端空间不足，登录选择器已关闭。')}\n`)
+    replPrompt()
+    return
+  }
+  const query = rlRef.line.trim()
+  if (query !== loginPicker.query) {
+    loginPicker.query = query
+    loginPicker.selected = 0
+  }
+  const items = filteredLoginItems()
+  loginPicker.selected = items.length
+    ? ((loginPicker.selected % items.length) + items.length) % items.length
+    : 0
+  if (!loginPanelOpen) {
+    if (!loginPanelReserved) reserveLoginPanel()
+    else {
+      loginPanelOpen = true
+      suspendHistory()
+    }
+  }
+
+  // 认证方式/模型通常少于 6 项，收紧列表，避免中间出现大片空白。
+  const slots =
+    loginPicker.step === 'provider'
+      ? LOGIN_MENU_VISIBLE
+      : Math.min(loginPicker.step === 'auth' ? 3 : LOGIN_MENU_VISIBLE, Math.max(1, items.length))
+  const page = Math.floor(loginPicker.selected / slots)
+  const pages = Math.max(1, Math.ceil(items.length / slots))
+  const visible = items.slice(page * slots, (page + 1) * slots)
+  const title =
+    loginPicker.step === 'provider'
+      ? '选择要配置的服务商'
+      : loginPicker.step === 'auth'
+        ? `选择认证方式 · ${loginProviderLabel(loginPicker.profileId ?? '')}`
+        : `选择模型 · ${loginProviderLabel(loginPicker.profileId ?? '')}`
+  const filterHint = loginPicker.step === 'auth' ? '' : `  ${c.dim('输入可过滤')}`
+  const footerLeft = '↑↓ 选择 · Enter 确认 · Esc/Ctrl+C 取消'
+  const footerRight = items.length
+    ? `(${loginPicker.selected + 1}/${items.length})${pages > 1 ? ` · ${page + 1}/${pages}P` : ''}`
+    : '(0/0)'
+
+  paintPanel(() => {
+    // 标题
+    write(`\x1b[1B\r\x1b[2K  ${c.bold(clipDisplay(title, Math.max(10, columns - 16)))}${filterHint}`)
+    // 候选
+    for (let i = 0; i < slots; i++) {
+      write('\x1b[1B\r\x1b[2K')
+      const item = visible[i]
+      if (item) {
+        write(loginItemLine(item, page * slots + i === loginPicker!.selected, columns))
+      } else if (i === 0 && !items.length) {
+        write(`  ${c.dim('无匹配项 · 修改输入或按 Esc 取消')}`)
+      }
+    }
+    // 操作栏
+    const gap = Math.max(1, columns - 4 - displayWidth(footerLeft) - displayWidth(footerRight))
+    write('\x1b[1B\r\x1b[2K')
+    write(`  ${c.dim(footerLeft)}${' '.repeat(gap)}${c.dim(footerRight)}`)
+    // 余下预留行清空，保持输入行位置稳定
+    for (let i = slots + 2; i < LOGIN_MENU_ROWS; i++) {
+      write('\x1b[1B\r\x1b[2K')
+    }
+    write(`\x1b[${LOGIN_MENU_ROWS}A\r`)
+    moveToInputEnd(rlRef!.line)
+  })
+}
+
+function moveLoginSelection(key: 'up' | 'down', originalLine: string): void {
+  if (!loginPicker || !rlRef) return
+  const editor = editorState()
+  if (editor && editor.line !== originalLine) {
+    editor.line = originalLine
+    editor.cursor = originalLine.length
+    paintPanel(() => write(`\r\x1b[2K${PROMPT}${originalLine}`))
+  }
+  loginPicker.query = originalLine.trim()
+  const items = filteredLoginItems()
+  if (items.length) {
+    loginPicker.selected =
+      key === 'up'
+        ? (loginPicker.selected - 1 + items.length) % items.length
+        : (loginPicker.selected + 1) % items.length
+  }
+  paintLoginPicker()
+}
+
+/** 任务运行期间允许继续输入排队，但不把 readline 回显混进流式输出。 */
+function installRunningEchoFilter(): void {
+  const rl = rlRef as unknown as MaskableReadline | null
+  if (!isTTY || !rl || typeof rl._writeToOutput !== 'function') return
+  const original = rl._writeToOutput
+  rl._writeToOutput = function (s: string): void {
+    if (runner.isRunning(sessionId) && !pendingAsk && !loginPendingKey && !loginPicker) return
+    original.call(this, s)
+  }
+}
+
+function enableKeyMask(): void {
+  const rl = rlRef as unknown as MaskableReadline | null
+  if (!rl || typeof rl._writeToOutput !== 'function') return
+  maskedReadline = rl
+  maskedWriteOriginal = rl._writeToOutput
+  rl._writeToOutput = function (s: string): void {
+    if (!loginPendingKey || !s || s.includes('\n') || s.includes('\r') || s.startsWith('\x1b')) {
+      maskedWriteOriginal?.call(rl, s)
+      return
+    }
+    const prompt = 'API Key › '
+    if (s.startsWith(prompt)) {
+      maskedWriteOriginal?.call(rl, prompt + '*'.repeat(displayWidth(s.slice(prompt.length))))
+    } else {
+      maskedWriteOriginal?.call(rl, '*'.repeat(displayWidth(s)))
+    }
+  }
+}
+
+function disableKeyMask(): void {
+  if (!maskedReadline || !maskedWriteOriginal) return
+  maskedReadline._writeToOutput = maskedWriteOriginal
+  maskedReadline = null
+  maskedWriteOriginal = null
+}
+
+function beginLoginKey(profileId: string): boolean {
+  if (runner.isRunning(sessionId)) {
+    write(`  ${c.yellow('当前任务仍在运行；为避免输出与 Key 输入交错，请任务结束后再配置 Key。')}\n`)
+    return false
+  }
+  clearEditorLine()
+  // 先输出提示，再进入 pending 状态；write 看到 pending 会主动收起输入态。
+  write(`\n  ${c.dim(`输入「${loginProviderLabel(profileId)}」的 API Key；输入不回显，Esc 取消。`)}\n`)
+  loginPendingKey = { profileId }
+  suspendHistory()
+  rlRef?.setPrompt('API Key › ')
+  enableKeyMask()
+  replPrompt()
+  return true
+}
+
+function dismissLoginKeyInput(): void {
+  if (!loginPendingKey) return
+  loginPendingKey = null
+  disableKeyMask()
+  restoreHistory()
+  rlRef?.setPrompt(PROMPT)
+  clearEditorLine()
+}
+
+function dismissLoginPicker(): void {
+  if (!loginPicker) return
+  loginPicker = null
+  closeLoginPanel()
+  clearEditorLine()
+}
+
+function cancelLoginPicker(message = '已取消'): void {
+  if (!loginPicker && !loginPendingKey) return
+  loginPicker = null
+  loginPendingKey = null
+  disableKeyMask()
+  restoreHistory()
+  closeLoginPanel()
+  clearEditorLine()
+  rlRef?.setPrompt(PROMPT)
+  if (message) write(`  ${c.dim(message)}\n`)
+  replPrompt()
+}
+
+async function completeLoginOAuth(profileId: string): Promise<void> {
+  await oauthLogin(profileId)
+  if (credentialStatus(profileId).configured) openLoginModelPicker(profileId)
+  else replPrompt()
+}
+
+function submitLoginKey(raw: string): void {
+  const pending = loginPendingKey
+  if (!pending) return
+  loginPendingKey = null
+  disableKeyMask()
+  restoreHistory()
+  rlRef?.setPrompt(PROMPT)
+  clearEditorLine()
+  const key = raw.trim()
+  if (!key) {
+    write(`  ${c.dim('未输入 Key，已取消。')}\n`)
+    replPrompt()
+    return
+  }
+  if (setLoginKey(pending.profileId, key)) openLoginModelPicker(pending.profileId)
+  else replPrompt()
+}
+
+function submitLoginPicker(raw: string): void {
+  if (!loginPicker) return
+  const picker = loginPicker
+  if (raw !== picker.query) {
+    picker.query = raw
+    picker.selected = 0
+  }
+  const items = filteredLoginItems()
+  if (!items.length) {
+    picker.query = ''
+    picker.selected = 0
+    clearEditorLine()
+    replPrompt()
+    return
+  }
+  const item = items[picker.selected]
+  if (!item) return
+
+  if (picker.step === 'provider') {
+    openLoginAuthPicker(item.profileId!)
+    return
+  }
+  if (picker.step === 'model') {
+    const profileId = picker.profileId ?? item.profileId
+    closeLoginPanel()
+    loginPicker = null
+    clearEditorLine()
+    if (profileId && item.modelId) bindSessionModel(profileId, item.modelId)
+    replPrompt()
+    return
+  }
+
+  // auth
+  if (item.auth === 'existing') {
+    openLoginModelPicker(picker.profileId!)
+    return
+  }
+  if (item.auth === 'oauth') {
+    const profileId = picker.profileId!
+    closeLoginPanel()
+    loginPicker = null
+    clearEditorLine()
+    void completeLoginOAuth(profileId)
+    return
+  }
+  if (item.auth === 'apiKey') {
+    const profileId = picker.profileId!
+    closeLoginPanel()
+    loginPicker = null
+    clearEditorLine()
+    beginLoginKey(profileId)
+  }
+}
+
+/** 解析 /logout 的档案参数：不传时优先 openai-codex，其次当前激活档案 */
 function oauthProfileId(arg: string | undefined): string {
-  if (arg) return arg
+  if (arg) return normalizeLoginProvider(arg)
   const cfg = config.load()
   return config.profileById('openai-codex') ? 'openai-codex' : cfg.activeProfileId
 }
 
+/** 正在等待浏览器的 OAuth 登录；Ctrl+C 只取消登录，不退出 CLI。 */
+let activeLogin: LoginHandle | null = null
+
 /** OAuth 登录：授权 URL 直接打印（多数终端可点击），本地回调服务等浏览器带回 code 换 token */
 async function runLogin(): Promise<{ accessToken: string; refreshToken: string; expiresAt?: number; account?: string }> {
+  if (activeLogin) throw new Error('已有一次浏览器登录正在等待，先 Ctrl+C 取消或完成当前登录。')
   const login = startLogin({
     timeoutMs: 300_000,
     open: (url) => {
-      write(`  ${c.cyan('请在浏览器打开并完成授权：')}\n  ${c.dim(url)}\n  ${c.dim('（本地回调端口 1455，登录成功后自动继续）')}\n`)
+      write(`  ${c.cyan('请在浏览器打开并完成授权：')}\n  ${c.dim(url)}\n  ${c.dim('（本地回调端口 1455，登录成功后自动继续；Ctrl+C 取消）')}\n`)
     }
   })
-  return login.promise
+  activeLogin = login
+  try {
+    return await login.promise
+  } finally {
+    if (activeLogin === login) activeLogin = null
+  }
 }
 
 /**
@@ -211,34 +1427,159 @@ async function runLogin(): Promise<{ accessToken: string; refreshToken: string; 
  * 桌面版由渲染层弹卡片（ipc.ts 绑定同一对投递器）；不绑定的话 ask 在 CLI 里永远返回
  * "提问通道不可用（界面未就绪）"，而系统提示词照样向模型宣传这个工具。
  */
+function presentNextAsk(): void {
+  if (pendingAsk || pendingElicit || quitting) return
+  const index = askQueue.findIndex((ask) => ask.sessionId === sessionId)
+  if (index < 0) return
+  const [ask] = askQueue.splice(index, 1)
+  pendingAsk = ask
+  write(`\n  ${c.cyan('? ')}${terminalSafe(ask.question)}\n`)
+  ask.options.forEach((o, i) => write(`    ${c.bold(String(i + 1))}. ${terminalSafe(o)}\n`))
+  write(`  ${c.dim('输入编号选择，或直接输入你的回答（Ctrl+C 中止任务）')}\n`)
+  rlRef?.setPrompt(c.cyan('答 › '))
+  replPrompt()
+}
+
 function bindAskBridge(): void {
-  bindAskDelivery(({ callId, question, options }) => {
-    pendingAsk = { callId, question, options }
-    write(`\n  ${c.cyan('? ')}${question}\n`)
-    options.forEach((o, i) => write(`    ${c.bold(String(i + 1))}. ${o}\n`))
-    write(`  ${c.dim('输入编号选择，或直接输入你的回答（Ctrl+C 中止任务）')}\n`)
-    rlRef?.setPrompt(c.cyan('答 › '))
-    rlRef?.prompt()
+  bindAskDelivery(({ sessionId: askedSession, callId, question, options }) => {
+    askQueue.push({ sessionId: askedSession, callId, question, options })
+    if (askedSession === sessionId) presentNextAsk()
+    else write(`  ${c.dim(`会话 ${askedSession} 有提问等待回答，/switch 后处理。`)}\n`)
   })
-  // 超时 / 中止 / 已回答都会走到这里：清掉挂起状态并还原提示符
+  // 超时 / 中止 / 已回答都会走到这里：只移除对应提问，不误伤其他会话。
   bindAskCloseDelivery(({ callId }) => {
+    const queued = askQueue.findIndex((ask) => ask.callId === callId)
+    if (queued >= 0) askQueue.splice(queued, 1)
     if (pendingAsk?.callId !== callId) return
     pendingAsk = null
-    rlRef?.setPrompt(c.cyan('› '))
-    rlRef?.prompt()
+    rlRef?.setPrompt(PROMPT)
+    presentNextAsk()
+    presentNextElicit()
+    if (!pendingAsk && !pendingElicit) replPrompt()
   })
 }
 
 /** 把一行输入当作 ask 的回答：数字 = 选编号，其余 = 自由文本 */
-function answerPendingAsk(ask: NonNullable<typeof pendingAsk>, text: string): void {
+function answerPendingAsk(ask: CliAsk, text: string): void {
   pendingAsk = null
-  rlRef?.setPrompt(c.cyan('› '))
+  rlRef?.setPrompt(PROMPT)
   const n = Number(text)
   const index = Number.isInteger(n) && n >= 1 && n <= ask.options.length ? n - 1 : -1
   if (!answerAsk(ask.callId, index, index >= 0 ? ask.options[index] ?? '' : text)) {
     write(`  ${c.dim('（该提问已失效）')}\n`)
   }
-  // 这里不 prompt：工具结果会继续本轮对话，run_end 会恢复提示符
+  // 同一会话可能还有并行子任务提交的提问。
+  presentNextAsk()
+  presentNextElicit()
+  // 没有下一条提问时不 prompt：工具结果会继续本轮对话，run_end 会恢复提示符。
+}
+
+/**
+ * MCP elicitation 在终端里的落点：表头 + 字段逐个提示（顺序填写，语义上仍是一次性表单）。
+ * 桌面版由渲染层弹一次性表单卡片；CLI 绑定同一对投递器，两条路径共用主进程的 pending map。
+ */
+function presentNextElicit(): void {
+  if (pendingElicit || pendingAsk || quitting) return
+  const index = elicitQueue.findIndex((item) => item.sessionId === sessionId)
+  if (index < 0) return
+  const [req] = elicitQueue.splice(index, 1)
+  pendingElicit = req
+  elicitIndex = 0
+  elicitValues = {}
+  write(`\n  ${c.cyan('▣ ')}MCP server「${terminalSafe(req.server)}」请求补充输入\n`)
+  if (req.message) write(`    ${terminalSafe(req.message)}\n`)
+  presentElicitField()
+}
+
+/** 打印当前字段的提示（最后一个字段填完后由提交逻辑收尾） */
+function presentElicitField(): void {
+  const req = pendingElicit
+  if (!req) return
+  if (elicitIndex >= req.fields.length) {
+    // 无字段的请求只剩确认步：回车接受，输入“取消”拒绝
+    write(`  ${c.dim('回车确认继续，输入“取消”拒绝（Ctrl+C 中止任务）')}\n`)
+    rlRef?.setPrompt(c.cyan('答 › '))
+    replPrompt()
+    return
+  }
+  const field = req.fields[elicitIndex]
+  write(`\n  ${c.cyan('□ ')}${terminalSafe(field.name)}${field.required ? c.red('（必填）') : ''}${c.dim(` [${elicitIndex + 1}/${req.fields.length}]`)}\n`)
+  if (field.description) write(`    ${c.dim(terminalSafe(field.description))}\n`)
+  if (field.options?.length) {
+    field.options.forEach((o, i) => write(`    ${c.bold(String(i + 1))}. ${terminalSafe(o)}\n`))
+    write(`  ${c.dim('输入编号选择，或直接输入自定义值')}\n`)
+  } else {
+    write(`  ${c.dim(field.required ? '必填，请输入内容' : '可留空跳过；输入“取消”拒绝整个表单')}\n`)
+  }
+  rlRef?.setPrompt(c.cyan('填 › '))
+  replPrompt()
+}
+
+/** 把一行输入记入当前字段；填完最后一个字段时统一提交整个表单 */
+function answerPendingElicit(text: string): void {
+  const req = pendingElicit
+  if (!req) return
+  const finish = (action: 'accept' | 'decline', content?: Record<string, string>): void => {
+    pendingElicit = null
+    rlRef?.setPrompt(PROMPT)
+    if (!answerMcpElicit(req.callId, action, content)) write(`  ${c.dim('（该请求已失效）')}\n`)
+    presentNextAsk()
+    presentNextElicit()
+    if (!pendingAsk && !pendingElicit) replPrompt()
+  }
+  if (text === '取消' || text === 'cancel') {
+    finish('decline')
+    return
+  }
+  // 无字段确认步：任何非空输入都按确认处理
+  if (elicitIndex >= req.fields.length) {
+    finish('accept', {})
+    return
+  }
+  const field = req.fields[elicitIndex]
+  let value = text
+  if (field.options?.length) {
+    const n = Number(text)
+    if (Number.isInteger(n) && n >= 1 && n <= field.options.length) value = field.options[n - 1] ?? text
+  }
+  if (!value && field.required) {
+    write(`  ${c.dim('必填项不能为空，请重新输入（输入“取消”可拒绝整个表单）')}\n`)
+    rlRef?.setPrompt(c.cyan('填 › '))
+    replPrompt()
+    return
+  }
+  if (value) elicitValues[field.name] = value
+  elicitIndex++
+  if (elicitIndex < req.fields.length) {
+    presentElicitField()
+    return
+  }
+  finish('accept', elicitValues)
+}
+
+/** MCP elicitation 桥：注册反向请求 handler + 绑定终端投递器（与 ask 桥同构） */
+function bindElicitBridge(): void {
+  mcpHost.setElicitationHandler(async (server, params) => {
+    const message = typeof params.message === 'string' ? params.message : 'MCP server 请求补充输入'
+    const fields = fieldsFromSchema(params.requestedSchema)
+    const answer = await elicit({ sessionId, server, message, fields })
+    return answer.action === 'accept' ? { action: 'accept', content: answer.content ?? {} } : { action: 'decline' }
+  })
+  bindElicitDelivery(({ sessionId: askedSession, callId, server, message, fields }) => {
+    elicitQueue.push({ sessionId: askedSession, callId, server, message, fields })
+    if (askedSession === sessionId) presentNextElicit()
+    else write(`  ${c.dim(`会话 ${askedSession} 有 MCP 表单等待填写，/switch 后处理。`)}\n`)
+  })
+  bindElicitCloseDelivery(({ callId }) => {
+    const queued = elicitQueue.findIndex((item) => item.callId === callId)
+    if (queued >= 0) elicitQueue.splice(queued, 1)
+    if (pendingElicit?.callId !== callId) return
+    pendingElicit = null
+    rlRef?.setPrompt(PROMPT)
+    presentNextAsk()
+    presentNextElicit()
+    if (!pendingAsk && !pendingElicit) replPrompt()
+  })
 }
 
 function currentView(): { model: string; thinking: string; title: string } {
@@ -248,6 +1589,394 @@ function currentView(): { model: string; thinking: string; title: string } {
   const model = meta.model?.trim() || cfg.model || '（未选择）'
   const thinking = meta.thinking ?? cfg.thinking
   return { model: `${profile.label} · ${model}`, thinking, title: sessions.view(sessionId).title }
+}
+
+interface ModelChoice {
+  profileId: string
+  profileLabel: string
+  modelId: string
+}
+
+const MAX_MODEL_CHOICES = 30
+
+function currentBinding(): { profileId: string; profileLabel: string; modelId: string } {
+  const cfg = config.load()
+  const meta = sessions.meta(sessionId)
+  const profile = (meta.profileId ? config.profileById(meta.profileId) : undefined) ?? config.activeProfile()
+  return {
+    profileId: profile.id,
+    profileLabel: profile.label,
+    modelId: meta.model?.trim() || cfg.model || ''
+  }
+}
+
+/** 重新扫描用户/项目提示模板，并同步到斜杠命令面板。未确定会话目录前不猜项目目录。 */
+function reloadPromptTemplates(announce = false): number {
+  const cwd = sessions.meta(sessionId).cwd || ''
+  const trusted = cwd ? isProjectTrusted(cwd, config.load().projectTrust ?? 'ask') : false
+  const result = loadPromptTemplates({ userDir: getDataDir(), projectDir: trusted ? cwd : '' })
+  const reserved = new Set(builtinCommandNames())
+  const warnings = [...result.warnings]
+  const accepted: PromptTemplate[] = []
+  for (const template of result.templates) {
+    if (reserved.has(templateCommandName(template))) {
+      warnings.push(`模板 ${template.filePath} 与内置命令同名，已忽略`)
+      continue
+    }
+    accepted.push(template)
+  }
+  promptTemplates = accepted
+  promptTemplateWarnings = warnings
+  setExtraCommands(
+    promptTemplates.map((template) => ({
+      name: templateCommandName(template),
+      usage: templateUsage(template),
+      desc: `${template.description}（模板）`
+    }))
+  )
+  if (announce) {
+    write(`  ${c.green('提示模板已重载')} · ${promptTemplates.length} 个\n`)
+    for (const warning of promptTemplateWarnings) write(`  ${c.yellow('!')} ${terminalSafe(warning)}\n`)
+  }
+  return promptTemplates.length
+}
+
+function modelChoices(): ModelChoice[] {
+  const cfg = config.load()
+  const current = currentBinding()
+  const out: ModelChoice[] = []
+  const seen = new Set<string>()
+  const add = (profileId: string, profileLabel: string, modelId: string): void => {
+    const key = `${profileId}/${modelId}`
+    if (!modelId || seen.has(key) || out.length >= MAX_MODEL_CHOICES) return
+    seen.add(key)
+    out.push({ profileId, profileLabel, modelId })
+  }
+
+  // 当前模型排第一：即使不在缓存的模型目录里，也能立即看到并重新选择。
+  add(current.profileId, current.profileLabel, current.modelId)
+  // 首次使用的 CLI 还没有 /models 缓存，内置候选保证 z.ai / DeepSeek 可直接选。
+  for (const provider of LOGIN_PROVIDER_PRESETS) {
+    if (provider.oauth) continue
+    for (const modelId of provider.models) add(provider.profileId, provider.label, modelId)
+  }
+  for (const profile of cfg.profiles) {
+    for (const model of profile.models ?? []) add(profile.id, profile.label, model.id)
+  }
+  return out
+}
+
+/** 选中内置服务商时按需创建档案；已有档案（含 Key）保持不变。 */
+function ensureLoginProfile(profileId: string): StoredProfile | undefined {
+  const existing = config.profileById(profileId)
+  if (existing) return existing
+  const provider = loginProviderById(profileId)
+  const preset = presetById(profileId)
+  if (!provider && !preset) return undefined
+  try {
+    config.patch({
+      profiles: [
+        {
+          id: profileId,
+          models: (provider?.models ?? []).map((id) => ({ id }))
+        }
+      ]
+    })
+  } catch (err) {
+    write(`${c.red('创建档案失败：' + (err as Error).message)}\n`)
+    return undefined
+  }
+  return config.profileById(profileId)
+}
+
+function credentialStatus(profileId: string): { configured: boolean; text: string } {
+  const profile = config.profileById(profileId)
+  if (!profile) return { configured: false, text: '未配置凭据' }
+  if (config.oauthFor(profileId)) return { configured: true, text: 'OAuth 已登录' }
+  const key = config.apiKeyFor(profileId)
+  if (key.key) return { configured: true, text: key.source === 'env' ? '环境变量 Key' : 'Key 已配置' }
+  return { configured: false, text: '未配置凭据' }
+}
+
+function providerModels(profileId: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (modelId: string): void => {
+    if (!modelId || seen.has(modelId)) return
+    seen.add(modelId)
+    out.push(modelId)
+  }
+  for (const modelId of loginProviderById(profileId)?.models ?? []) add(modelId)
+  for (const model of config.profileById(profileId)?.models ?? []) add(model.id)
+  const current = currentBinding()
+  if (current.profileId === profileId) add(current.modelId)
+  return out
+}
+
+function bindSessionModel(profileId: string, rawModel: string): boolean {
+  const profile = ensureLoginProfile(profileId)
+  if (!profile) {
+    write(`${c.red('档案不存在：' + profileId)}（/login 查看可用服务商）\n`)
+    return false
+  }
+  const model = rawModel.trim()
+  if (!model) {
+    write('用法：/login model <档案id> <模型名>\n')
+    return false
+  }
+  try {
+    sessions.setModel(sessionId, profile.id, model)
+    write(`${c.green('本会话模型已绑定为')} ${currentView().model}\n`)
+    const status = credentialStatus(profile.id)
+    if (!status.configured) {
+      write(`${c.yellow('提示：')}${profile.label} 尚未配置凭据，调用模型前请执行 /login ${profile.id} key <API Key>，或在桌面端设置。\n`)
+    }
+    return true
+  } catch (err) {
+    write(`${c.red((err as Error).message)}\n`)
+    return false
+  }
+}
+
+function scrubSecretFromHistory(secret: string): void {
+  const scrub = (): void => {
+    const editor = editorState()
+    if (!editor || !Array.isArray(editor.history)) return
+    let changed = false
+    for (let i = editor.history.length - 1; i >= 0; i--) {
+      const value = editor.history[i]
+      if (!value?.includes(secret)) continue
+      editor.history.splice(i, 1)
+      changed = true
+    }
+    if (changed) editor.historyIndex = -1
+  }
+  scrub()
+  setImmediate(scrub)
+}
+
+function setLoginKey(profileId: string, rawKey: string): boolean {
+  const key = rawKey.trim()
+  if (!key) {
+    write(`用法：/login ${profileId} key <API Key>\n`)
+    return false
+  }
+  const profile = ensureLoginProfile(profileId)
+  if (!profile) {
+    write(`${c.red('档案不存在：' + profileId)}\n`)
+    return false
+  }
+  try {
+    config.patch({ profiles: [{ id: profile.id, apiKey: key }] })
+    scrubSecretFromHistory(key)
+    write(`${c.green('已保存凭据')}：${profile.label}\n`)
+    write(c.dim('Key 已加密保存在本机档案；终端历史中的敏感输入已尝试清除。\n'))
+    return true
+  } catch (err) {
+    write(`${c.red('保存 Key 失败：' + (err as Error).message)}\n`)
+    return false
+  }
+}
+
+interface LoginChoice {
+  kind: 'oauth' | 'model'
+  profileId: string
+  profileLabel: string
+  modelId?: string
+}
+
+function loginChoices(): LoginChoice[] {
+  const oauthPreset = loginProviderById('openai-codex')
+  const out: LoginChoice[] = [
+    {
+      kind: 'oauth',
+      profileId: 'openai-codex',
+      profileLabel: oauthPreset?.label ?? 'OpenAI Codex（ChatGPT 登录）'
+    }
+  ]
+  for (const choice of modelChoices()) {
+    if (choice.profileId === 'openai-codex') continue
+    out.push({ kind: 'model', ...choice })
+  }
+  return out
+}
+
+function showLoginOverview(): void {
+  const current = currentBinding()
+  const choices = loginChoices()
+  write(
+    `${c.bold('登录与模型')} ${c.dim(`当前：${current.modelId ? `${current.profileLabel} · ${current.modelId}` : '未选择'}`)}\n`
+  )
+  choices.forEach((choice, index) => {
+    const status = credentialStatus(choice.profileId)
+    const active =
+      (choice.kind === 'oauth' && current.profileId === choice.profileId) ||
+      (choice.kind === 'model' && current.profileId === choice.profileId && current.modelId === choice.modelId)
+    const detail =
+      choice.kind === 'oauth'
+        ? `${choice.profileLabel} · OAuth 登录 · ${status.configured ? '已登录' : '需要登录'}`
+        : `${choice.profileLabel} · ${choice.modelId} · ${status.text}`
+    write(`  ${active ? c.green('●') : ' '} ${String(index + 1).padStart(2)}. ${detail}\n`)
+  })
+  write(c.dim('选择：/login <编号> · 按服务商：/login zai、/login zai-coding、/login deepseek · 更多：/login model\n'))
+}
+
+async function oauthLogin(profileId: string): Promise<void> {
+  const profile = ensureLoginProfile(profileId)
+  if (!profile) {
+    write(`${c.red('档案不存在：' + profileId)}\n`)
+    return
+  }
+  write(`${c.dim('发起 OpenAI OAuth 登录…在浏览器完成授权后回到这里。')}\n`)
+  try {
+    const tokens = await runLogin()
+    config.setOAuth(profile.id, tokens)
+    write(`${c.green('已登录')}「${profile.label}」${tokens.account ? c.dim(` · ${tokens.account}`) : ''}\n`)
+    write(c.dim(`选择模型：/login model，或 /login ${profile.id} <模型名>。\n`))
+  } catch (err) {
+    write(`${c.red('登录失败：' + (err as Error).message)}\n`)
+  }
+}
+
+function showLoginProvider(profileId: string): void {
+  const provider = loginProviderById(profileId)
+  const profile = config.profileById(profileId)
+  const label = provider?.label ?? profile?.label ?? profileId
+  const status = credentialStatus(profileId)
+  const current = currentBinding()
+  const models = providerModels(profileId)
+  write(`${c.bold(label)} ${c.dim(`(${profileId})`)}\n`)
+  write(`  凭据：${status.configured ? c.green(status.text) : c.yellow(status.text)}\n`)
+  if (provider?.note) write(`  ${c.dim(provider.note)}\n`)
+  if (!models.length) {
+    write(c.dim('  没有候选模型，可直接绑定：/login ' + profileId + ' <模型名>\n'))
+  } else {
+    write(`  ${c.bold('模型')} ${c.dim('（● 当前）')}\n`)
+    models.forEach((modelId, index) => {
+      const active = current.profileId === profileId && current.modelId === modelId
+      write(`    ${active ? c.green('●') : ' '} ${String(index + 1).padStart(2)}. ${modelId}\n`)
+    })
+    write(c.dim(`  设置：/login ${profileId} <编号> · 或 /login ${profileId} <模型名>\n`))
+  }
+  if (!status.configured) {
+    write(c.dim(`  凭据：/login ${profileId} key <API Key>（执行后尝试从终端历史清除）\n`))
+  }
+}
+
+async function handleLoginProvider(providerId: string, args: string[]): Promise<void> {
+  const profile = config.profileById(providerId)
+  const provider = loginProviderById(providerId)
+  if (!provider && !profile) {
+    write(`${c.red('未知服务商：' + providerId)}\n`)
+    showLoginOverview()
+    return
+  }
+  if (provider?.oauth || profile?.protocol === 'responses') {
+    // OAuth 最长可等浏览器 5 分钟；不能阻塞命令队列，也不能让后续命令在退出竞态中被截断。
+    void completeLoginOAuth(providerId)
+    return
+  }
+
+  if (args[0] === 'key') {
+    if (setLoginKey(providerId, args.slice(1).join(' '))) showLoginProvider(providerId)
+    return
+  }
+
+  let rest = args
+  if (rest[0] === 'model' || rest[0] === 'models') rest = rest.slice(1)
+  if (!rest.length) {
+    showLoginProvider(providerId)
+    return
+  }
+
+  const models = providerModels(providerId)
+  if (rest.length === 1 && /^\d+$/.test(rest[0])) {
+    const model = models[Number(rest[0]) - 1]
+    if (!model) {
+      write(`${c.red('没有这个模型编号：' + rest[0])}（先执行 /login ${providerId} 查看列表）\n`)
+      return
+    }
+    bindSessionModel(providerId, model)
+    return
+  }
+  bindSessionModel(providerId, rest.join(' '))
+}
+
+async function handleLoginCommand(args: string[]): Promise<void> {
+  if (!args.length) {
+    // TTY 下进入交互选择器；管道/脚本保留完整文本列表。任务运行中避免面板与流式输出交错。
+    if (openLoginProviderPicker()) return
+    if (isTTY && process.stdin.isTTY && runner.isRunning(sessionId)) {
+      write(`  ${c.yellow('当前任务仍在运行；登录选择器已暂停，任务结束后再执行 /login。')}\n`)
+    }
+    showLoginOverview()
+    return
+  }
+  const first = args[0].toLowerCase()
+  if (first === 'model' || first === 'models') {
+    handleLoginModel(args.slice(1))
+    return
+  }
+  if (/^\d+$/.test(first)) {
+    const choice = loginChoices()[Number(first) - 1]
+    if (!choice) {
+      write(`${c.red('没有这个编号：' + first)}\n`)
+      showLoginOverview()
+      return
+    }
+    if (choice.kind === 'oauth') void completeLoginOAuth(choice.profileId)
+    else bindSessionModel(choice.profileId, choice.modelId ?? '')
+    return
+  }
+  const providerId = normalizeLoginProvider(first)
+  await handleLoginProvider(providerId, args.slice(1))
+}
+
+/** /login model：模型设置统一入口。不带参数列出候选，按编号或“档案id + 模型名”绑定。 */
+function handleLoginModel(args: string[]): void {
+  const current = currentBinding()
+  write(`当前模型：${c.bold(current.modelId ? `${current.profileLabel} · ${current.modelId}` : '（未选择）')}\n`)
+
+  if (args.length >= 2) {
+    bindSessionModel(args[0], args.slice(1).join(' '))
+    return
+  }
+  if (args.length === 1 && !/^\d+$/.test(args[0])) {
+    write('用法：/login model <编号>，或 /login model <档案id> <模型名>\n')
+    return
+  }
+
+  const choices = modelChoices()
+  if (args.length === 1) {
+    const index = Number(args[0]) - 1
+    const choice = choices[index]
+    if (!choice) {
+      write(`${c.red('没有这个模型编号：' + args[0])}（先执行 /login model 查看列表）\n`)
+      return
+    }
+    bindSessionModel(choice.profileId, choice.modelId)
+    return
+  }
+
+  if (!choices.length) {
+    write(c.dim('没有缓存的模型列表。可直接绑定：/login model <档案id> <模型名>\n'))
+    for (const profile of config.load().profiles) {
+      write(`  ${profile.id} ${c.dim(`(${profile.protocol} · ${profile.label})`)}\n`)
+    }
+    return
+  }
+
+  write(`${c.bold('可用模型')} ${c.dim('（● 当前）')}\n`)
+  choices.forEach((choice, index) => {
+    const active = choice.profileId === current.profileId && choice.modelId === current.modelId
+    write(
+      `  ${active ? c.green('●') : ' '} ${String(index + 1).padStart(2)}. ${choice.profileId}/${choice.modelId} ${c.dim(`· ${choice.profileLabel}`)}\n`
+    )
+  })
+  if (choices.length >= MAX_MODEL_CHOICES) {
+    write(c.dim(`  …仅显示前 ${MAX_MODEL_CHOICES} 个；完整模型可用直接绑定方式。\n`))
+  }
+  write(c.dim('设置：/login model <编号> · 或 /login model <档案id> <模型名>\n'))
 }
 
 /** 命令队列：保证多条命令按到达顺序逐个执行，不互相拦截 */
@@ -263,7 +1992,7 @@ let compacting = false
 async function drainCommands(): Promise<void> {
   if (draining) return
   draining = true
-  while (commandQueue.length) {
+  while (commandQueue.length && !quitting) {
     const cmd = commandQueue.shift()!
     try {
       await handleCommand(cmd)
@@ -272,17 +2001,47 @@ async function drainCommands(): Promise<void> {
     }
   }
   draining = false
-  if (!quitting) rlRef?.prompt()
+  if (!quitting) replPrompt()
 }
 
 async function handleCommand(line: string): Promise<boolean> {
-  const [cmd, ...rest] = line.slice(1).trim().split(/\s+/)
+  const [rawCmd, ...rest] = line.slice(1).trim().split(/\s+/)
+  const cmd = (rawCmd ?? '').toLowerCase()
   const arg = rest.join(' ')
 
-  switch (cmd) {
-    case 'help':
-      write(HELP + '\n')
+  // 提示模板：Markdown 文件扩展出的命令，在进入内置 switch 前展开成普通用户消息。
+  const template = promptTemplates.find((item) => item.name === cmd)
+  if (template) {
+    const attachments = pendingAttachments
+    pendingAttachments = undefined
+    const expanded = expandPromptTemplate(line, promptTemplates)
+    if (!expanded.trim()) {
+      pendingAttachments = attachments
+      write(`${c.red('模板展开后是空消息：' + templateCommandName(template))}\n`)
       return true
+    }
+    submitUserTask(expanded, attachments)
+    return true
+  }
+
+  switch (cmd) {
+    case '':
+      write(`${helpText()}\n`)
+      return true
+    case 'help': {
+      if (!arg) {
+        write(`${helpText()}\n`)
+        return true
+      }
+      const command = findCommand(arg)
+      if (command) {
+        write(`  ${c.cyan(command.usage)}\n  ${c.dim(command.desc)}\n`)
+      } else {
+        write(`${c.red('没有这个命令：' + arg)}\n`)
+        writeCommandSuggestions(arg)
+      }
+      return true
+    }
     case 'new': {
       if (isRunning()) write(`  ${c.yellow('注意：上一个任务仍在后台运行，Ctrl+C 可中止。')}\n`)
       const dir = arg ? resolve(arg) : ''
@@ -290,6 +2049,8 @@ async function handleCommand(line: string): Promise<boolean> {
       sessionId = meta.id
       config.setLastSession(meta.id)
       pendingAttachments = undefined
+      resetRunRenderState()
+      reloadPromptTemplates(false)
       write(`${c.green('已创建会话')} ${meta.id}${dir ? `（目录 ${dir}）` : c.dim('（首次运行时自动创建目录）')}\n`)
       return true
     }
@@ -298,7 +2059,7 @@ async function handleCommand(line: string): Promise<boolean> {
       if (!list.length) write('还没有会话。\n')
       list.forEach((s, i) => {
         const mark = s.id === sessionId ? c.green('›') : ' '
-        write(`${mark} ${i + 1}. ${s.title || '未命名会话'} ${c.dim(`(${s.id} · ${s.messageCount} 条${s.pinned ? ' · 置顶' : ''})`)}\n`)
+        write(`${mark} ${i + 1}. ${terminalSafe(s.title || '未命名会话')} ${c.dim(`(${s.id} · ${s.messageCount} 条${s.pinned ? ' · 置顶' : ''})`)}\n`)
       })
       return true
     }
@@ -320,27 +2081,16 @@ async function handleCommand(line: string): Promise<boolean> {
       config.setLastSession(target.id)
       // 附件暂存与旧会话绑定，切换时清掉，避免带到新会话
       pendingAttachments = undefined
-      write(`${c.green('已切换')}：${target.title || target.id}\n`)
+      resetRunRenderState()
+      reloadPromptTemplates(false)
+      write(`${c.green('已切换')}：${terminalSafe(target.title || target.id)}\n`)
+      presentNextAsk()
+      presentNextElicit()
       return true
     }
-    case 'login': {
-      const id = oauthProfileId(rest[0])
-      const profile = config.profileById(id)
-      if (!profile) {
-        write(`${c.red('档案不存在：' + id)}（/model 查看全部档案 id）\n`)
-        return true
-      }
-      write(`${c.dim('发起 OpenAI OAuth 登录…在浏览器完成授权后回到这里。')}\n`)
-      try {
-        const tokens = await runLogin()
-        config.setOAuth(id, tokens)
-        write(`${c.green('已登录')}「${profile.label}」${tokens.account ? c.dim(` · ${tokens.account}`) : ''}\n`)
-        write(c.dim('现在可用 /model use ' + id + ' <模型名> 绑定模型（gpt-5.2-codex 等）。\n'))
-      } catch (err) {
-        write(`${c.red('登录失败：' + (err as Error).message)}\n`)
-      }
+    case 'login':
+      await handleLoginCommand(rest)
       return true
-    }
     case 'logout': {
       const id = oauthProfileId(rest[0])
       if (!config.oauthFor(id)) {
@@ -351,37 +2101,11 @@ async function handleCommand(line: string): Promise<boolean> {
       write(`${c.green('已退出登录')}：${id}\n`)
       return true
     }
-    case 'model': {
-      if (rest[0] === 'use') {
-        const [, profileId, model] = rest
-        // 参数缺失时不能静默清空绑定：setModel('','') 会把会话退回全局默认
-        if (!profileId || !model) {
-          write('用法：/model use <档案id> <模型名>（/model 查看档案与候选模型）\n')
-          return true
-        }
-        if (!config.profileById(profileId)) {
-          write(`${c.red('档案不存在：' + profileId)}（/model 查看全部档案 id）\n`)
-          return true
-        }
-        try {
-          sessions.setModel(sessionId, profileId, model)
-          const view = currentView()
-          write(`${c.green('本会话模型已绑定为')} ${view.model}\n`)
-        } catch (err) {
-          write(`${c.red((err as Error).message)}\n`)
-        }
-        return true
-      }
-      const cfg = config.load()
-      const view = currentView()
-      write(`当前：${c.bold(view.model)} · 思考 ${view.thinking}\n`)
-      for (const p of cfg.profiles) {
-        write(`  ${p.id} ${c.dim(`(${p.protocol} · ${p.baseUrl})`)}\n`)
-        for (const m of p.models ?? []) write(`    ${m.id}${m.maxOutput ? c.dim(` · out ${m.maxOutput}`) : ''}\n`)
-        if (!p.models?.length) write(c.dim('    （未读取模型列表，桌面版设置里可读取）') + '\n')
-      }
+    case 'model':
+      // 兼容旧输入，但不再作为入口：统一引导到 /login model。
+      write(`${c.yellow('模型设置入口已统一到 /login model')}\n`)
+      write(c.dim('查看：/login model · 绑定：/login model <编号> 或 /login model <档案id> <模型名>\n'))
       return true
-    }
     case 'thinking': {
       const level = rest[0]
       if (!['low', 'high', 'max', 'reset'].includes(level)) {
@@ -408,7 +2132,32 @@ async function handleCommand(line: string): Promise<boolean> {
       }
       const name = basename(file)
       const mime = pickMime(name)
-      const limit = attachmentLimit(name, mime)
+      let limit
+      try {
+        limit = attachmentLimit(name, mime)
+      } catch (err) {
+        write(`${c.red(`不支持附件类型「${name}」：${(err as Error).message}`)}\n`)
+        return true
+      }
+      let info
+      try {
+        info = statSync(file)
+      } catch (err) {
+        write(`${c.red(`无法读取文件信息：${(err as Error).message}`)}\n`)
+        return true
+      }
+      if (!info.isFile()) {
+        write(`${c.red(`「${name}」不是普通文件`)}\n`)
+        return true
+      }
+      if (info.size === 0) {
+        write(`${c.red(`「${name}」是空文件`)}\n`)
+        return true
+      }
+      if (info.size > limit) {
+        write(`${c.red(`「${name}」超过 ${limit === MAX_IMAGE_BYTES ? '10MB' : '256KB'} 上限`)}\n`)
+        return true
+      }
       const bytes = readFileSync(file)
       if (bytes.byteLength > limit) {
         write(`${c.red(`「${name}」超过 ${limit === MAX_IMAGE_BYTES ? '10MB' : '256KB'} 上限`)}\n`)
@@ -419,10 +2168,27 @@ async function handleCommand(line: string): Promise<boolean> {
       write(`${c.green('已添加附件')}：${name}（${pendingAttachments.length}/${MAX_ATTACHMENTS}，发送时随下一条消息带上）\n`)
       return true
     }
+    case 'copy': {
+      const view = sessions.view(sessionId)
+      const last = [...view.messages]
+        .reverse()
+        .find((message): message is AssistantMessage => message.role === 'assistant' && assistantText(message).trim().length > 0)
+      if (!last) {
+        write(`${c.dim('当前会话还没有可复制的助手回答。')}\n`)
+        return true
+      }
+      const text = assistantText(last)
+      if (copyToClipboard(text)) {
+        write(`${c.green('已复制最后一条回答')} ${c.dim(`（${text.length} 字符）`)}\n`)
+      } else {
+        write(`${c.yellow('系统剪贴板不可用；回答如下：')}\n${text}\n`)
+      }
+      return true
+    }
     case 'export': {
       const format = rest[0] === 'json' ? 'json' : 'md'
       const traj = buildTrajectory(sessions, sessionId)
-      const safeTitle = (traj.title || 'session').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 50)
+      const safeTitle = terminalSafe(traj.title || 'session').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 50)
       let out = join(process.cwd(), `trajectory-${safeTitle}.${format}`)
       // 同名文件不直接覆盖：追加毫秒时间戳，避免误删之前的导出
       if (existsSync(out)) out = join(process.cwd(), `trajectory-${safeTitle}-${Date.now()}.${format}`)
@@ -431,6 +2197,18 @@ async function handleCommand(line: string): Promise<boolean> {
       return true
     }
     case 'compact': {
+      if ((rest[0] ?? '').toLowerCase() === 'auto') {
+        const mode = (rest[1] ?? '').toLowerCase()
+        if (mode === 'on' || mode === 'off') {
+          config.patch({ autoCompact: mode === 'on' })
+          write(`${c.green(`自动压缩已${mode === 'on' ? '开启' : '关闭'}`)}。\n`)
+        } else {
+          const enabled = config.load().autoCompact !== false
+          write(`自动压缩：${enabled ? c.green('开启') : c.yellow('关闭')}\n`)
+          write(c.dim('切换：/compact auto on · /compact auto off\n'))
+        }
+        return true
+      }
       // 只看当前会话：别的会话在后台跑不该拦住这个会话的压缩
       if (runningIds.has(sessionId)) {
         write(`${c.yellow('当前会话的任务还在运行，请等结束后再压缩。')}\n`)
@@ -444,6 +2222,12 @@ async function handleCommand(line: string): Promise<boolean> {
         write(`${c.red('压缩失败：' + (err as Error).message)}\n`)
       } finally {
         compacting = false
+        const queued = queuedCount(sessionId)
+        if (queued && !quitting) {
+          write(
+            `  ${c.yellow(`待提交队列还有 ${queued} 条。`)}${c.dim('执行 /queue run 继续，或 /queue clear 清空。')}\n`
+          )
+        }
       }
       return true
     }
@@ -460,6 +2244,40 @@ async function handleCommand(line: string): Promise<boolean> {
       }
       return true
     }
+    case 'queue': {
+      const action = (rest[0] ?? '').toLowerCase()
+      if (action === 'clear') {
+        const cleared = runner.clearFollowUps(sessionId)
+        updateTerminalTitle()
+        write(`${c.green('队列已清空')}${cleared ? `（${cleared} 条）` : ''}。\n`)
+        return true
+      }
+      if (action === 'run') {
+        if (runner.isRunning(sessionId)) {
+          write(`${c.yellow('当前任务仍在运行；结束后会自动提交队列。')}\n`)
+          return true
+        }
+        if (startNextQueued(sessionId, 'manual')) return true
+        write(`${c.dim('待提交队列为空。')}\n`)
+        return true
+      }
+      if (action && action !== 'list') {
+        write('用法：/queue [run|clear]\n')
+        return true
+      }
+      const queue = runner.followUpItems(sessionId)
+      if (!queue.length) {
+        write(`${c.dim('待提交队列为空。运行中继续输入任务会自动加入队列。')}\n`)
+        return true
+      }
+      write(`${c.bold(`待提交队列（${queue.length} 条）`)}\n`)
+      queue.forEach((task, index) => {
+        const attachments = task.attachments?.length ? c.dim(` · 附件 ${task.attachments.length}`) : ''
+        write(`  ${String(index + 1).padStart(2)}. ${short(task.text, 68)}${attachments}\n`)
+      })
+      write(c.dim('提交：/queue run · 清空：/queue clear · 当前任务结束后会自动提交下一条\n'))
+      return true
+    }
     case 'memory':
       write(`${c.dim('记忆文件：' + paths.memory())}\n${c.dim('内容由模型通过 memory 工具维护；图谱与全息元数据在同目录 JSON 里。')}\n`)
       return true
@@ -468,6 +2286,175 @@ async function handleCommand(line: string): Promise<boolean> {
       write(`可用工具：${toolSpecs().map((t) => t.name).join(', ')}\n`)
       return true
     }
+    case 'prompts': {
+      if ((rest[0] ?? '').toLowerCase() === 'reload') {
+        reloadPromptTemplates(true)
+        return true
+      }
+      if (!promptTemplates.length) {
+        const projectCwd = sessions.meta(sessionId).cwd
+        write(`${c.dim('还没有提示模板。')}\n`)
+        write(`${c.dim(`用户模板：${join(getDataDir(), 'prompts', '<name>.md')}`)}\n`)
+        write(
+          projectCwd
+            ? `${c.dim(`项目模板：${join(projectCwd, '.metis', 'prompts', '<name>.md')}（覆盖同名用户模板）`)}\n`
+            : `${c.dim('项目模板：会话目录首次运行时确定后自动加载 .metis/prompts/')}\n`
+        )
+        for (const warning of promptTemplateWarnings) write(`  ${c.yellow('!')} ${terminalSafe(warning)}\n`)
+        return true
+      }
+      write(`${c.bold(`提示模板（${promptTemplates.length} 个）`)}\n`)
+      for (const item of promptTemplates) {
+        const hint = item.argumentHint ? c.dim(` ${item.argumentHint}`) : ''
+        write(`  ${c.cyan(templateCommandName(item))}${hint}  ${item.description} ${c.dim(`· ${item.scope}`)}\n`)
+      }
+      write(c.dim('重载：/prompts reload 或 /reload\n'))
+      for (const warning of promptTemplateWarnings) write(`  ${c.yellow('!')} ${terminalSafe(warning)}\n`)
+      return true
+    }
+    case 'trust': {
+      const cwd = sessions.meta(sessionId).cwd
+      if (!cwd) {
+        write(`${c.yellow('会话目录尚未确定；首次运行后再设置项目信任。')}\n`)
+        return true
+      }
+      const action = (rest[0] ?? '').toLowerCase()
+      const policy = config.load().projectTrust ?? 'ask'
+      if (action === 'allow' || action === 'deny') {
+        setProjectTrust(cwd, action === 'allow')
+        reloadPromptTemplates(false)
+        write(`${c.green(`项目已${action === 'allow' ? '信任' : '拒绝'}`)}：${terminalSafe(cwd)}\n`)
+        return true
+      }
+      if (action === 'reset') {
+        clearProjectTrust(cwd)
+        reloadPromptTemplates(false)
+        write(`${c.dim('已清除该目录的信任决定，回落到全局策略。')}\n`)
+        return true
+      }
+      if (action) {
+        write('用法：/trust [allow|deny|reset]\n')
+        return true
+      }
+      const decision = projectTrustDecision(cwd)
+      const trusted = isProjectTrusted(cwd, policy)
+      write(`${c.bold('项目信任')}：${trusted ? c.green('已信任') : c.yellow('未信任')}\n`)
+      write(`  ${c.dim('目录')} ${terminalSafe(cwd)}\n`)
+      write(`  ${c.dim('目录决定')} ${decision === undefined ? '未设置' : decision ? '允许' : '拒绝'}\n`)
+      write(`  ${c.dim('全局策略')} ${policy}\n`)
+      write(`  ${c.dim('项目资源')} ${hasProjectResources(cwd) ? '存在' : '未发现'}\n`)
+      write(c.dim('设置：/trust allow · /trust deny · /trust reset\n'))
+      return true
+    }
+    case 'branch': {
+      const view = sessions.view(sessionId)
+      if (!rest.length) {
+        const points = Object.entries(view.branch)
+        if (!points.length) {
+          write(`${c.dim('当前分支没有可选兄弟分支。')}\n`)
+          return true
+        }
+        write(`${c.bold('分支点')}\n`)
+        for (const [id, info] of points) {
+          const index = view.messages.findIndex((message) => message.id === id)
+          write(`  ${c.cyan(id)} ${c.dim(`第 ${index + 1} 条 · 分支 ${info.index + 1}/${info.count}`)}\n`)
+        }
+        write(c.dim('切换：/branch <id> prev|next（会先总结被放弃的路径）\n'))
+        return true
+      }
+      const direction = (rest[1] ?? '').toLowerCase()
+      if (direction !== 'prev' && direction !== 'next') {
+        write('用法：/branch <id> prev|next\n')
+        return true
+      }
+      try {
+        await runner.switchBranchWithSummary(sessionId, rest[0], direction === 'prev' ? -1 : 1)
+        resetRunRenderState()
+        write(`${c.green('已切换分支')} ${c.dim('（被放弃路径已总结到新分支）')}\n`)
+      } catch (err) {
+        write(`${c.red('切换分支失败：' + (err as Error).message)}\n`)
+      }
+      return true
+    }
+    case 'clone': {
+      if (runner.isRunning(sessionId)) {
+        write(`${c.yellow('任务运行中，请先停止再克隆会话。')}\n`)
+        return true
+      }
+      try {
+        const cloned = sessions.clone(sessionId)
+        sessionId = cloned.id
+        config.setLastSession(sessionId)
+        resetRunRenderState()
+        write(`${c.green('已克隆为独立会话')}：${c.cyan(cloned.id)}\n`)
+        write(`  ${c.dim(`${cloned.title} · 原会话仍保留`)}\n`)
+      } catch (err) {
+        write(`${c.red('克隆会话失败：' + (err as Error).message)}\n`)
+      }
+      return true
+    }
+    case 'label': {
+      const leaf = sessions.meta(sessionId).leafId
+      if (!leaf) {
+        write(`${c.dim('当前会话还没有消息。')}\n`)
+        return true
+      }
+      sessions.setLabel(sessionId, leaf, rest.join(' '))
+      write(`${c.green(rest.length ? '标签已保存' : '标签已清除')} ${c.dim(leaf)}\n`)
+      return true
+    }
+    case 'session': {
+      const view = sessions.view(sessionId)
+      const meta = sessions.meta(sessionId)
+      const messages = view.messages.length
+      const assistantMessages = view.messages.filter((message) => message.role === 'assistant')
+      const steps = assistantMessages.filter((message) => message.stopReason !== 'toolUse').length
+      let input = 0
+      let output = 0
+      for (const message of assistantMessages) {
+        input += message.usage?.input ?? 0
+        output += message.usage?.output ?? 0
+      }
+      const profile = config.profileById(view.profileId ?? config.load().activeProfileId)
+      const price = profile?.models?.find((item) => item.id === view.model)?.pricing
+      const cost = price ? (input * price.input + output * price.output) / 1_000_000 : 0
+      const costText =
+        cost > 0
+          ? ` ≈$${cost < 0.01 ? cost.toFixed(4) : cost < 1 ? cost.toFixed(3) : cost.toFixed(2)}`
+          : price
+            ? ''
+            : '（无价格元数据）'
+      const labels = Object.entries(view.labels ?? {})
+      const jsonl = join(paths.sessions(), `${sessionId}.jsonl`)
+      const file = existsSync(jsonl) ? statSync(jsonl).size : 0
+      write(`${c.bold('会话信息')}\n`)
+      write(`  ${c.dim('ID')}       ${c.cyan(sessionId)}\n`)
+      write(`  ${c.dim('标题')}     ${terminalSafe(view.title || '未命名会话')}\n`)
+      write(`  ${c.dim('目录')}     ${terminalSafe(meta.cwd || '未创建')}\n`)
+      write(`  ${c.dim('文件')}     ${terminalSafe(jsonl)} ${c.dim(`${file} 字节`)}\n`)
+      write(`  ${c.dim('模型')}     ${terminalSafe(view.model || '未选择')}${meta.parentSession ? c.dim(' · 克隆自 ' + meta.parentSession) : ''}\n`)
+      write(`  ${c.dim('思考')}     ${terminalSafe(view.thinking || config.load().thinking)}\n`)
+      write(`  ${c.dim('消息')}     ${messages} ${c.dim(`· 回合 ${steps} · 分支点 ${Object.keys(view.branch).length}`)}\n`)
+      write(`  ${c.dim('Token')}    ↑${tokenText(input)} ↓${tokenText(output)}${costText}\n`)
+      write(
+        `  ${c.dim('标签')}     ${labels.length ? labels.map(([id, label]) => `${id}#${terminalSafe(label)}`).join('、') : '无'}\n`
+      )
+      return true
+    }
+    case 'labels': {
+      const labels = sessions.labels(sessionId)
+      const entries = Object.entries(labels)
+      if (!entries.length) {
+        write(`${c.dim('还没有标签。用 /label <名称> 给当前消息做书签。')}\n`)
+        return true
+      }
+      write(`${c.bold(`会话标签（${entries.length}）`)}\n`)
+      for (const [id, label] of entries) write(`  ${c.cyan(id)} ${terminalSafe(label)}\n`)
+      return true
+    }
+    case 'reload':
+      reloadPromptTemplates(true)
+      return true
     case 'quit':
     case 'exit':
       write(c.dim('再见。\n'))
@@ -476,9 +2463,133 @@ async function handleCommand(line: string): Promise<boolean> {
       exitSoon(0)
       return true
     default:
-      write(`${c.red('未知命令：' + cmd)}（/help 查看全部）\n`)
+      write(`${c.red('未知命令：/' + cmd)}\n`)
+      writeCommandSuggestions(cmd)
       return true
   }
+}
+
+/* ---------------- 无界面接口（print / JSON） ---------------- */
+
+function assistantText(message: AssistantMessage): string {
+  return message.blocks
+    .filter((block): block is Extract<AssistantMessage['blocks'][number], { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
+    .join('')
+}
+
+/**
+ * pi 式接口分层：TUI/print/JSON 共用同一个 AgentRunner 和会话存储，
+ * 这里只负责选择事件输出格式，不复制代理循环或工具逻辑。
+ */
+async function runHeadless(prompt: string, json: boolean): Promise<number> {
+  return new Promise<number>((resolve) => {
+    let finalText = ''
+    let errorText = ''
+    let settled = false
+
+    const finish = (code: number): void => {
+      if (settled) return
+      settled = true
+      headlessSink = null
+      resolve(code)
+    }
+
+    headlessSink = (event) => {
+      if (json) process.stdout.write(`${JSON.stringify(event)}\n`)
+      if (event.type === 'assistant_end') {
+        if (event.message.stopReason === 'error') {
+          errorText = event.message.error ?? '模型请求失败'
+        } else if (event.message.stopReason !== 'toolUse') {
+          const text = assistantText(event.message)
+          if (text) finalText = text
+        }
+      }
+      if (event.type === 'notice' && event.level === 'error') errorText = event.text
+      if (event.type !== 'run_end') return
+      if (!json) {
+        if (event.status === 'done' && finalText) {
+          process.stdout.write(finalText.endsWith('\n') ? finalText : `${finalText}\n`)
+        } else if (event.status !== 'done') {
+          process.stderr.write(`metis: ${errorText || (event.status === 'aborted' ? '运行已中止' : '运行失败')}\n`)
+        }
+      }
+      finish(event.status === 'done' ? 0 : 1)
+    }
+
+    try {
+      runner.send(sessionId, prompt)
+    } catch (err) {
+      if (json) process.stdout.write(`${JSON.stringify({ type: 'error', message: (err as Error).message })}\n`)
+      else process.stderr.write(`metis: ${(err as Error).message}\n`)
+      finish(1)
+    }
+  })
+}
+
+/* ---------------- 常驻 RPC ---------------- */
+
+function rpcWrite(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value)}\n`)
+}
+
+/** JSONL RPC：stdin 一行一个命令，stdout 一行一个响应或事件。 */
+function runRpc(): void {
+  headlessSink = (event) => rpcWrite({ type: 'event', event })
+  const rl = readline.createInterface({ input: process.stdin, terminal: false })
+  const done = (): void => {
+    rl.close()
+    headlessSink = null
+    exitSoon(0)
+  }
+  rl.on('line', (line) => {
+    const text = line.trim()
+    if (!text) return
+    let request: { id?: string | number; method?: string; params?: Record<string, unknown> }
+    try {
+      request = JSON.parse(text)
+    } catch {
+      rpcWrite({ type: 'error', error: 'invalid JSON' })
+      return
+    }
+    const id = request.id
+    const params = request.params ?? {}
+    const target = typeof params.sessionId === 'string' ? params.sessionId : sessionId
+    const body = typeof params.text === 'string' ? params.text : ''
+    try {
+      switch (request.method) {
+        case 'ping':
+          rpcWrite({ id, result: { pong: true } })
+          break
+        case 'prompt':
+        case 'steer':
+          rpcWrite({ id, result: runner.send(target, body) })
+          break
+        case 'follow_up':
+          rpcWrite({ id, result: { queued: true, item: runner.enqueueFollowUp(target, body) } })
+          break
+        case 'abort':
+          runner.abort(target)
+          rpcWrite({ id, result: { aborted: true } })
+          break
+        case 'queue':
+          rpcWrite({ id, result: { items: runner.followUpItems(target) } })
+          break
+        case 'take_queue':
+          rpcWrite({ id, result: { items: runner.takeFollowUps(target) } })
+          break
+        case 'shutdown':
+          rpcWrite({ id, result: { shutdown: true } })
+          done()
+          break
+        default:
+          rpcWrite({ id, type: 'error', error: `unknown method: ${String(request.method)}` })
+      }
+    } catch (err) {
+      rpcWrite({ id, type: 'error', error: (err as Error).message })
+    }
+  })
+  rl.on('close', done)
 }
 
 /* ---------------- REPL ---------------- */
@@ -488,8 +2599,12 @@ async function main(): Promise<void> {
   if (args.includes('--help') || args.includes('-h')) {
     write(
       'Metis 终端版 — 纯 Node REPL 编码代理\n\n' +
-        '用法: pi [--new] [--session <id>] [--dir <目录>] [--home <数据目录>]\n\n' +
-        HELP +
+        '用法: metis [--new] [--session <id>] [--dir <目录>] [--home <数据目录>]\n' +
+        '      metis --print <任务> [--json] [--new] [--dir <目录>] [--home <数据目录>]\n\n' +
+        '常用操作：直接输入任务开始；输入 / 查看斜杠命令；Tab 自动补全；Ctrl+D 退出。\n' +
+        '本地命令：!command 执行并交给模型；!!command 仅执行，不进入上下文。\n' +
+        '无界面：--print 只输出最终回答；--json 输出 JSONL 事件流；--rpc 常驻 JSONL 控制。\n\n' +
+        helpText() +
         '\n'
     )
     exitSoon(0)
@@ -500,15 +2615,30 @@ async function main(): Promise<void> {
     return i >= 0 ? args[i + 1] : undefined
   }
   // 认不出的启动参数直接点名，避免拼错时被静默忽略
-  const KNOWN_FLAGS = new Set(['--new', '--session', '--dir', '--home', '--help', '-h'])
+  const KNOWN_FLAGS = new Set(['--new', '--session', '--dir', '--home', '--help', '-h', '--print', '--json', '--rpc'])
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
     if (!a.startsWith('--') && !/^-h$/.test(a)) continue
     if (KNOWN_FLAGS.has(a)) {
-      if (a === '--session' || a === '--dir' || a === '--home') i++ // 跳过参数值
+      if (a === '--session' || a === '--dir' || a === '--home' || a === '--print') i++ // 跳过参数值
       continue
     }
     write(`${c.yellow(`忽略未知参数：${a}（--help 查看用法）`)}\n`)
+  }
+  const printIndex = args.indexOf('--print')
+  const nextAfterPrint = printIndex >= 0 ? args[printIndex + 1] : undefined
+  const inlinePrint = nextAfterPrint && !nextAfterPrint.startsWith('--') ? nextAfterPrint : undefined
+  const jsonMode = args.includes('--json')
+  const rpcMode = args.includes('--rpc')
+  const printMode = printIndex >= 0 || jsonMode
+  let headlessPrompt = inlinePrint
+  if (printMode && headlessPrompt === undefined && !process.stdin.isTTY) {
+    headlessPrompt = readFileSync(0, 'utf8')
+  }
+  if (printMode && !headlessPrompt?.trim()) {
+    process.stderr.write('用法：metis --print <任务> [--json]（或从 stdin 管道输入任务）\n')
+    process.exitCode = 2
+    return
   }
   initPaths(get('--home') || undefined)
   // 终端版没有 Electron 的 safeStorage，直接用本地混淆保底
@@ -517,7 +2647,8 @@ async function main(): Promise<void> {
 
   pluginHost.reload()
   runner = new AgentRunner(sessions, config, logger, (e) => {
-    renderEvent(e)
+    if (headlessSink) headlessSink(e)
+    else renderEvent(e)
   })
 
   // 选定起始会话：--session 指定 > 上次使用的 > 最新的 > 新建
@@ -528,8 +2659,9 @@ async function main(): Promise<void> {
   if (wanted && !args.includes('--new') && !sessions.exists(wanted)) {
     write(`${c.red('找不到会话：' + wanted)}${c.dim('（/sessions 可列出全部；本次忽略该参数）')}\n`)
   }
-  if (args.includes('--new')) {
-    // --new：强制新会话（可选 --dir 指定目录）
+  const headlessNew = (printMode || rpcMode) && !wanted
+  if (args.includes('--new') || headlessNew) {
+    // --new / 无界面模式默认新建会话（可选 --dir 指定目录）
     const dir = get('--dir') ? resolve(get('--dir')!) : ''
     sessionId = sessions.create(dir, { profileId: cfg.activeProfileId, model: cfg.model }).id
   } else if (wanted && sessions.exists(wanted)) {
@@ -543,30 +2675,207 @@ async function main(): Promise<void> {
     sessionId = sessions.create(dir, { profileId: cfg.activeProfileId, model: cfg.model }).id
   }
   config.setLastSession(sessionId)
+  {
+    const cwd = sessions.meta(sessionId).cwd
+    const trusted = cwd ? isProjectTrusted(cwd, config.load().projectTrust ?? 'ask') : false
+    await mcpHost.reload(cwd, trusted)
+  }
+
+  if (printMode && headlessPrompt) {
+    const code = await runHeadless(headlessPrompt, jsonMode)
+    exitSoon(code)
+    return
+  }
+  if (rpcMode) {
+    runRpc()
+    return
+  }
+
+  const templateCount = reloadPromptTemplates(false)
 
   const view = currentView()
-  write(`${c.bold('metis')} 终端版 ${c.dim(`· ${view.model} · 思考 ${view.thinking}`)}\n`)
-  write(`${c.dim(`会话：${sessions.view(sessionId).title || sessionId} · /help 查看命令`)}\n\n`)
+  const sessionMeta = sessions.meta(sessionId)
+  const columns = process.stdout.columns || 100
+  write('\n')
+  write(`  ${c.cyan('▌')} ${c.bold('metis')} ${c.dim(`终端版 v${pkg.version}`)}\n`)
+  write(`  ${c.dim('常用操作')}  直接输入任务 · / 命令菜单 · /login 模型 · /sessions 会话\n`)
+  write(`  ${' '.repeat(10)}Ctrl+C 中断 · Ctrl+D 退出 · 运行中输入自动排队 · /queue 查看\n`)
+  if (templateCount) write(`  ${c.dim('模板')}      ${templateCount} 个 · /prompts 查看 · /reload 重载\n`)
+  write(`  ${c.dim('模型')}      ${terminalSafe(view.model)} ${c.dim(`· 思考 ${view.thinking}`)}\n`)
+  write(
+    `  ${c.dim('会话')}      ${terminalSafe(view.title || sessionId)} ${c.dim('· 目录')} ${terminalSafe(
+      sessionMeta.cwd || '首次运行时自动创建'
+    )}\n`
+  )
+  write(`  ${c.dim('数据')}      ${getDataDir()}\n`)
+  write(`  ${c.dim('─'.repeat(Math.max(10, columns - 4)))}\n\n`)
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: c.cyan('› ') })
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: PROMPT,
+    // Esc 取消后不要长时间把下一次输入当成未知转义序列吃掉。
+    escapeCodeTimeout: 100,
+    // 菜单打开时 Tab 由按键钩子自行补全；completer 返回当前行，避免 readline 重绘候选区。
+    completer: (line: string): [string[], string] => {
+      if (slashMenuOpen) return [[line], line]
+      return slashCompleter(line)
+    }
+  })
   rlRef = rl
+  installRunningEchoFilter()
   bindAskBridge()
-  rl.prompt()
+  bindElicitBridge()
+  replPrompt()
+
+  process.stdout.on('resize', () => {
+    // 尺寸变化后旧面板坐标不再可靠；关闭并丢弃预留空间，下一次输入时重建。
+    closeSlashMenu()
+    slashPanelReserved = false
+    if (loginPicker || loginPendingKey) {
+      loginPicker = null
+      loginPendingKey = null
+      disableKeyMask()
+      loginPanelOpen = false
+      loginPanelReserved = false
+      rlRef?.setPrompt(PROMPT)
+      clearEditorLine()
+      replPrompt()
+    }
+  })
+
+  process.stdin.prependListener('keypress', (_str, key: { name?: string; ctrl?: boolean }) => {
+    if (quitting || !rlRef) return
+    const name = key?.name
+
+    if (loginPendingKey) {
+      if (name === 'escape') {
+        setImmediate(() => cancelLoginPicker('已取消输入'))
+      }
+      return
+    }
+
+    if (loginPicker) {
+      if (name === 'up' || name === 'down') {
+        const line = rlRef.line
+        setImmediate(() => moveLoginSelection(name, line))
+        return
+      }
+      if (name === 'escape' || (key.ctrl && name === 'l')) {
+        setImmediate(() => cancelLoginPicker())
+        return
+      }
+      if (name === 'return' || name === 'enter') return
+      setImmediate(paintLoginPicker)
+      return
+    }
+
+    if (slashMenuOpen && (name === 'up' || name === 'down')) {
+      // 先记下原输入；readline 会把它当成历史导航，下一拍再恢复并移动选择。
+      const line = rlRef.line
+      setImmediate(() => moveSlashSelection(name, line))
+      return
+    }
+    if (slashMenuOpen && name === 'tab') {
+      // 自定义补全：避免 readline 在命令面板下方另起候选行。
+      setImmediate(completeSlashSelection)
+      return
+    }
+    if (key.ctrl && name === 'l') {
+      // Ctrl+L 清屏后面板空间失效，让下一次按键重新开辟。
+      closeSlashMenu()
+      slashPanelReserved = false
+    }
+    if (name === 'return' || name === 'enter') {
+      // 回车优先执行当前高亮命令；菜单未打开时保持原行为。
+      acceptSlashSelection()
+      return
+    }
+    setImmediate(updateSlashMenu)
+  })
+
+  // readline 有输入内容时可能把单独 ESC 当 meta 前缀而不发 keypress；
+  // 原始字节里长度恰为 1 的 ESC 才按取消处理，并留 30ms 给可能被拆包的箭头序列。
+  let loginEscTimer: NodeJS.Timeout | null = null
+  let slashEscTimer: NodeJS.Timeout | null = null
+  process.stdin.prependListener('data', (chunk: Buffer | string) => {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    const escapeAlone = bytes.length === 1 && bytes[0] === 0x1b
+
+    if (slashMenuOpen && escapeAlone) {
+      if (slashEscTimer) clearTimeout(slashEscTimer)
+      // 预留 30ms：慢链路可能把 ↑/↓ 的 ESC 序列拆包，不能把前缀 ESC 当取消。
+      slashEscTimer = setTimeout(() => {
+        slashEscTimer = null
+        closeSlashMenu()
+        clearEditorLine()
+        paintPanel(() => write('\r\x1b[2K'))
+        promptVisible = false
+        promptMode = ''
+        replPrompt()
+      }, 30)
+      slashEscTimer.unref?.()
+      return
+    }
+    if (slashEscTimer) {
+      clearTimeout(slashEscTimer)
+      slashEscTimer = null
+    }
+
+    if (!loginPicker && !loginPendingKey) return
+    if (loginEscTimer) {
+      clearTimeout(loginEscTimer)
+      loginEscTimer = null
+    }
+    if (escapeAlone) {
+      loginEscTimer = setTimeout(() => {
+        loginEscTimer = null
+        cancelLoginPicker('已取消')
+      }, 30)
+      loginEscTimer.unref?.()
+    }
+  })
 
   rl.on('line', (line) => {
+    closeSlashMenu()
     const text = line.trim()
-    // 清掉已打印的提示符行，让输出从行首开始（管道输出时是 no-op）
-    if (isTTY) write('\r\x1b[K')
+    // 清掉已打印的提示符/输入行，让输出从行首开始（管道输出时是 no-op）
+    const promptWidth = loginPendingKey ? 10 : loginPicker ? 2 : pendingAsk || pendingElicit ? 5 : 2
+    // 运行中的排队输入没有回显；不能再按“输入行仍在终端上”的假设向上清行。
+    const editorEchoHidden = runner.isRunning(sessionId) && !pendingAsk && !pendingElicit && !loginPendingKey && !loginPicker
+    if (isTTY && !editorEchoHidden) {
+      paintPanel(() => clearInputEcho(line, promptWidth))
+      promptVisible = false
+      promptMode = ''
+    }
+    if (loginPendingKey) {
+      submitLoginKey(line)
+      return
+    }
+    if (loginPicker) {
+      submitLoginPicker(text)
+      return
+    }
     // 先于空行判断：挂起的提问要把（哪怕是空的）输入当成答案，而不是再弹一个提示符
     if (pendingAsk) {
       answerPendingAsk(pendingAsk, text)
       return
     }
+    if (pendingElicit) {
+      answerPendingElicit(text)
+      return
+    }
     if (!text) {
-      rl.prompt()
+      replPrompt()
+      return
+    }
+    if (text.startsWith('!')) {
+      void runShellShortcut(text)
       return
     }
     if (text.startsWith('/')) {
+      // 运行中的命令输入没有回显；先换行，保证命令输出不粘在流式正文后面。
+      if (editorEchoHidden) write('\n')
       // 同一批 stdin 里可能连续到达多条命令（readline 同步逐行 emit）：
       // 不能用 busy 丢弃，否则后面的命令凭空消失——入队逐个执行
       commandQueue.push(text)
@@ -576,18 +2885,23 @@ async function main(): Promise<void> {
 
     const attachments = pendingAttachments
     pendingAttachments = undefined
-    try {
-      runner.send(sessionId, text, attachments)
-    } catch (err) {
-      write(`${c.red('发送失败：' + (err as Error).message)}\n`)
-      rl.prompt()
-    }
-    // run 结束后由 run_end 事件恢复提示符；这里不阻塞读行（运行中输入 = steering 排队）
+    submitUserTask(text, attachments)
+    // run 结束后由 run_end 事件恢复提示符；这里不阻塞读行（运行中输入 = 待提交队列）
   })
 
   rl.on('SIGINT', () => {
+    closeSlashMenu()
     // /quit 之后、进程真正退出前（80ms 窗口）再按 Ctrl+C 不必再走一遍
     if (quitting) return
+    if (loginPicker || loginPendingKey) {
+      cancelLoginPicker('已取消')
+      return
+    }
+    if (activeLogin) {
+      activeLogin.cancel('用户取消登录')
+      activeLogin = null
+      return
+    }
     if (isRunning()) {
       // 第二次 Ctrl+C 强制退出：防止 provider 挂起（idle 看门狗）时永远退不出去
       if (sigintPending) {
@@ -607,6 +2921,12 @@ async function main(): Promise<void> {
   })
 
   rl.on('close', () => {
+    closeSlashMenu()
+    loginPicker = null
+    loginPendingKey = null
+    disableKeyMask()
+    loginPanelOpen = false
+    loginPanelReserved = false
     // /quit 已经决定退出：管道输入关闭会紧跟着触发 close，别再打一遍"再见"
     if (quitting) return
     if (isRunning()) {

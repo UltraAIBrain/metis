@@ -73,8 +73,9 @@ async function convert(messages: Message[]): Promise<ATurn[]> {
 }
 
 function mapStop(reason: string | null | undefined, hasTools: boolean): StopReason {
-  if (hasTools) return 'toolUse'
+  // 截断可能发生在 tool_use 参数写到一半时，不能把它当成正常 toolUse。
   if (reason === 'max_tokens') return 'maxTokens'
+  if (hasTools) return 'toolUse'
   return 'stop'
 }
 
@@ -134,7 +135,10 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
       let reasoning = ''
       let stop: string | null = null
       let usage: Usage | undefined
-      const calls = new Map<number, { id: string; name: string; json: string }>()
+      const calls = new Map<
+        number,
+        { id: string; name: string; json: string; input?: Record<string, unknown> }
+      >()
 
       for await (const payload of sseData(res, { signal: req.signal })) {
         let evt: Record<string, unknown>
@@ -151,9 +155,16 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
             break
           }
           case 'content_block_start': {
-            const cb = evt.content_block as { type?: string; id?: string; name?: string; text?: string } | undefined
+            const cb = evt.content_block as
+              | { type?: string; id?: string; name?: string; text?: string; input?: Record<string, unknown> }
+              | undefined
             if (cb?.type === 'tool_use') {
-              calls.set(typeof evt.index === 'number' ? evt.index : 0, { id: cb.id ?? '', name: cb.name ?? '', json: '' })
+              calls.set(typeof evt.index === 'number' ? evt.index : 0, {
+                id: cb.id ?? '',
+                name: cb.name ?? '',
+                json: '',
+                input: cb.input
+              })
             } else if (cb?.type === 'text' && cb.text) {
               text += cb.text
               req.onTextDelta(cb.text)
@@ -204,11 +215,13 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
       if (text) blocks.push({ type: 'text', text })
       for (const [index, call] of [...calls.entries()].sort((a, b) => a[0] - b[0])) {
         if (!call.name) continue
+        // 无参数工具在 Anthropic 流里可能只有 content_block_start.input={}，没有任何 delta。
+        // 空累积串必须按空对象处理，否则合法调用会被误判为坏 JSON。
         blocks.push({
           type: 'tool_use',
           id: call.id || `toolu_${index}_${Date.now().toString(36)}`,
           name: call.name,
-          input: safeJsonParse(call.json)
+          input: call.json ? safeJsonParse(call.json) : call.input ?? {}
         })
       }
 

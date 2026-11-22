@@ -17,6 +17,8 @@ const MAX_SKILL_LINES = 20
 export interface PromptOptions {
   /** 当前用户消息（检索式记忆注入的查询）；不传则只用"最近"兜底 */
   userQuery?: string
+  /** 是否信任项目级 AGENTS.md；未确认时不得进入系统提示 */
+  projectTrusted?: boolean
   /** 上一轮用过工具但没写记忆 → 温和提醒一次（memory-store 的 nudge 状态） */
   nudge?: boolean
 }
@@ -73,7 +75,7 @@ export function buildSystemPrompt(workspace: string, pluginInstructions = '', op
   }
 
   const agentsMd = join(workspace, 'AGENTS.md')
-  if (existsSync(agentsMd)) {
+  if (opts.projectTrusted !== false && existsSync(agentsMd)) {
     try {
       const raw = readFileSync(agentsMd, 'utf8').trim()
       if (raw) {

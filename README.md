@@ -15,17 +15,21 @@ Metis 是一个极简编码代理的桌面客户端：可双击启动、看得�
 | 工具执行 | `read` / `write` / `edit` / `bash` / `task` / `ask` / `memory` / `skills` / `repomind` / `fetch` 十个内置工具 + 插件工具，结果结构化回传 |
 | 会话持久化 | 每会话一个 JSONL 追加文件，消息带 `parentId`，构成可回溯的**树** |
 | 上下文构造 | 把树上的当前路径还原成 provider 需要的消息序列（OpenAI / Anthropic 两套协议） |
-| 打断与插话 | 运行中可停止；也可追加消息排队，在下一步开始前注入 |
-| 上下文压缩 | 状态栏实时显示上下文占用；接近上限时一键把当前分支总结成**摘要新分支**（原分支完整保留，可切回）；CLI 同款 `/compact` |
+| 打断与插话 | 运行中可停止；追加消息可选**插话**（下一步注入）或**排队跟进**（任务结束后再提交，随时取回编辑） |
+| 上下文压缩 | 状态栏实时显示上下文占用；接近上限时一键把当前分支总结成**摘要新分支**（原分支完整保留，可切回）；剩余 ≤10% 且正常收尾时可自动压缩（可关）；CLI 同款 `/compact` |
+| MCP 接入 | 自研宿主连外部 MCP server（工具 / 资源 / 提示词，stdio / HTTP / SSE 三传输）；sampling 与 elicitation 反向请求经用户策略把关；项目级 `.metis/mcp.json` 仅在项目被信任后加载 |
 | 错误分类 | 认证 / 限流 / 网络 / 上下文超限 / 服务端，分别给出可读提示与重试策略 |
 | 提供商档案 | 每家的 baseUrl、Key、模型缓存各自独立保存，切换厂商不会互相覆盖 |
 | 会话级模型 | 每个会话记住自己的提供商与模型，互不影响；新会话继承全局默认 |
-| 会话级目录 | 工作目录属于会话（项目）；可以不选，首次运行时自动开一个 `projects/<guid>`；**开始后锁定** |
-| 草稿会话 | 点「新建项目」只在内存里开草稿，不写磁盘；发出第一条消息才真正创建 |
+| 项目制 | 侧栏按**项目**分组：项目 = 一个目录 + 任意多条会话（`projects.json`，同目录唯一项目）；旧会话按工作目录自动归组 |
+| 会话级目录 | 工作目录由项目决定，该项目下所有会话共用；无目录草稿首次发送时自动开 `projects/<guid>` |
+| 草稿会话 | 项目内新会话先在内存里开草稿，发出第一条消息才落盘，不留空会话 |
 | 模型发现 | 按协议调用服务商的 `/models` 接口读取可用模型名，失败时退回手动输入 |
-| 状态与日志 | 流式文本、工具状态、token 用量、`JSONL` 日志（按天轮转，保留 7 天） |
+| 状态与日志 | 流式文本、工具状态与进度、token 用量与会话成本估算（来自服务商 `pricing` 元数据）、`JSONL` 日志（按天轮转，保留 7 天） |
 
-**边界很明确**：不做 MCP、不做内置 todo。子智能体（`task`）与计划型子任务（`plan` 类型）
+**边界很明确**：不做内置 todo。MCP 由**自研宿主**接入（不引 SDK）：外部工具命名空间化为
+`mcp__server__tool`，sampling 与 elicitation 反向请求按用户策略把关，项目级配置有信任门控。
+子智能体（`task`）与计划型子任务（`plan` 类型）
 是当前仅有的"多代理"能力：子任务一次性派生、独立历史、汇报后即结束，不可再嵌套。
 
 ## 2. 典型使用场景
@@ -61,7 +65,11 @@ metis/
 ├── scripts/make-icon.cjs        # 由 icon.svg 渲染 png / 多尺寸 ico
 ├── build/                       # 打包资源：icon.svg / icon.png / icon.ico
 └── src/
-    ├── cli/index.ts             # 终端版 REPL（npm run metis），与桌面版共用 agent 核心
+    ├── cli/                     # 终端版（npm run metis），与桌面版共用 agent 核心
+    │   ├── index.ts             # REPL / TUI 面板 / 无头模式（--print、--json、--rpc）
+    │   ├── slash.ts             # 斜杠命令表 + Tab 补全 + 命令菜单
+    │   ├── login-presets.ts     # /login 开箱预设（codex OAuth / zai / deepseek…）
+    │   └── prompt-templates.ts  # prompts/*.md 模板 → 斜杠命令（$1 / $@ 参数展开）
     ├── shared/                  # 主/渲染共享的领域类型与 IPC 通道名
     │   ├── types.ts
     │   ├── ipc.ts
@@ -75,10 +83,15 @@ metis/
     │   ├── config.ts            # 配置读写、档案管理、API Key 加解密、v1 迁移
     │   ├── models.ts            # 按协议读取服务商的 /models 模型列表
     │   ├── oauth.ts             # OpenAI OAuth：PKCE + 本地回环回调 + token 续期
-    │   ├── plugins.ts           # 插件宿主：清单、安装、启停、PreToolUse 钩子
-    │   ├── github.ts            # GitHub 仓库 zip 下载 + URL 解析（含子目录）
+│   ├── plugins.ts           # 插件宿主：清单、安装、启停、PreToolUse / afterTool 钩子
+│   ├── mcp.ts               # 自研 MCP 宿主：stdio / HTTP / SSE 三传输、OAuth、sampling / elicitation
+│   ├── mcp-elicit.ts        # MCP elicitation 表单桥（schema → 字段、超时回收）
+│   ├── trust.ts             # 项目信任决定（AGENTS.md / .metis 资源的门控）
+│   ├── atomic-write.ts      # tmp + fsync + rename 原子写（临时名带 pid，双端共存安全）
+│   ├── file-lock.ts         # 跨进程文件锁（mkdir 占锁 + Atomics.wait 自旋）
+│   ├── github.ts            # GitHub 仓库 zip 下载 + URL 解析（含子目录）
     │   ├── zip.ts               # 最小 zip 读取器（不引三方依赖）
-    │   ├── projects.ts          # 惰性创建 projects/<guid> 目录
+    │   ├── projects.ts          # ProjectStore：projects.json、同目录唯一项目、旧会话按 cwd 归组
     │   ├── attachments.ts       # 附件暂存、类型/大小上限、请求期校验
     │   ├── workspace.ts         # 面板：git 变更 / diff / 目录树 / @ 引用搜索
     │   ├── term.ts              # 面板内嵌终端：会话级持久 shell、UTF-8/GBK 解码
@@ -91,8 +104,9 @@ metis/
     │   ├── paths.ts             # 数据目录
     │   ├── menu.ts              # 原生菜单
     │   └── agent/               # 纯 Node，不依赖 Electron，可单独测试
-    │       ├── runner.ts        # 代理循环 / 队列 / 中断 / 子智能体 / 上下文压缩
-    │       ├── session.ts       # JSONL 会话树：append / fork / switchBranch
+│       ├── runner.ts        # 代理循环 / 队列 / 中断 / 子智能体 / 上下文压缩
+│       ├── compaction.ts    # 压缩管线：序列化 / 文件操作提取 / 自动压缩切点
+│       ├── session.ts       # JSONL 会话树：append / fork / switchBranch / clone / 标签
     │       ├── prompt.ts        # 极简提示词 + AGENTS/SOUL/USER/记忆/技能/插件注入
     │       ├── memory-store.ts  # MEMORY.md 读写、检索式注入、图谱与全息出处
     │       ├── sanitize.ts      # 补齐未配对的 tool_use / tool_result
@@ -130,6 +144,7 @@ metis/
             ├── Sidebar.tsx      Composer.tsx     StatusBar.tsx
             ├── MessageList.tsx  MessageItem.tsx  ToolCard.tsx
             ├── Markdown.tsx     DiffView.tsx     AskDialog.tsx
+            ├── MessageNavigator.tsx  McpElicitDialog.tsx
             ├── SessionDir.tsx   SessionModelPicker.tsx  SessionThinking.tsx
             ├── StartScreen.tsx  Toasts.tsx      SidePanel.tsx
             ├── panel/                       # 面板内嵌视图
@@ -158,7 +173,7 @@ metis/
 ```bash
 npm install
 
-npm run metis         # 终端版（纯 Node REPL，与桌面版共用全部核心）
+npm run metis         # 终端版（纯 Node REPL，与桌面版共用全部核心；--print/--json/--rpc 可无头跑）
 npm run dev        # 开发模式（渲染层 HMR）
 npm run build      # 编译到 out/
 npm start          # 以生产产物启动（本地预览）
@@ -208,7 +223,7 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 
 ## 7. 配置
 
-首次启动只有起始页，点「新建项目」直接开始——不用先选目录；其余配置在「设置」里，落盘于 `config.json`。
+首次启动只有起始页，点「新建项目」选一个目录即可开始；其余配置在「设置」里，落盘于 `config.json`。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -221,6 +236,9 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 | `shell` | bash 工具实际使用的 shell（Windows 默认 PowerShell） |
 | `thinking` | 新会话的默认思考强度：`low` / `high` / `max`（默认 `high`）；会话可在顶栏单独覆盖 |
 | `maxTokens` | 输出上限；`0`（默认）= 自动跟随模型自身上限，推理模型的思考也计入 |
+| `autoCompact` | 剩余上下文 ≤10% 且回合正常收尾、队列空时自动压缩成摘要分支（默认开；设置 → 运行 可关） |
+| `projectTrust` | 项目级资源的信任策略：`ask`（默认，进入时询问）/ `always` / `never` |
+| `mcpSampling` | MCP server 反向采样策略：`ask`（默认，弹完整预览确认）/ `always` / `never` |
 
 `apiKey` 用系统密钥加密（Electron `safeStorage`），渲染进程永远看不到明文；
 若系统密钥不可用会退化为本地混淆，并在设置里如实标注。也支持环境变量兜底：
@@ -251,6 +269,8 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 - **手填兜底**：接口 404 / 网关禁用 / 需要接入点 ID 时，可直接在模型搜索框输入后回车。
 - 「＋ 添加自定义端点」可加任意 OpenAI 兼容或中转地址，可加多个。
 - 环境变量登录仍可用：`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`。
+- **凭据绑定端点**：档案换协议或 Base URL origin 时，已存的 Key / OAuth / 模型缓存会被清空——
+  改地址后需重新登录；「读取模型列表」复用凭据前同样做协议 + origin 校验，不会把凭据转发到任意主机。
 
 ### 7.2 会话级模型
 
@@ -264,18 +284,20 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 新建会话时会把自己的 `profileId` + `model` 写进会话 meta，所以之后再改全局默认，已有会话的设置不会被悄悄改掉。
 顶栏切换器左侧选提供商、右侧选模型（也可直接输入模型名回车绑定）；运行中切换会提示「下一条消息生效」——当前这一步不会被打断。
 
-**工作目录同理，而且更彻底**：它只存在于会话 meta 的 `cwd` 里，没有全局工作目录。
+**工作目录属于项目，比以前更彻底**：项目 = 一个目录 + 任意多条会话，记录在 `projects.json`
+（同一目录只会有一个项目），没有全局工作目录；旧会话首次启动时按工作目录自动归组。
 
-- 新建项目**可以不指定目录**：第一次发送消息时，会在 `~/.metis/projects/<guid>` 下自动开一个；
-  也可以点「选择目录…」/ 侧栏的文件夹按钮，直接把已有仓库建成项目（`Ctrl+Shift+N`）；
-- 目录显示在**会话窗口顶栏**（`📁 目录名`），点它就能换；左侧卡片上也带目录名，便于区分同名项目；
-- **会话一旦开始就不能再改目录**（有任意一条消息即视为开始）：顶栏控件变成带锁的只读态，
-  主进程同样拒绝 `session:cwd` 请求。历史消息里的相对路径指向旧目录，允许中途切换只会让上下文失效，所以直接锁死；
+- 「新建项目」（`Ctrl+N`）先选目录，项目记录立即落盘；**会话**仍是草稿制——发出第一条消息才创建会话文件；
+- 「在当前项目新建会话」（`Ctrl+Shift+N`）在同一目录下再开一条会话草稿，同项目可开任意多条；
+- 无目录的临时草稿仍可用：第一次发送消息时自动在 `~/.metis/projects/<guid>` 下开目录；
+- 目录显示在**会话窗口顶栏**（`📁 目录名`）；项目会话的目录由项目统一管理、**锁定不可改**
+  （主进程同样拒绝越权请求）——历史消息里的相对路径指向该目录，中途切换只会让上下文失效；
 - `lastCwd` 只是选择框的起始位置，不参与任何路径解析；
-- 设置里的「项目目录」可以更换，只影响这个项目之后的工具调用；
-- 列表里删掉最后一个项目会回到起始页，不会自动建一个。
-- 会话卡片支持右键菜单：**重命名任务**（行内编辑，回车保存）、**从资源管理器中打开**、
-  **置顶任务**（置顶排在列表最前，带图钉标记，可一键取消）。
+- 侧栏是**项目分组树**：项目行可折叠、重命名、在资源管理器打开；删除项目前会校验其下没有会话；
+  没有归属的旧会话进「未归档」组。
+- 会话卡片右键菜单：**重命名任务**（行内编辑，回车保存）、**克隆为独立会话**（复制当前分支，含标签，记录来源）、
+  **从资源管理器中打开**、**导出轨迹（Markdown / JSON）**、**置顶任务**（置顶排在列表最前，带图钉标记）、**删除会话**；
+  项目行右键：新建会话 / 重命名 / 打开目录 / 删除空项目。
 - **运行轨迹**（仿 agent harness 的 trajectory）：把会话聚合成「回合 → 模型响应 → 工具往返」的
   线性结构，每回合带步数 / token / 耗时统计；右键可导出 **Markdown**（人类可读报告，工具调用带
   命令与观察）或 **JSON**（机器可读完整结构）。状态栏实时显示本会话累计的步数与 token。
@@ -345,10 +367,18 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 - 助手消息的 Markdown 自己解析（不引三方库、不用 innerHTML）：标题、有序/无序列表（含嵌套）、
   引用、表格（含对齐）、分隔线、代码块（语言标签 + 复制）、链接 / 图片 / 粗体 / 斜体 / 删除线 / 行内代码，
   且 `snake_case_name` 这类标识符不会被误判成斜体。链接只放行 `http(s)` / `mailto`。
+- **消息导航轨**：消息区右缘为每条用户消息画一根刻度，悬停弹出预览（最终回复摘要或「执行了 N 个工具」），
+  点击平滑回跳；滚动时高亮当前位置。
+- **消息尾注与标签**：最终回复带时间与模型尾注，可一键复制；`#标签` 给关键节点打书签
+  （存会话 meta，克隆会话时一并带走）。
+- **排队跟进（follow-up）**：运行中 `Alt+Enter` 把消息排成「本条任务结束后再提交」，`Alt+↑` 随时取回编辑器；
+  任务正常结束自动开跑下一条，中止 / 出错则暂停等放行（CLI 对应 `/queue`）。
+- **成本估算**：`/models` 返回 OpenRouter 风格 `pricing` 元数据时，状态栏按会话累计 token 估算 `≈$` 成本
+  （仅依据服务商元数据，不含缓存计价细节）。
 
-**新建 ≠ 立即创建**：点「新建项目」只会在内存里开一个草稿（顶栏显示「未命名会话」，侧栏不出现条目）。
+**会话仍是草稿制**：项目内新建会话只在内存里开草稿（顶栏显示「未命名会话」，侧栏不出现条目），
 发出第一条消息时才落盘创建，之后再刷新侧栏——所以不会留下一堆发过 0 条消息的空会话；
-草稿阶段选的目录、绑定的模型都会一并写进会话 meta。
+草稿阶段绑定的模型会一并写进会话 meta。项目记录本身在选完目录后立即创建。
 
 ### 7.3 插件
 
@@ -382,12 +412,46 @@ module.exports = {
 - **PreToolUse 钩子**：插件可导出 `hooks.beforeTool({ tool, input })`，在**每次**工具执行前裁决——
   `deny` 拦截并说明原因、`modify` 改写参数（后一个插件看到改后的）、返回空视为放行。
   钩子异常按放行处理（fail-open，审计插件故障不卡死代理）。适合做写操作审计、危险命令拦截。
+- **afterTool 钩子**：插件还可导出 `hooks.afterTool({ tool, input, result })`，在工具执行成功后
+  增量改写 content / isError / meta（脱敏、审计），链式传递、异常按「不改写」fail-open；
+  改写后的内容才参与后续的空转 / 预算判断。被 `deny` 拦截的调用不触发 afterTool。
+- 插件工具的 `ctx` 另提供 `progress(text)`：长任务上报一行进度（`tool_update` 事件，只进 UI 不落盘）。
 - **从 GitHub 在线安装**：粘贴 `https://github.com/owner/repo` 即可，也支持 `/tree/分支/子目录` 定位 monorepo 里的子包。
   实现上直接下 `codeload` 的 zip（默认分支经 API 解析，失败回退 `main`/`master`），用自带的最小 zip 读取器解包，不引第三方依赖。
 - 单个插件加载失败只会降级它自己（界面上标红原因），不影响主流程。
 
 > **安全边界**：插件是本地 JS，由主进程 `require` 执行——安装即等于在你的机器上运行它。
 > 应用不做沙箱，只装你信任来源的插件。
+
+### 7.4 MCP
+
+自研 MCP 宿主（不引 SDK）。用户级配置 `~/.metis/mcp.json`，项目级 `<cwd>/.metis/mcp.json`
+**仅在项目被信任后**加载（见 7.5）：
+
+```json
+{ "mcpServers": { "demo": { "command": "node", "args": ["server.js"] } } }
+```
+
+- **三种传输**：stdio（本地子进程）、streamable HTTP、旧版 HTTP+SSE，自动协商；
+- **工具命名空间**：server 的工具以 `mcp__server__tool` 进入工具清单；另为每个 server 自动生成
+  `list_resources` / `read_resource` / `list_prompts` / `get_prompt` 辅助工具；
+- **sampling（server 反向采样）**：按 `mcpSampling` 策略处理——`ask`（默认）弹出完整消息预览由你确认，
+  `always` 直接放行，`never` 拒绝；
+- **elicitation（server 向你讨表单）**：桌面端弹一次性表单（必填校验、可整体拒绝），
+  终端版逐字段顺序填写（enum 给编号选择，输入「取消」整体拒绝）；9 分钟无响应自动作废；
+- **OAuth**：HTTP server 的 token 用 safeStorage 加密存 `mcp-tokens.json`；
+- 设置 → 插件 底部有 **MCP Servers** 区块：每个 server 的传输 / 工具数 / 工具名列表 / 连接错误 /
+  授权链接，可整体重载；单个 server 失败只降级它自己，不影响主流程。
+
+### 7.5 项目信任与提示模板
+
+- **项目信任**：项目目录里的 `AGENTS.md`、`.metis/prompts`、`.metis/skills`、`.metis/settings.json`
+  会注入模型行为，`.metis/mcp.json` 会启动本地进程——首次进入按全局策略（`ask` 默认 / `always` / `never`）
+  询问或放行，per-目录决定存 `trust.json`；无界面路径（`--print` / `--json` / `--rpc`）无人确认时按拒绝处理。
+  设置 → 运行 可切换全局策略并对当前项目立即信任 / 取消；终端版用 `/trust`。
+- **提示模板**：`~/.metis/prompts/*.md` 与项目 `.metis/prompts/*.md` 各自变成一条斜杠命令
+  （项目模板覆盖同名用户模板，项目模板需项目被信任）。frontmatter 支持 `description` / `argument-hint`；
+  参数展开 `$1`、`$@`、`$ARGUMENTS`、`${1:-默认值}`。模板就是纯文本提示词，适合固化常用任务开头。
 
 **数据目录**（统一在 `~/.metis`，三平台一致）
 
@@ -401,6 +465,11 @@ module.exports = {
 ├── attachments/<sessionId>/    # 会话附件暂存；删除会话时一并清理
 ├── plugins/<id>/               # 插件目录，一个插件一个文件夹
 ├── plugins.json                # 插件的启用状态
+├── projects.json               # 项目记录（目录 → 项目，会话按 projectId 归组）
+├── trust.json                  # 项目信任决定（canonical cwd → 是否信任）
+├── mcp.json                    # 用户级 MCP server 配置
+├── mcp-tokens.json             # MCP OAuth token（safeStorage 加密）
+├── prompts/                    # 提示模板（*.md → 斜杠命令）
 ├── MEMORY.md                   # 全局记忆（模型通过 memory 工具维护）
 ├── USER.md                     # 用户画像（memory scope=user 维护，全量注入）
 ├── SOUL.md                     # 人格文件（存在即注入；设置里可编辑）
@@ -419,16 +488,16 @@ module.exports = {
 | `Enter` | 发送 |
 | `Shift+Enter` | 换行 |
 | 运行中 `Enter` | 追加到队列（下一步注入，不打断当前步骤） |
+| 运行中 `Alt+Enter` | 排队跟进：本条任务结束后再提交（`Alt+↑` 随时取回编辑器） |
 | `Esc` | 停止当前任务 |
-| `Ctrl/Cmd+N` | 新建项目（草稿，发消息后才落盘） |
-| `Ctrl/Cmd+Shift+N` | 新建项目并选目录 |
-| `Ctrl/Cmd+Shift+O` | 更换当前项目的目录（仅会话开始前可用） |
+| `Ctrl/Cmd+N` | 新建项目（选目录，项目立即落盘；会话仍为草稿制） |
+| `Ctrl/Cmd+Shift+N` | 在当前项目下新建会话 |
 | `Ctrl/Cmd+,` | 设置 |
 | 输入区回形针 / 粘贴 / 拖入 | 添加附件（图片或文本文件，一条消息最多 8 个；模型不支持图片输入时图片会被拦下并说明原因） |
 | 输入区 `@` | 引用工作目录里的文件：输入 `@` 加文件名片段弹出补全（↑↓ 选择、Enter/Tab 插入）；发送时自动把引用的文本文件内联为附件（≤256KB，草稿会话/读不到的按普通文字） |
 | 顶栏 `提供商 · 模型` | 切换当前会话的提供商与模型（可手填模型名） |
 | 顶栏 `思考 · 高` | 切换当前会话的思考强度（低/高/极致），可恢复跟随默认 |
-| 会话卡片右键 | 重命名任务 / 从资源管理器中打开 / 导出轨迹（Markdown / JSON）/ 置顶任务 / 删除会话 |
+| 会话卡片右键 | 重命名任务 / 克隆为独立会话 / 从资源管理器中打开 / 导出轨迹（Markdown / JSON）/ 置顶任务 / 删除会话；项目行右键：新建会话 / 重命名 / 打开目录 / 删除空项目 |
 | 顶栏 `面板` | 展开会话区右侧功能面板，动作都在面板内完成：**打开浏览器** = 面板内嵌浏览器（`<webview>`，带地址栏 / 前进后退 / 刷新 / 首页，切走再切回不丢页面；
 **链接点击开新选项卡**——target=_blank 与 window.open 会新建一个独立浏览器标签（各自 webview 与地址栏，
 标签芯片显示站点名），非 http(s) 一律拒绝）；**查看工作空间** = 面板内目录树（懒加载逐层展开、显示文件大小，点文件看对 HEAD 的 diff 或用系统程序打开）；**查看变更** = git 变更列表与差异；**查看轨迹** = 按回合检查运行轨迹（工具参数 / 结果 / 耗时 / 成败逐层展开，带刷新）；**打开终端** = 面板内嵌终端（会话级持久 shell，保留 cd 状态与历史；**点击终端区域直接输入**——
@@ -477,7 +546,20 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   服务端若仍明确报「参数不认识」（unsupported parameter / unknown field 等），OpenAI 兼容协议最多
   剔除 `reasoning_effort`、`tool_choice` 各重试一次，Anthropic 剔除 `output_config` 重试一次——
   绝不因为一个可选参数把请求打死；其它 400（真实参数错误）原样透传，不盲目删参数。
-- **原子写**：配置与会话 meta 都走 `tmp + rename`，不会留下半截 JSON。
+- **原子写与跨进程文件锁**：所有 JSON 落盘走 `tmp + fsync + rename`（临时名带 pid，桌面端与 CLI
+  共用数据目录时不会互相覆盖临时文件）；会话 meta / JSONL 追加、记忆与项目记录的读改写都包在
+  **mkdir 文件锁**里（跨进程互斥、`Atomics.wait` 自旋等待、过期锁自动回收）。
+  JSONL 追加后 meta 写失败会 `truncate` 回滚，不留半截状态；损坏的记忆图谱 / 项目文件**拒绝用默认值覆盖**，
+  宁可报错也不静默清空。
+- **IPC 与 Webview 加固**：所有 IPC handler 只接受主窗口的主 frame（校验 dev origin / `file://` 协议），
+  远程 iframe 拿不到特权 API；`will-attach-webview` 强制去 preload、关 nodeIntegration、开沙箱、只放行 http(s)；
+  设备 / 隐私权限默认全拒。
+- **截断的工具调用不执行**：输出因长度截断（`finish_reason=length`）时，未写完的 tool_use 参数一律不执行，
+  而是为每个调用补一条可重发的错误结果，模型下一步自行重发——半截参数被执行比报错危险得多。
+- **OAuth 竞态**：回调先验 `state` 再处理 error / code（跨站伪造的 error 不能中止有效登录）；
+  token 刷新 single-flight（并发过期只发一次请求），刷新途中 logout / 重新登录不会把旧响应写回凭据。
+- **bash 长任务**：每 800ms 上报一行进度（`tool_update` 事件，剥 ANSI 与 PowerShell CLIXML 包装，只进 UI 不落盘）；
+  完整输出超 200KB 时自动落盘临时文件（上限 5MB）并在结果里给出路径，模型按需读取。
 - **附件边界**：附件只收图片（png/jpeg/webp/gif，≤10MB）与文本文件（≤256KB），暂存在数据目录里；
   请求构造时校验路径必须位于本会话的附件目录内，元数据随消息进 JSONL，分支回放同样有效；
   文本附件在请求里内联为带标记的正文，图片按 OpenAI（data URL）/ Anthropic（base64 块）协议分别构造。
@@ -488,10 +570,16 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   托盘图标为小尺寸专用绘制（深色圆角方块 + 粗笔画 π，SDF 逐像素渲染 + 内存多尺寸 ICO），
   不依赖大图缩放，小尺寸边缘锐利。
 - **终端版**（`npm run metis`；需先 `npm run build` 生成 `out/main/cli.js`）：纯 Node REPL，零 Electron 依赖，与桌面版共用
-  runner / 会话 / 工具 / 插件 / 记忆 / 轨迹 / 子智能体全部核心。流式渲染（文本直写、
-  工具行 `⏺ name 参数` → `✓ 结果 · 耗时`、用量行），运行中再输入会排队注入（steering），
-  Ctrl+C 只中止当前任务。  命令：`/help /new /sessions /switch /model /thinking /login /logout /compact /retry /attach /export /memory /tools /quit`。
-  启动参数：`--new`（强制新会话）、`--session <id>`、`--dir <目录>`、`--home <数据目录>`、`--help`。
+  runner / 会话 / 工具 / 插件 / MCP / 记忆 / 轨迹 / 子智能体全部核心。流式渲染（文本直写、
+  工具行 `⏺ name 参数` → `✓ 结果 · 耗时`、用量行与成本估算），运行中再输入排队注入（steering），
+  也可排成任务结束后提交的跟进队列（`/queue` 管理）；`!cmd` 执行命令并把输出交给模型、`!!cmd` 只执行不进上下文。
+  Ctrl+C 只中止当前任务。输入 `/` 弹出**命令面板**（↑↓ 选择、Tab 补全、分页）。
+  命令：`/help /new /sessions /switch /login /logout /thinking /compact /retry /queue /attach /export /copy
+  /session /branch /clone /label /labels /memory /tools /prompts /trust /reload /quit`；
+  `/model` 已并入 `/login model`；`~/.metis/prompts/*.md` 与项目 `.metis/prompts/*.md` 自动变成斜杠命令。
+  启动参数：`--new`（强制新会话）、`--session <id>`、`--dir <目录>`、`--home <数据目录>`、
+  `--print <任务>`（无头单跑，非 TTY 可从 stdin 读任务）、`--json`（JSONL 事件流）、
+  `--rpc`（常驻 JSONL RPC：prompt / steer / follow_up / abort / queue / take_queue / shutdown）、`--help`。
   装成全局命令：`npm link` 后直接 `metis`（需 Node ≥ 20；`bin` 已声明，入口带 shebang，
   Windows 的 `.cmd` shim 与 macOS/Linux 的符号链接都能跑）。要免 Node 的单文件 exe 见 §6 的 `dist:cli`。
 
@@ -550,6 +638,24 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
     （用户侧收到 1/5、2/5 两次提示、不留下 error 消息）、重试用尽后立即返回而不是无限转圈。
 36. 重试上一步：最后一条不是失败回复时拒绝、失败回复回退一格重新生成、**不新增 user 消息**、
     失败的那次仍在会话树里且与新回复成为兄弟（可切回）；渲染层回归覆盖按钮出现与 `chat:retry` 派发。
+37. 项目归组与多会话：旧会话按 cwd 归入项目、同目录唯一项目、多会话共享 projectId、重命名 / 折叠 / 删除。
+38. CLI 斜杠命令：Tab 补全与命令菜单（分页、行内说明、无匹配为空）；提示模板
+    （frontmatter、`${1:-默认}` 参数展开、项目 scope 覆盖同名）。
+39. 压缩管线与自动压缩：`serializeConversation` / `extractFileOperations` / `fileOperationsSection` 单测；
+    端到端用接近窗口上限的 usage 触发摘要新分支、保留近期消息与最终回答；`autoCompact=false` 不触发。
+40. 项目资源信任：资源检测、`ask` 无决定时默认拒绝、allow 后生效、清除决定回落 ask。
+41. 分支摘要与标签：`switchBranchWithSummary` 生成「分支摘要」消息、follow-up 队列语义、
+    会话克隆（含标签与来源）、标签持久化。
+42. MCP：stdio 工具（initialize / tools 列表 / tools/call、`mcp__server__tool` 命名空间、坏配置报 error）、
+    streamable HTTP（resources / prompts / OAuth）、旧版 HTTP+SSE 传输、elicitation 表单桥
+    （schema 解析 enum / required、统一回填、decline 拒绝、结束后不可重复回填）。
+
+边界与并发回归（smoke 输出 `[34]`，拆在 `scripts/boundary-regressions.ts` / `system-regressions.ts` /
+`agent-regressions.ts`）：路径守卫的新文件 / 多级父目录 / 悬空链接越界、并发提问各自关闭一次、
+中止后排队消息只保存一次、子类型工具白名单、并行子任务 ask 不串线、失败定时任务不重试等；
+各分节内还散布回归检查：`tool_update` 进度事件、bash `structured` 结构化结果、maxTokens 截断的工具
+不真正执行、附件发送失败回滚、换 origin 清 Key / 同 origin 保留、OAuth state 顺序与并发刷新单飞、
+插件 afterTool（deny 不触发）、损坏记忆图拒绝覆盖、CLI `--print` / `--json` / `--rpc` 无头与 RPC。
 
 另有 `npm run smoke:electron` 用真实 Electron 验证：窗口创建、渲染层沙箱配置、preload 桥接、
 基础 IPC（bootstrap / 建会话 / 列表），以及注入夹具会话后的 **UI 断言**——侧栏右键菜单
@@ -557,16 +663,21 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 引用 / 表格 / 代码块 / 分隔线 / 粗斜删 / 链接 / snake_case 完好）。
 
 `npm run smoke:ui` 再进一步：**不桩任何东西**——起真主进程 + 假模型服务（临时 `METIS_HOME`，
-不碰真实会话），用真实 DOM 点击走完整链路：起始页新建 → 草稿不写侧栏 → 发送 → 流式文本 →
-工具卡片 → JSONL 落盘 → 运行中追加消息进排队并被注入 → 失败块 →「重试这一步」→ 上下文压缩切摘要分支。
+不碰真实会话），用真实 DOM 点击走完整链路：起始页新建项目 → 项目出现在侧栏、草稿会话不写侧栏 →
+发送 → 流式文本 → 工具卡片 → JSONL 落盘、会话嵌套进项目并记录 projectId →
+运行中追加消息进排队并被注入 → 失败块 →「重试这一步」→ 上下文压缩切摘要分支 →
+项目下再开一条会话（两条共用同一项目）。
 三层分工：`smoke` 证逻辑、`smoke:electron` 证挂载与 IPC、`smoke:ui` 证「人点下去真的能用」。
 
 ## 11. 已知限制
 
-- 桌面版与终端版**不要同时**操作同一个数据目录：会话 / 配置 / 记忆都是进程内缓存 + 原子整写，
-  没有跨进程文件锁，并发写同一会话或 MEMORY.md 会互相覆盖。
+- 桌面版与终端版**可以共用同一个数据目录**了：会话 meta / JSONL 追加 / 记忆 / 项目记录的读改写
+  都有跨进程文件锁与原子写兜底。但**运行时状态不跨进程同步**（同一会话两端的内存缓存互不可见），
+  仍不建议两端同时对同一个会话发消息。
 - 一个项目绑定一个目录；需要同时处理两套代码就建两个项目。
 - 插件在主进程内运行，没有沙箱与权限提示；只装可信来源。
+- MCP server 同样在本机运行（stdio 是子进程、HTTP 可访问网络）；项目级 `.metis/mcp.json` 有信任门控，
+  用户级 `mcp.json` 由你自己保管——同样只配信任来源。
 - 从 GitHub 安装只支持公开仓库（没有配 token 的地方），私有仓库请先下载到本地再装。
 - **不设步数上限**：一轮任务跑多少步由模型自己决定，循环的终止条件只有「模型不再调用工具」和用户 `Esc`。
   步数与任务难度无关（改一处代码 3 步、大重构 60 步都正常），拿它当闸门只会误杀长任务。
@@ -607,11 +718,12 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 - **上下文占用的分母按「接口 → 内置表」取值**：模型窗口优先用服务商 `/models` 返回的 `context_length`，
   只有接口没给时才回落到内置兜底表；否则像 `deepseek-flash`（接口 1M、表里泛化的 128K）这种会被算成 161%，
   封顶显示成常年的假 100%。鼠标悬停在占比上可看到「输入 token / 窗口 token」的原始数值。
-- **上下文压缩不做全自动**：状态栏显示占用（≥60% 出现按钮、≥75% 变黄、≥90% 变红），
-  由你决定何时压；压缩 = 摘要新分支，**原历史一个字不动**（Metis 的取向：不偷偷改你的历史）。
-  超限报错时不自动压缩，仍由你手动触发。
+- **自动压缩是保守的**：仅在回合正常收尾、follow-up 队列为空、剩余窗口 ≤10% 时触发一次摘要新分支，
+  一次 run 最多一次（设置 → 运行 可关）。手动压缩始终可用（状态栏 ≥60% 出现按钮、≥75% 变黄、≥90% 变红）；
+  压缩 = 摘要新分支，**原历史一个字不动**（Metis 的取向：不偷偷改你的历史）；超限报错时不自动压缩，仍由你手动触发。
   压缩是一次完整的模型往返，期间会话处于「运行中」：此时发的消息**排队**，压缩结束后按顺序交给一个正常
-  回合处理（不会和摘要新根抢 leaf）；按 `Esc` 可中止压缩，原分支保持不变，排队消息照常落盘。
+  回合处理（不会和摘要新根抢 leaf）；按 `Esc` 可中止压缩，原分支保持不变，排队消息照常落盘；
+  写摘要分支失败时会把 leaf 指回原分支，不会留下残缺上下文。
 - 只保留两个协议族，其他厂商通过 OpenAI 兼容网关接入。
 - **Node 的 fetch 不走系统代理**：桌面版与终端版都用内置 `fetch`（undici），它不读 `HTTPS_PROXY`
   （Node 24 才有 `NODE_USE_ENV_PROXY`）。所以 Clash / v2ray 的「系统代理」模式对它无效——

@@ -2,13 +2,17 @@ import { memo, useEffect, useRef } from 'react'
 import type { SessionView } from '@shared/types'
 import { useSlice, type LiveState } from '../store'
 import { MessageItem } from './MessageItem'
+import { MessageNavigator } from './MessageNavigator'
 import { Markdown } from './Markdown'
+
+const AGENT_NAME = 'Metis'
 
 interface Props {
   session: SessionView | null
   running: boolean
   onFork: (id: string) => void
   onSwitch: (id: string, dir: -1 | 1) => void
+  onLabel: (id: string, label?: string) => void
   /** 重试最后一步（仅当最后一条是失败的回复） */
   onRetry: () => void
   /** 草稿会话：还没发过消息，也就还没落盘 */
@@ -20,7 +24,8 @@ function LiveBubble({ live }: { live: LiveState }): JSX.Element {
     <div className="msg msg-assistant streaming">
       <div className="msg-head">
         <span className="avatar">M</span>
-        <span className="msg-model">生成中</span>
+        <span className="msg-author">{AGENT_NAME}</span>
+        <span className="tag">生成中</span>
         <span className="typing">
           <i />
           <i />
@@ -39,7 +44,9 @@ function LiveBubble({ live }: { live: LiveState }): JSX.Element {
         <div className="tool-running" key={t.callId}>
           <span className="spinner" />
           <span className="tool-running-name">{t.name === 'task' && t.label ? `task · ${t.label}` : t.name}</span>
-          <span className="tool-running-hint">{t.name === 'task' ? '子智能体执行中…' : '执行中…'}</span>
+          <span className="tool-running-hint" title={t.progress}>
+            {t.name === 'task' ? '子智能体执行中…' : t.progress || '执行中…'}
+          </span>
           {t.name === 'task' && live.subTools
             .filter((st) => st.taskCallId === t.callId)
             .map((st) => (
@@ -85,6 +92,7 @@ export const MessageList = memo(function MessageList({
   running,
   onFork,
   onSwitch,
+  onLabel,
   onRetry,
   draft
 }: Props): JSX.Element {
@@ -119,39 +127,46 @@ export const MessageList = memo(function MessageList({
   const retryableTail = !running && tail?.role === 'assistant' && tail.stopReason === 'error'
 
   return (
-    <div className="messages" ref={ref}>
-      <div className="messages-inner">
-        {!messages.length && !live ? (
-          <EmptyState draft={draft} />
-        ) : (
-          messages.map((m, i) => (
-            <MessageItem
-              key={m.id}
-              message={m}
-              branch={session?.branch[m.id]}
-              onFork={onFork}
-              onSwitch={onSwitch}
-              canFork={!running && m.role === 'assistant' && i !== lastAssistantIndex}
-              canRetry={retryableTail && m.id === tail?.id}
-              onRetry={onRetry}
-            />
-          ))
-        )}
-        {live ? <LiveBubble live={live} /> : null}
-        {running && !live ? (
-          <div className="msg msg-assistant">
-            <div className="msg-head">
-              <span className="avatar">M</span>
-              <span className="msg-model">继续处理中</span>
-              <span className="typing">
-                <i />
-                <i />
-                <i />
-              </span>
+    <div className="messages-shell">
+      <div className="messages" ref={ref}>
+        <div className="messages-inner">
+          {!messages.length && !live ? (
+            <EmptyState draft={draft} />
+          ) : (
+            messages.map((m, i) => (
+              <div className="msg-anchor" data-message-id={m.id} key={m.id}>
+                <MessageItem
+                  message={m}
+                  branch={session?.branch[m.id]}
+                  onFork={onFork}
+                  onSwitch={onSwitch}
+                  onLabel={onLabel}
+                  label={session?.labels?.[m.id]}
+                  canFork={!running && m.role === 'assistant' && i !== lastAssistantIndex}
+                  canRetry={retryableTail && m.id === tail?.id}
+                  onRetry={onRetry}
+                />
+              </div>
+            ))
+          )}
+          {live ? <LiveBubble live={live} /> : null}
+          {running && !live ? (
+            <div className="msg msg-assistant">
+              <div className="msg-head">
+                <span className="avatar">M</span>
+                <span className="msg-author">{AGENT_NAME}</span>
+                <span className="tag">继续处理中</span>
+                <span className="typing">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </div>
             </div>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
+      <MessageNavigator messages={messages} scrollRef={ref} />
     </div>
   )
 })

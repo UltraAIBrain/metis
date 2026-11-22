@@ -137,20 +137,25 @@ function fire(task: ScheduleTask): void {
 }
 
 function tick(): void {
-  const store = load()
-  const now = new Date()
-  const minuteKey = Math.floor(now.getTime() / 60_000)
-  let dirty = false
-  for (const task of store.tasks) {
-    if (!task.enabled) continue
-    if (task.lastFireMin === minuteKey) continue
-    if (cronMatches(task.cron, now)) {
-      task.lastFireMin = minuteKey
-      dirty = true
-      fire(task)
+  try {
+    const store = load()
+    const now = new Date()
+    const minuteKey = Math.floor(now.getTime() / 60_000)
+    let dirty = false
+    for (const task of store.tasks) {
+      if (!task.enabled) continue
+      if (task.lastFireMin === minuteKey) continue
+      if (cronMatches(task.cron, now)) {
+        task.lastFireMin = minuteKey
+        dirty = true
+        fire(task)
+      }
     }
+    if (dirty) save(store)
+  } catch (err) {
+    // setInterval 回调里的异常会变成未捕获异常；单次持久化失败不能让主进程退出。
+    logger.error('schedule.tick_failed', err)
   }
-  if (dirty) save(store)
 }
 
 export function startScheduler(): void {

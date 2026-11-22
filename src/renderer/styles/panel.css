@@ -25,20 +25,23 @@
   grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr);
 }
 
-/* 面板左缘拖拽手柄：right 偏移与上面三处面板列宽保持同步 */
+/* 面板左缘拖拽手柄：right 偏移与上面三处面板列宽保持同步。
+   手柄本身 9px 宽，right 要再向左让出半个宽度，才能让 ::after 的中心线
+   正好压在 .side-panel 的 1px 左边框上；不要再叠加 translateX(-50%)。 */
 .pane-split-panel {
-  right: var(--panel-w, 276px);
+  right: calc(var(--panel-w, 276px) - 4.5px);
+  transform: none;
 }
 
 @media (max-width: 1100px) {
   .pane-split-panel {
-    right: var(--panel-w, 236px);
+    right: calc(var(--panel-w, 236px) - 4.5px);
   }
 }
 
 @media (max-width: 1000px) {
   .pane-split-panel {
-    right: var(--panel-w, 220px);
+    right: calc(var(--panel-w, 220px) - 4.5px);
   }
 }
 

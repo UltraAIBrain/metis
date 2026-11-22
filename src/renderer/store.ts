@@ -6,11 +6,13 @@ import type {
   ChangeList,
   ConfigPatch,
   DirEntry,
+  McpElicitField,
   Message,
   ModelListResult,
   ModelOption,
   PickedFile,
   PluginInfo,
+  ProjectInfo,
   PublicConfig,
   PublicProfile,
   SessionSummary,
@@ -33,7 +35,7 @@ export interface LiveState {
   text: string
   /** 思维链尾部，只用于"思考中"的提示 */
   thinking: string
-  tools: { callId: string; name: string; label?: string }[]
+  tools: { callId: string; name: string; label?: string; progress?: string }[]
   /** 子智能体正在执行的工具（不落盘，只做进度反馈） */
   subTools: { callId: string; taskCallId: string; label: string; name: string }[]
 }
@@ -51,12 +53,22 @@ export interface PendingQuestion {
   options: string[]
 }
 
+/** MCP elicitation 反向请求：一次性表单（与普通 ask 分开排队，避免互相顶掉） */
+export interface PendingElicit {
+  sessionId: string
+  callId: string
+  server: string
+  message: string
+  fields: McpElicitField[]
+}
+
 export interface State {
   ready: boolean
   fatal: string | null
   app: Bootstrap | null
   config: PublicConfig
   sessions: SessionSummary[]
+  projects: ProjectInfo[]
   session: SessionView | null
   /** 按会话隔离的流式状态，切换会话不会丢正在生成的内容 */
   live: Record<string, LiveState>
@@ -74,6 +86,8 @@ export interface State {
   panelFull: boolean
   /** 按到达顺序保留各会话的待回答提问，界面一次展示一条。 */
   askQueue: PendingQuestion[]
+  /** MCP 反向请求队列（elicitation 一次性表单），按到达顺序展示队首 */
+  elicitQueue: PendingElicit[]
 }
 
 /** 草稿会话 id：新建后未发消息时存在，不写磁盘、不进侧栏 */
@@ -84,16 +98,23 @@ export function cleanIpcError(err: unknown): string {
 }
 
 export const DRAFT_ID = 'draft'
+let draftSeq = 0
 
-export function isDraftSession(state: State): boolean {
-  return state.session?.id === DRAFT_ID
+export function isDraftId(id: string | null | undefined): boolean {
+  return Boolean(id && (id === DRAFT_ID || id.startsWith(`${DRAFT_ID}_`)))
 }
 
-function draftSession(cwd = ''): SessionView {
+export function isDraftSession(state: State): boolean {
+  return isDraftId(state.session?.id)
+}
+
+function draftSession(cwd = '', projectId?: string): SessionView {
   return {
-    id: DRAFT_ID,
+    // 每个内存草稿都必须是唯一 id：重复点“新建项目”才能重置输入草稿。
+    id: `${DRAFT_ID}_${++draftSeq}`,
     title: '',
     cwd,
+    projectId,
     createdAt: Date.now(),
     updatedAt: Date.now(),
     leafId: null,
@@ -110,7 +131,10 @@ const EMPTY_CONFIG: PublicConfig = {
   temperature: 0.2,
   maxTokens: 0,
   shell: 'auto',
-  thinking: 'high'
+  thinking: 'high',
+  autoCompact: true,
+  projectTrust: 'ask',
+  mcpSampling: 'ask'
 }
 
 let noticeSeq = 0
@@ -122,6 +146,7 @@ class Store {
     app: null,
     config: EMPTY_CONFIG,
     sessions: [],
+    projects: [],
     session: null,
     live: {},
     runningIds: [],
@@ -133,7 +158,8 @@ class Store {
     plugins: [],
     panelOpen: localStorage.getItem('pi.panelOpen') !== '0',
     panelFull: false,
-    askQueue: []
+    askQueue: [],
+    elicitQueue: []
   }
 
   private listeners = new Set<() => void>()
@@ -141,9 +167,21 @@ class Store {
   private navigationSeq = 0
   private sessionsSeq = 0
   private sendingIds = new Set<string>()
+  private creatingProject = false
+  private draftSendSessionId: string | null = null
   private modelSeq = new Map<string, number>()
   private liveFrame: number | null = null
   private pendingLive = new Map<string, { messageId: string; text: string; thinking: string }>()
+  /** 每个会话视图的本地修改版本；异步 loadSession 只能在版本未变时落地。 */
+  private sessionRevisions = new Map<string, number>()
+
+  private rev(id: string): number {
+    return this.sessionRevisions.get(id) ?? 0
+  }
+
+  private bumpSessionRevision(id: string): void {
+    this.sessionRevisions.set(id, this.rev(id) + 1)
+  }
 
   subscribe = (fn: () => void): (() => void) => {
     this.listeners.add(fn)
@@ -161,7 +199,12 @@ class Store {
   /** 草稿会话的占位 id：只在内存里存在，发第一条消息时才真正落盘 */
   private get currentId(): string | null {
     const id = this.state.session?.id
-    return !id || id === DRAFT_ID ? null : id
+    return !id || isDraftId(id) ? null : id
+  }
+
+  /** 草稿发送后自动落盘的会话 id；Composer 用它区分“自动切换”与用户手动切换。 */
+  isDraftSendSession(id: string): boolean {
+    return this.draftSendSessionId === id
   }
 
   /* ---------------- 初始化 ---------------- */
@@ -175,15 +218,35 @@ class Store {
       return
     }
 
-    window.pi.onEvent((event) => this.onEvent(event))
+    // 事件在 bootstrap 之前就可能到达（定时任务、上次未结束的运行）。
+    // 先缓冲，应用快照后按顺序重放，避免旧快照覆盖运行状态或丢掉 message_added。
+    const buffered: AgentEvent[] = []
+    let initializing = true
+    window.pi.onEvent((event) => {
+      if (initializing) buffered.push(event)
+      else this.onEvent(event)
+    })
     window.pi.onMenuAction((action) => this.onMenuAction(action))
 
     try {
       const app = await window.pi.bootstrap()
       const session = await this.resolveInitialSession(app)
-      this.set({ ready: true, app, config: app.config, sessions: app.sessions, session, runningIds: app.running })
+      this.set({
+        app,
+        config: app.config,
+        sessions: app.sessions,
+        projects: app.projects,
+        session,
+        runningIds: app.running
+      })
+      initializing = false
+      for (const event of buffered) this.onEvent(event)
+      buffered.length = 0
+      this.set({ ready: true })
       void this.loadPlugins()
     } catch (err) {
+      initializing = false
+      buffered.length = 0
       this.set({ ready: true, fatal: `初始化失败：${(err as Error).message}` })
     }
   }
@@ -205,34 +268,121 @@ class Store {
   /* ---------------- 会话操作 ---------------- */
 
   /**
-   * 新建项目只开一个内存里的草稿，不写磁盘：
-   * 只有真正发出第一条消息（或附件）时才会创建会话文件。
+   * 新建项目：先选目录并落盘项目，再打开一个该项目的内存草稿会话。
+   * 只有发出第一条消息时才会创建会话文件，空会话不会污染侧栏。
    */
-  async newSession(mode: 'auto' | 'pick' = 'auto'): Promise<void> {
-    const request = ++this.navigationSeq
-    if (mode === 'pick') {
-      try {
-        const dir = await window.pi.pickDirectory()
-        if (!dir || request !== this.navigationSeq) return
-        this.set({ session: draftSession(dir), loading: false })
-      } catch (err) {
-        this.notify('error', `选择目录失败：${(err as Error).message}`)
-      }
+  async createProject(): Promise<ProjectInfo | null> {
+    if (this.creatingProject) return null
+    this.creatingProject = true
+    try {
+      const dir = await window.pi.pickDirectory()
+      if (!dir) return null
+      const result = await window.pi.createProject(dir)
+      this.set({ projects: result.projects })
+      if (result.project.collapsed) await this.toggleProject(result.project.id, false)
+      this.openProjectDraft(result.project)
+      return result.project
+    } catch (err) {
+      this.notify('error', `创建项目失败：${cleanIpcError(err)}`)
+      return null
+    } finally {
+      this.creatingProject = false
+    }
+  }
+
+  /** 在已有项目下开一个新会话草稿；同一项目可以有任意多条会话。 */
+  startProjectSession(projectId: string): void {
+    const project = this.state.projects.find((item) => item.id === projectId)
+    if (!project) {
+      this.notify('error', '项目不存在或已被删除')
       return
     }
+    if (project.collapsed) void this.toggleProject(project.id, false)
+    this.openProjectDraft(project)
+  }
+
+  private openProjectDraft(project: ProjectInfo): void {
+    this.navigationSeq++
+    this.set({ session: draftSession(project.cwd, project.id), loading: false })
+  }
+
+  /** 无目录的临时草稿；旧数据/未归档会话仍可用。 */
+  newSession(): void {
+    this.navigationSeq++
     this.set({ session: draftSession(), loading: false })
+  }
+
+  private async fetchProjects(): Promise<ProjectInfo[] | null> {
+    try {
+      return await window.pi.listProjects()
+    } catch (err) {
+      this.notify('error', `读取项目失败：${cleanIpcError(err)}`)
+      return null
+    }
+  }
+
+  async refreshProjects(): Promise<void> {
+    const projects = await this.fetchProjects()
+    if (projects) this.set({ projects })
+  }
+
+  async renameProject(id: string, name: string): Promise<void> {
+    try {
+      this.set({ projects: await window.pi.renameProject(id, name) })
+    } catch (err) {
+      this.notify('error', `重命名项目失败：${cleanIpcError(err)}`)
+    }
+  }
+
+  async toggleProject(id: string, collapsed: boolean): Promise<void> {
+    const previous = this.state.projects
+    this.set({
+      projects: previous.map((project) => (project.id === id ? { ...project, collapsed } : project))
+    })
+    try {
+      this.set({ projects: await window.pi.toggleProject(id, collapsed) })
+    } catch (err) {
+      this.set({ projects: previous })
+      this.notify('error', `更新项目失败：${cleanIpcError(err)}`)
+    }
+  }
+
+  async deleteProject(id: string): Promise<void> {
+    if (this.state.session && isDraftId(this.state.session.id) && this.state.session.projectId === id) {
+      this.notify('warn', '当前项目里还有未发送的会话，请先发送或切换会话')
+      return
+    }
+    try {
+      this.set({ projects: await window.pi.deleteProject(id) })
+    } catch (err) {
+      this.notify('error', cleanIpcError(err))
+    }
+  }
+
+  async revealProject(id: string): Promise<void> {
+    try {
+      await window.pi.revealProject(id)
+    } catch (err) {
+      this.notify('error', cleanIpcError(err))
+    }
   }
 
   /** 更换当前项目的目录；会话开始后不再允许改 */
   async changeCwd(): Promise<void> {
     const session = this.state.session
     if (!session) return
+    if (session.projectId) {
+      this.notify('warn', '目录由项目统一管理；需要换目录请新建项目')
+      return
+    }
     const navigation = this.navigationSeq
-    if (session.id === DRAFT_ID) {
+    if (isDraftId(session.id)) {
       try {
         const dir = await window.pi.pickDirectory()
         if (dir && navigation === this.navigationSeq && this.state.session === session) {
-          this.set({ session: { ...session, cwd: dir } })
+          // 目录与项目绑定：如果目标目录已有项目则直接归入，否则由后端在首次发送时新建项目。
+          const project = this.state.projects.find((item) => item.cwd === dir)
+          this.set({ session: { ...session, cwd: dir, projectId: project?.id } })
         }
       } catch (err) {
         this.notify('error', `选择目录失败：${(err as Error).message}`)
@@ -249,8 +399,12 @@ class Store {
       const view = await window.pi.changeSessionCwd(id)
       if (!view || navigation !== this.navigationSeq || this.currentId !== id) return
       this.set({ session: view })
-      const sessions = await this.listSessions()
-      if (sessions && navigation === this.navigationSeq && this.currentId === id) this.set({ sessions })
+      const [sessions, projects] = await Promise.all([this.listSessions(), this.fetchProjects()])
+      if (navigation !== this.navigationSeq || this.currentId !== id) return
+      this.set({
+        ...(sessions ? { sessions } : {}),
+        ...(projects ? { projects } : {})
+      })
     } catch (err) {
       this.notify('error', `更换目录失败：${(err as Error).message}`)
     }
@@ -322,6 +476,7 @@ class Store {
   }
 
   async renameSession(id: string, title: string): Promise<void> {
+    this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
       const view = await window.pi.renameSession(id, title)
@@ -333,9 +488,21 @@ class Store {
     }
   }
 
+  async cloneSession(id: string): Promise<void> {
+    try {
+      const view = await window.pi.cloneSession(id)
+      await this.refreshSessions()
+      await this.selectSession(view.id)
+      this.notify('info', '已克隆为独立会话，可并行比较两种方案。')
+    } catch (err) {
+      this.notify('error', `克隆会话失败：${cleanIpcError(err)}`)
+    }
+  }
+
   async fork(messageId: string): Promise<void> {
     const id = this.currentId
     if (!id) return
+    this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
       const view = await window.pi.forkSession(id, messageId)
@@ -347,9 +514,57 @@ class Store {
     }
   }
 
+  async setLabel(messageId: string, label?: string): Promise<void> {
+    const id = this.currentId
+    if (!id || isDraftId(id)) return
+    try {
+      const view = await window.pi.setSessionLabel(id, messageId, label)
+      if (this.currentId === id) this.set({ session: view })
+    } catch (err) {
+      this.notify('error', `标签保存失败：${cleanIpcError(err)}`)
+    }
+  }
+
+  async mcpStatus(reload = false): Promise<import('@shared/types').McpServerStatus[]> {
+    const id = this.currentId
+    if (!id || isDraftId(id)) return []
+    try {
+      return reload ? await window.pi.reloadMcp(id) : await window.pi.mcpStatus(id)
+    } catch (err) {
+      this.notify('error', `MCP 状态读取失败：${cleanIpcError(err)}`)
+      return []
+    }
+  }
+
+  async setProjectTrust(trusted: boolean): Promise<void> {
+    const id = this.currentId
+    if (!id || isDraftId(id)) return
+    try {
+      await window.pi.setProjectTrust(id, trusted)
+      this.notify('info', trusted ? '已信任当前项目，下一次运行加载 AGENTS.md / .metis 资源。' : '已取消当前项目信任。')
+    } catch (err) {
+      this.notify('error', `项目信任设置失败：${cleanIpcError(err)}`)
+    }
+  }
+
+  /** 把当前会话的 follow-up 队列取回编辑器。 */
+  async takeQueue(): Promise<string[]> {
+    const id = this.currentId
+    if (!id) return []
+    try {
+      const items = await window.pi.takeQueue(id)
+      this.set({ queue: { ...this.state.queue, [id]: [] } })
+      return items.map((item) => item.text)
+    } catch (err) {
+      this.notify('error', `取回队列失败：${cleanIpcError(err)}`)
+      return []
+    }
+  }
+
   async switchBranch(entryId: string, direction: -1 | 1): Promise<void> {
     const id = this.currentId
     if (!id) return
+    this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
       const view = await window.pi.switchBranch(id, entryId, direction)
@@ -363,13 +578,14 @@ class Store {
   /** 绑定当前会话使用的提供商与模型，只影响这个会话之后的请求 */
   async setSessionModel(profileId: string, model: string): Promise<boolean> {
     const session = this.state.session
-    if (session?.id === DRAFT_ID) {
+    if (session && isDraftId(session.id)) {
       // 草稿阶段先记在内存里，创建会话时一并写进 meta
       this.set({ session: { ...session, profileId, model } })
       return true
     }
     const id = this.currentId
     if (!id) return false
+    this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
       const view = await window.pi.setSessionModel(id, profileId, model)
@@ -386,10 +602,11 @@ class Store {
   async setSessionThinking(thinking: ThinkingEffort | undefined): Promise<void> {
     const session = this.state.session
     if (!session) return
-    if (session.id === DRAFT_ID) {
+    if (isDraftId(session.id)) {
       this.set({ session: { ...session, thinking } })
       return
     }
+    this.bumpSessionRevision(session.id)
     const navigation = this.navigationSeq
     try {
       const view = await window.pi.setSessionThinking(session.id, thinking ?? null)
@@ -422,7 +639,12 @@ class Store {
    * 发送消息；files 是渲染层持有的附件字节（选择框 / 粘贴 / 拖拽），
    * 真正的暂存放在这里：草稿会话先落盘拿到真实 id，附件才进对的目录。
    */
-  async send(sessionId: string, text: string, files?: PickedFile[]): Promise<SendOutcome | null> {
+  async send(
+    sessionId: string,
+    text: string,
+    files?: PickedFile[],
+    mode: 'steer' | 'followUp' = 'steer'
+  ): Promise<SendOutcome | null> {
     const trimmed = text.trim()
     if (!trimmed && !files?.length) return null
 
@@ -438,33 +660,44 @@ class Store {
     const navigation = this.navigationSeq
     locks.forEach((id) => this.sendingIds.add(id))
     let createdFromDraft = false
+    let attachments: Attachment[] | undefined
     try {
       // 草稿：先把会话落盘，再发消息；这样事件里的 sessionId 才是真的
-      if (session.id === DRAFT_ID) {
+      if (isDraftId(session.id)) {
         const view = await window.pi.newSession(session.cwd, {
           profileId: session.profileId,
           model: session.model,
-          thinking: session.thinking
+          thinking: session.thinking,
+          projectId: session.projectId
         })
         session = view
         createdFromDraft = true
+        this.draftSendSessionId = view.id
         this.sendingIds.add(view.id)
         locks.add(view.id)
-        if (this.navigationSeq === navigation && this.state.session?.id === DRAFT_ID) this.set({ session: view })
+        if (this.navigationSeq === navigation && isDraftId(this.state.session?.id)) this.set({ session: view })
       }
 
-      let attachments: Attachment[] | undefined
       if (files?.length) {
-        // 任一附件暂存失败就整条不发，让用户把它移出去后再发
+        // 任一附件暂存失败就整条不发，并回滚本次已写入的文件。
         attachments = []
-        for (const f of files) {
-          attachments.push(await window.pi.stageAttachment(session.id, f.name, f.mime, f.bytes))
+        try {
+          for (const f of files) {
+            attachments.push(await window.pi.stageAttachment(session.id, f.name, f.mime, f.bytes))
+          }
+        } catch (err) {
+          const staged = attachments.map((a) => a.id)
+          if (staged.length) {
+            await window.pi.discardAttachments(session.id, staged).catch(() => undefined)
+          }
+          throw err
         }
       }
-      await window.pi.send(session.id, trimmed, attachments)
+      // chat:send 失败时消息可能已经落盘，不能在这里删除附件，否则会留下悬空引用。
+      await window.pi.send(session.id, trimmed, attachments, mode)
       return { ok: true, sessionId: session.id }
     } catch (err) {
-      this.notify('error', `${session.id === DRAFT_ID ? '创建会话' : '发送'}失败：${(err as Error).message}`)
+      this.notify('error', `${isDraftId(session.id) ? '创建会话' : '发送'}失败：${(err as Error).message}`)
       return { ok: false, sessionId: session.id }
     } finally {
       locks.forEach((id) => this.sendingIds.delete(id))
@@ -473,6 +706,8 @@ class Store {
         try {
           const sessions = await this.listSessions()
           if (sessions) this.set({ sessions })
+          // 选择新目录的会话会在创建时自动生成项目，补一次项目列表。
+          void this.refreshProjects()
         } catch {
           /* 列表刷新失败不影响当前会话 */
         }
@@ -494,6 +729,7 @@ class Store {
   async retryStep(): Promise<void> {
     const id = this.currentId
     if (!id) return
+    this.bumpSessionRevision(id)
     try {
       const view = await window.pi.retryStep(id)
       if (this.state.session?.id === id) this.set({ session: view })
@@ -641,6 +877,16 @@ class Store {
     this.set({ askQueue: this.state.askQueue.filter((ask) => ask.sessionId !== sessionId || ask.callId !== callId) })
   }
 
+  /** 回答 MCP elicitation 一次性表单（decline = 拒绝填写整个表单） */
+  async answerElicit(callId: string, action: 'accept' | 'decline', content?: Record<string, string>): Promise<void> {
+    try {
+      await window.pi.answerMcpElicit(callId, action, content)
+      this.set({ elicitQueue: this.state.elicitQueue.filter((item) => item.callId !== callId) })
+    } catch (err) {
+      this.notify('error', cleanIpcError(err))
+    }
+  }
+
   togglePanelFull(): void {
     this.set({ panelFull: !this.state.panelFull })
   }
@@ -649,7 +895,7 @@ class Store {
 
   /** 在系统文件管理器中打开工作目录（文件树视图里的辅助入口） */
   async openWorkspace(id: string): Promise<void> {
-    if (id === DRAFT_ID) return
+    if (isDraftId(id)) return
     try {
       await window.pi.openWorkspace(id)
     } catch (err) {
@@ -659,13 +905,13 @@ class Store {
 
   /** 目录树单层列表（懒加载） */
   async fetchDir(id: string, rel: string): Promise<DirEntry[]> {
-    if (id === DRAFT_ID) return []
+    if (isDraftId(id)) return []
     return window.pi.fsList(id, rel)
   }
 
   /** @ 引用：搜工作目录文件名（草稿会话没有目录，返回空） */
   async searchFiles(id: string, query: string): Promise<string[]> {
-    if (id === DRAFT_ID) return []
+    if (isDraftId(id)) return []
     try {
       return await window.pi.fsSearch(id, query)
     } catch {
@@ -675,7 +921,7 @@ class Store {
 
   /** @ 引用：读工作目录内文本文件（返回 null = 不存在/二进制/超限，调用方跳过） */
   async readFile(id: string, rel: string): Promise<{ name: string; text: string } | null> {
-    if (id === DRAFT_ID) return null
+    if (isDraftId(id)) return null
     try {
       return await window.pi.fsRead(id, rel)
     } catch {
@@ -685,19 +931,19 @@ class Store {
 
   /** 上下文压缩：成功返回新视图；失败抛错由调用方提示 */
   async compactSession(id: string): Promise<void> {
-    if (id === DRAFT_ID) throw new Error('草稿会话不能压缩')
+    if (isDraftId(id)) throw new Error('草稿会话不能压缩')
     await window.pi.compactSession(id)
   }
 
   /** 轨迹数据（面板内检查器） */
   async trajectoryData(id: string): Promise<Trajectory> {
-    if (id === DRAFT_ID) throw new Error('草稿会话还没有轨迹')
+    if (isDraftId(id)) throw new Error('草稿会话还没有轨迹')
     return window.pi.trajectoryData(id)
   }
 
   /** 内嵌终端：spawn（幂等，返回历史缓冲）；kind 指定 shell，默认平台自动 */
   async spawnTerm(id: string, kind?: TermShellKind): Promise<string> {
-    if (id === DRAFT_ID) return ''
+    if (isDraftId(id)) return ''
     return window.pi.termSpawn(id, kind)
   }
 
@@ -718,17 +964,17 @@ class Store {
   }
 
   async fetchChanges(id: string): Promise<ChangeList> {
-    if (id === DRAFT_ID) return { supported: false, files: [] }
+    if (isDraftId(id)) return { supported: false, files: [] }
     return window.pi.fetchChanges(id)
   }
 
   fetchDiff(id: string, file: string): Promise<string> {
-    if (id === DRAFT_ID) return Promise.resolve('')
+    if (isDraftId(id)) return Promise.resolve('')
     return window.pi.fetchDiff(id, file)
   }
 
   async openWorkspaceFile(id: string, file: string): Promise<void> {
-    if (id === DRAFT_ID) return
+    if (isDraftId(id)) return
     try {
       await window.pi.openWorkspaceFile(id, file)
     } catch (err) {
@@ -741,6 +987,7 @@ class Store {
   private appendMessage(sessionId: string, message: Message): void {
     const s = this.state
     if (s.session?.id !== sessionId) return
+    this.bumpSessionRevision(sessionId)
     this.set({ session: { ...s.session, messages: [...s.session.messages, message] } })
   }
 
@@ -828,6 +1075,22 @@ class Store {
         })
         break
       }
+      case 'tool_update': {
+        const live = s.live[e.sessionId]
+        if (!live) break
+        this.set({
+          live: {
+            ...s.live,
+            [e.sessionId]: {
+              ...live,
+              tools: live.tools.map((tool) =>
+                tool.callId === e.callId ? { ...tool, progress: e.text.slice(0, 160) } : tool
+              )
+            }
+          }
+        })
+        break
+      }
       case 'tool_end': {
         const live = s.live[e.sessionId]
         this.appendMessage(e.sessionId, e.message)
@@ -866,7 +1129,10 @@ class Store {
         break
       }
       case 'session_cwd': {
-        if (s.session?.id === e.sessionId) this.set({ session: { ...s.session, cwd: e.cwd } })
+        if (s.session?.id === e.sessionId) {
+          this.bumpSessionRevision(e.sessionId)
+          this.set({ session: { ...s.session, cwd: e.cwd } })
+        }
         break
       }
       case 'notice': {
@@ -883,6 +1149,21 @@ class Store {
         this.closeAsk(e.sessionId, e.callId)
         break
       }
+      case 'mcp_elicit': {
+        if (!s.elicitQueue.some((item) => item.callId === e.callId)) {
+          this.set({
+            elicitQueue: [
+              ...s.elicitQueue,
+              { sessionId: e.sessionId, callId: e.callId, server: e.server, message: e.message, fields: e.fields }
+            ]
+          })
+        }
+        break
+      }
+      case 'mcp_elicit_closed': {
+        this.set({ elicitQueue: s.elicitQueue.filter((item) => item.callId !== e.callId) })
+        break
+      }
       case 'run_end': {
         const nextLive = { ...s.live }
         delete nextLive[e.sessionId]
@@ -890,7 +1171,8 @@ class Store {
           live: nextLive,
           runningIds: s.runningIds.filter((id) => id !== e.sessionId),
           queue: { ...s.queue, [e.sessionId]: [] },
-          askQueue: s.askQueue.filter((ask) => ask.sessionId !== e.sessionId)
+          askQueue: s.askQueue.filter((ask) => ask.sessionId !== e.sessionId),
+          elicitQueue: s.elicitQueue.filter((item) => item.sessionId !== e.sessionId)
         })
         if (e.sessionId === s.session?.id) void this.reloadSession(e.sessionId)
         this.refreshSessions()
@@ -906,14 +1188,15 @@ class Store {
   }
 
   private async reloadSession(id: string, force = false): Promise<void> {
-    const before = this.state.session?.id === id ? this.state.session.messages.length : -1
+    const revision = this.rev(id)
+    const navigation = this.navigationSeq
     try {
       const view = await window.pi.loadSession(id)
       const cur = this.state.session
-      if (cur?.id !== id) return
-      // run_end 后用户可能立刻发了下一条消息：本地已通过事件补齐，不要用旧快照覆盖
-      //（压缩等结构性变化用 force 强制替换）
-      if (!force && before >= 0 && cur.messages.length !== before) return
+      if (cur?.id !== id || navigation !== this.navigationSeq) return
+      // 异步快照只有在该会话期间没有任何本地修改时才能落地；
+      // 仅比较消息数无法识别同长度分支、模型、思考强度与标题变化。
+      if (!force && this.rev(id) !== revision) return
       this.set({ session: view })
     } catch {
       /* 会话可能已被删除 */
@@ -935,7 +1218,12 @@ class Store {
       this.refreshTimer = null
       this.listSessions()
         .then((sessions) => {
-          if (sessions) this.set({ sessions })
+          if (!sessions) return
+          this.set({ sessions })
+          const known = new Set(this.state.projects.map((project) => project.id))
+          if (sessions.some((session) => session.projectId && !known.has(session.projectId))) {
+            void this.refreshProjects()
+          }
         })
         .catch(() => {
           /* 忽略 */
@@ -945,11 +1233,15 @@ class Store {
 
   private onMenuAction(action: string): void {
     switch (action) {
+      case 'new-project':
+        void this.createProject()
+        break
       case 'new-session':
-        void this.newSession('auto')
+        if (this.state.session?.projectId) this.startProjectSession(this.state.session.projectId)
+        else void this.createProject()
         break
       case 'new-session-pick':
-        void this.newSession('pick')
+        void this.createProject()
         break
       case 'change-cwd':
         void this.changeCwd()

@@ -6,6 +6,8 @@ export interface ToolContext {
   shell: ShellKind
   signal: AbortSignal
   log: (event: string, data?: unknown) => void
+  /** 长任务可上报一行进度（工具执行完成前有效）；界面只做提示，不落盘。 */
+  progress?: (text: string) => void
   /** 本次执行器允许调用的工具；子智能体按实际下发的工具集校验，不能只靠模型遵守。 */
   allowedTools?: ReadonlySet<string>
   /** 本次工具调用所在会话（runner 构造 ctx 时注入；插件工具的 ctx 没有） */
@@ -25,6 +27,8 @@ export interface ToolResult {
   content: string
   isError: boolean
   meta?: ToolMeta
+  /** 给 UI / 后续 codemode 用的结构化结果；模型仍只看到 content。 */
+  structured?: unknown
 }
 
 export interface AgentTool {

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import type { PluginInfo } from '@shared/types'
-import type { AgentTool } from './agent/tools/types'
+import type { AgentTool, ToolResult } from './agent/tools/types'
 import { resolveInside } from './agent/tools/util'
 import { downloadRepoZip, parseGitHubUrl } from './github'
 import { unzip, type ZipEntry } from './zip'
@@ -37,6 +37,7 @@ interface PluginToolCtx {
   workspace: string
   signal: AbortSignal
   log: (event: string, data?: unknown) => void
+  progress?: (text: string) => void
   resolve: (p: string) => string
 }
 
@@ -45,6 +46,28 @@ export type BeforeToolVerdict =
   | { action: 'allow' }
   | { action: 'deny'; reason: string }
   | { action: 'modify'; input: Record<string, unknown> }
+
+/** 插件 afterTool 钩子的增量改写：只覆盖明确返回的字段。 */
+export interface AfterToolPatch {
+  content?: string
+  isError?: boolean
+  meta?: ToolResult['meta']
+}
+
+type BeforeToolHook = (payload: {
+  tool: string
+  input: Record<string, unknown>
+}) => BeforeToolVerdict | void
+type AfterToolHook = (payload: {
+  tool: string
+  input: Record<string, unknown>
+  result: ToolResult
+}) => AfterToolPatch | void
+interface PluginHook {
+  pluginId: string
+  beforeTool?: BeforeToolHook
+  afterTool?: AfterToolHook
+}
 
 /** 插件在 index.js 里导出的形状 */
 interface PluginModule {
@@ -55,7 +78,12 @@ interface PluginModule {
      * 返回 void/undefined 视为 allow；钩子抛异常按 allow 处理并记日志（fail-open，
      * 审计类插件自身故障不能把整个代理卡死）。
      */
-    beforeTool?: (payload: { tool: string; input: Record<string, unknown> }) => BeforeToolVerdict | void
+    beforeTool?: BeforeToolHook
+    /**
+     * 工具执行成功后调用，可改写内容/错误标记/元数据（脱敏、审计补充、结果归一化）。
+     * 抛异常按“不改写”处理并记日志，保证工具结果不会因插件故障丢失。
+     */
+    afterTool?: AfterToolHook
   }
   tools?: {
     name: string
@@ -157,8 +185,8 @@ class PluginHost {
   private toolCache: AgentTool[] = []
   private instructionText = ''
   private loaded = false
-  /** 已启用插件的 beforeTool 钩子（fail-open：钩子异常按 allow 处理） */
-  private hookCache: { pluginId: string; beforeTool: NonNullable<PluginModule['hooks']>['beforeTool'] }[] = []
+  /** 已启用插件的工具钩子（fail-open：钩子异常不阻断工具执行） */
+  private hookCache: PluginHook[] = []
 
   private pluginRoot(): string {
     const root = paths.plugins()
@@ -174,7 +202,7 @@ class PluginHost {
     info: PluginInfo
     tools: AgentTool[]
     instructions: string
-    hooks: { pluginId: string; beforeTool: NonNullable<PluginModule['hooks']>['beforeTool'] }[]
+    hooks: PluginHook[]
   } {
     const manifest = readManifest(dir)
     const info: PluginInfo = {
@@ -227,6 +255,7 @@ class PluginHost {
               workspace: ctx.workspace,
               signal: ctx.signal,
               log: ctx.log,
+              progress: ctx.progress,
               // 给插件一个带路径守卫的解析器，避免它自己拼路径写飞
               resolve: (p: string) => resolveInside(ctx.workspace, p)
             })
@@ -240,9 +269,12 @@ class PluginHost {
       }
 
       const instructions = typeof def?.instructions === 'string' ? def.instructions : ''
-      const hook = def?.hooks?.beforeTool
-      const hooks: { pluginId: string; beforeTool: NonNullable<PluginModule['hooks']>['beforeTool'] }[] = []
-      if (typeof hook === 'function') hooks.push({ pluginId: id, beforeTool: hook })
+      const beforeTool = def?.hooks?.beforeTool
+      const afterTool = def?.hooks?.afterTool
+      const hooks: PluginHook[] = []
+      if (typeof beforeTool === 'function' || typeof afterTool === 'function') {
+        hooks.push({ pluginId: id, beforeTool, afterTool })
+      }
       return { info, tools, instructions, hooks }
     } catch (err) {
       info.error = `加载失败：${(err as Error).message}`
@@ -276,13 +308,36 @@ class PluginHost {
     return { input: current }
   }
 
+  /**
+   * 工具执行后的钩子链：每个插件基于上一个插件改写后的结果继续处理。
+   * 只接受明确的 content/isError/meta 覆盖；异常按“不改写”处理（fail-open）。
+   */
+  runAfterTool(tool: string, input: Record<string, unknown>, result: ToolResult): ToolResult {
+    let current = result
+    for (const { pluginId, afterTool } of this.hookCache) {
+      if (!afterTool) continue
+      try {
+        const patch = afterTool({ tool, input, result: current })
+        if (!patch) continue
+        current = {
+          content: typeof patch.content === 'string' ? patch.content : current.content,
+          isError: typeof patch.isError === 'boolean' ? patch.isError : current.isError,
+          meta: patch.meta ?? current.meta
+        }
+      } catch (err) {
+        logger.warn('plugin.after_tool_failed', { pluginId, tool, message: (err as Error).message })
+      }
+    }
+    return current
+  }
+
   reload(): PluginInfo[] {
     const root = this.pluginRoot()
     const reg = readRegistry()
     const infos: PluginInfo[] = []
     const tools: AgentTool[] = []
     const instructions: string[] = []
-    const hooks: { pluginId: string; beforeTool: NonNullable<PluginModule['hooks']>['beforeTool'] }[] = []
+    const hooks: PluginHook[] = []
 
     let dirs: string[] = []
     try {

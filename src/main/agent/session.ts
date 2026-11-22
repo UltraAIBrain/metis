@@ -4,14 +4,16 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync
 } from 'node:fs'
 import { join } from 'node:path'
-import { paths } from '../paths'
 import type { BranchInfo, Message, SessionSummary, SessionView, ThinkingEffort } from '@shared/types'
+import { paths } from '../paths'
+import { atomicWriteFile } from '../atomic-write'
+import { withFileLock } from '../file-lock'
 
 export interface SessionEntry {
   type: 'message'
@@ -36,6 +38,12 @@ export interface SessionMeta {
   thinking?: ThinkingEffort
   /** 置顶：排序时优先，不受最近更新时间影响 */
   pinned?: boolean
+  /** 所属项目：项目由工作目录唯一确定 */
+  projectId?: string
+  /** 用户书签：messageId -> label */
+  labels?: Record<string, string>
+  /** 克隆来源会话 */
+  parentSession?: string
 }
 
 export function newId(prefix: string): string {
@@ -104,6 +112,58 @@ export class SessionStore {
     return join(this.root, `${assertSessionId(id)}.meta.json`)
   }
 
+  private lockFile(id: string): string {
+    return join(this.root, `${assertSessionId(id)}.lock`)
+  }
+
+  private withLock<T>(id: string, fn: () => T): T {
+    return withFileLock(this.lockFile(id), fn)
+  }
+
+  /** 绕过进程内缓存读取最新 meta；所有读改写事务必须在文件锁内调用。 */
+  private readMetaFromDisk(id: string): SessionMeta {
+    const file = this.metaFile(id)
+    const meta = JSON.parse(readFileSync(file, 'utf8')) as SessionMeta
+    if (meta.id !== id) throw new Error('会话元数据 ID 不一致')
+    this.metaCache.set(id, { stat: this.statOf(file), meta })
+    return meta
+  }
+
+  private updateMeta(id: string, mutate: (meta: SessionMeta) => void): SessionMeta {
+    return this.withLock(id, () => {
+      const meta = this.readMetaFromDisk(id)
+      try {
+        mutate(meta)
+        this.writeMeta(meta)
+        return meta
+      } catch (err) {
+        // 读入的 meta 已进入缓存；写失败时必须丢弃，避免内存领先于磁盘。
+        this.metaCache.delete(id)
+        throw err
+      }
+    })
+  }
+
+  private commitAppendedEntry(
+    id: string,
+    entry: SessionEntry,
+    before: StatSnapshot,
+    cachedBefore: EntriesCache | undefined
+  ): void {
+    const current = this.entriesCache.get(id)
+    if (!current) return
+    const after = this.statOf(this.jsonl(id))
+    if (current.stat.mtimeMs === after.mtimeMs && current.stat.size === after.size) return
+    if (cachedBefore && cachedBefore.stat.mtimeMs === before.mtimeMs && cachedBefore.stat.size === before.size) {
+      cachedBefore.entries.push(entry)
+      cachedBefore.stat = after
+      this.entriesCache.set(id, cachedBefore)
+      return
+    }
+    // 缓存基线落后于磁盘（另一进程写过）：下次按文件重新解析，避免出现缺口。
+    this.entriesCache.delete(id)
+  }
+
   list(): SessionSummary[] {
     if (!existsSync(this.root)) return []
     const out: SessionSummary[] = []
@@ -118,7 +178,8 @@ export class SessionStore {
           createdAt: meta.createdAt,
           updatedAt: meta.updatedAt,
           messageCount: meta.entryCount ?? 0,
-          pinned: meta.pinned === true
+          pinned: meta.pinned === true,
+          projectId: meta.projectId
         })
       } catch {
         /* 损坏的 meta 直接跳过，不影响其他会话 */
@@ -131,11 +192,12 @@ export class SessionStore {
     })
   }
 
-  create(cwd: string, preset?: { profileId?: string; model?: string }): SessionMeta {
+  create(cwd: string, preset?: { profileId?: string; model?: string; projectId?: string }): SessionMeta {
     const meta: SessionMeta = {
       id: newId('s'),
       title: '',
       cwd,
+      projectId: preset?.projectId,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       leafId: null,
@@ -155,24 +217,39 @@ export class SessionStore {
 
   /** 修改会话绑定的提供商与模型；只影响这个会话之后的请求。 */
   setModel(sessionId: string, profileId: string, model: string): void {
-    const meta = this.meta(sessionId)
-    meta.profileId = profileId || undefined
-    meta.model = model.trim() || undefined
-    this.writeMeta(meta)
+    this.updateMeta(sessionId, (meta) => {
+      meta.profileId = profileId || undefined
+      meta.model = model.trim() || undefined
+    })
   }
 
   /** 置顶 / 取消置顶 */
   setPinned(sessionId: string, pinned: boolean): void {
-    const meta = this.meta(sessionId)
-    meta.pinned = pinned || undefined
-    this.writeMeta(meta)
+    this.updateMeta(sessionId, (meta) => {
+      meta.pinned = pinned || undefined
+    })
+  }
+
+  /** 给消息打标签；label 为空则清除。 */
+  setLabel(sessionId: string, messageId: string, label?: string): void {
+    this.updateMeta(sessionId, (meta) => {
+      const labels = { ...(meta.labels ?? {}) }
+      const value = label?.trim().slice(0, 60)
+      if (value) labels[messageId] = value
+      else delete labels[messageId]
+      meta.labels = Object.keys(labels).length ? labels : undefined
+    })
+  }
+
+  labels(sessionId: string): Record<string, string> {
+    return { ...(this.meta(sessionId).labels ?? {}) }
   }
 
   /** 修改会话的思考强度；只影响这个会话之后的请求。 */
   setThinking(sessionId: string, thinking: ThinkingEffort | undefined): void {
-    const meta = this.meta(sessionId)
-    meta.thinking = thinking
-    this.writeMeta(meta)
+    this.updateMeta(sessionId, (meta) => {
+      meta.thinking = thinking
+    })
   }
 
 
@@ -217,37 +294,57 @@ export class SessionStore {
   }
 
   append(sessionId: string, message: Message): SessionEntry {
-    const meta = this.meta(sessionId)
-    const entry: SessionEntry = {
-      type: 'message',
-      id: message.id,
-      parentId: meta.leafId,
-      ts: message.ts,
-      message
-    }
-    appendFileSync(this.jsonl(sessionId), `${JSON.stringify(entry)}\n`, 'utf8')
-    const cachedEntries = this.entriesCache.get(sessionId)
-    if (cachedEntries) {
-      cachedEntries.entries.push(entry)
-      cachedEntries.stat = this.statOf(this.jsonl(sessionId))
-    }
-    meta.leafId = message.id
-    meta.entryCount = (meta.entryCount ?? 0) + 1
-    meta.updatedAt = Date.now()
-    if (!meta.title) {
-      const title = deriveTitle(this.pathMessages(meta, this.entries(sessionId)))
-      if (title) meta.title = title
-    }
-    this.writeMeta(meta)
-    return entry
+    return this.withLock(sessionId, () => {
+      const meta = this.readMetaFromDisk(sessionId)
+      const entry: SessionEntry = {
+        type: 'message',
+        id: message.id,
+        parentId: meta.leafId,
+        ts: message.ts,
+        message
+      }
+      const file = this.jsonl(sessionId)
+      const before = this.statOf(file)
+      const cachedBefore = this.entriesCache.get(sessionId)
+      try {
+        appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8')
+        meta.leafId = message.id
+        meta.entryCount = (meta.entryCount ?? 0) + 1
+        meta.updatedAt = Date.now()
+        if (!meta.title) {
+          const title = deriveTitle(this.pathMessages(meta, this.entries(sessionId)))
+          if (title) meta.title = title
+        }
+        this.writeMeta(meta)
+      } catch (err) {
+        // JSONL 与 meta 不是同一文件：meta 写失败时回滚本次追加，避免重启后丢叶指针。
+        try {
+          truncateSync(file, before.size)
+        } catch {
+          /* 回滚失败时保留原始异常；下次启动 sanitize 会处理未配对工具调用 */
+        }
+        this.entriesCache.delete(sessionId)
+        this.metaCache.delete(sessionId)
+        throw err
+      }
+      this.commitAppendedEntry(sessionId, entry, before, cachedBefore)
+      return entry
+    })
   }
 
   setLeaf(sessionId: string, leafId: string | null): void {
-    const meta = this.meta(sessionId)
-    if (leafId && !this.entries(sessionId).some((e) => e.id === leafId)) return
-    meta.leafId = leafId
-    meta.updatedAt = Date.now()
-    this.writeMeta(meta)
+    this.withLock(sessionId, () => {
+      const meta = this.readMetaFromDisk(sessionId)
+      if (leafId && !this.entries(sessionId).some((e) => e.id === leafId)) return
+      try {
+        meta.leafId = leafId
+        meta.updatedAt = Date.now()
+        this.writeMeta(meta)
+      } catch (err) {
+        this.metaCache.delete(sessionId)
+        throw err
+      }
+    })
   }
 
   /**
@@ -255,40 +352,84 @@ export class SessionStore {
    * 摘要成为独立分支的起点，原对话分支原样保留，可用分支切换回到旧根。
    */
   appendRoot(sessionId: string, message: Message): SessionEntry {
+    return this.withLock(sessionId, () => {
+      const meta = this.readMetaFromDisk(sessionId)
+      const entry: SessionEntry = {
+        type: 'message',
+        id: message.id,
+        parentId: null,
+        ts: message.ts,
+        message
+      }
+      const file = this.jsonl(sessionId)
+      const before = this.statOf(file)
+      const cachedBefore = this.entriesCache.get(sessionId)
+      try {
+        appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8')
+        meta.leafId = message.id
+        meta.entryCount = (meta.entryCount ?? 0) + 1
+        meta.updatedAt = Date.now()
+        this.writeMeta(meta)
+      } catch (err) {
+        try {
+          truncateSync(file, before.size)
+        } catch {
+          /* 保留原始异常 */
+        }
+        this.entriesCache.delete(sessionId)
+        this.metaCache.delete(sessionId)
+        throw err
+      }
+      this.commitAppendedEntry(sessionId, entry, before, cachedBefore)
+      return entry
+    })
+  }
+
+  /** 把当前分支复制成独立会话；原会话和分支结构不变。 */
+  clone(sessionId: string): SessionView {
+    const source = this.view(sessionId)
     const meta = this.meta(sessionId)
-    const entry: SessionEntry = {
-      type: 'message',
-      id: message.id,
-      parentId: null,
-      ts: message.ts,
-      message
+    const created = this.create(meta.cwd, {
+      profileId: meta.profileId,
+      model: meta.model,
+      projectId: meta.projectId
+    })
+    this.updateMeta(created.id, (next) => {
+      next.parentSession = sessionId
+      next.thinking = meta.thinking
+    })
+    for (const message of source.messages) this.append(created.id, message)
+    if (meta.labels) {
+      this.updateMeta(created.id, (next) => {
+        next.labels = { ...meta.labels }
+      })
     }
-    appendFileSync(this.jsonl(sessionId), `${JSON.stringify(entry)}\n`, 'utf8')
-    const cachedEntries = this.entriesCache.get(sessionId)
-    if (cachedEntries) {
-      cachedEntries.entries.push(entry)
-      cachedEntries.stat = this.statOf(this.jsonl(sessionId))
-    }
-    meta.leafId = message.id
-    meta.entryCount = (meta.entryCount ?? 0) + 1
-    meta.updatedAt = Date.now()
-    this.writeMeta(meta)
-    return entry
+    this.rename(created.id, `${source.title || '会话'} 副本`)
+    return this.view(created.id)
   }
 
   rename(sessionId: string, title: string): void {
-    const meta = this.meta(sessionId)
-    meta.title = title.trim().slice(0, 80) || deriveTitle(this.pathMessages(meta, this.entries(sessionId))) || '未命名会话'
-    meta.updatedAt = Date.now()
-    this.writeMeta(meta)
+    this.withLock(sessionId, () => {
+      const meta = this.readMetaFromDisk(sessionId)
+      try {
+        meta.title = title.trim().slice(0, 80) || deriveTitle(this.pathMessages(meta, this.entries(sessionId))) || '未命名会话'
+        meta.updatedAt = Date.now()
+        this.writeMeta(meta)
+      } catch (err) {
+        this.metaCache.delete(sessionId)
+        throw err
+      }
+    })
   }
 
   remove(sessionId: string): void {
-    for (const f of [this.jsonl(sessionId), this.metaFile(sessionId), subagentsFile(sessionId)]) {
-      if (existsSync(f)) rmSync(f, { force: true })
-    }
-    this.entriesCache.delete(sessionId)
-    this.metaCache.delete(sessionId)
+    this.withLock(sessionId, () => {
+      for (const f of [this.jsonl(sessionId), this.metaFile(sessionId), subagentsFile(sessionId)]) {
+        if (existsSync(f)) rmSync(f, { force: true })
+      }
+      this.entriesCache.delete(sessionId)
+      this.metaCache.delete(sessionId)
+    })
   }
 
   view(sessionId: string): SessionView {
@@ -317,6 +458,7 @@ export class SessionStore {
       id: meta.id,
       title: meta.title || deriveTitle(path.map((e) => e.message)) || '新会话',
       cwd: meta.cwd,
+      projectId: meta.projectId,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       leafId: meta.leafId,
@@ -324,7 +466,8 @@ export class SessionStore {
       model: meta.model,
       thinking: meta.thinking,
       messages: path.map((e) => e.message),
-      branch
+      branch,
+      labels: meta.labels
     }
   }
 
@@ -348,9 +491,16 @@ export class SessionStore {
 
   /** 在编辑器中切换工作目录后，同步会话 cwd。 */
   setCwd(sessionId: string, cwd: string): void {
-    const meta = this.meta(sessionId)
-    meta.cwd = cwd
-    this.writeMeta(meta)
+    this.updateMeta(sessionId, (meta) => {
+      meta.cwd = cwd
+    })
+  }
+
+  /** 迁移或移动会话时更新所属项目。 */
+  setProject(sessionId: string, projectId: string | undefined): void {
+    this.updateMeta(sessionId, (meta) => {
+      meta.projectId = projectId
+    })
   }
 
   private deepestLeaf(startId: string, entries: SessionEntry[]): string {
@@ -392,19 +542,12 @@ export class SessionStore {
 
   private writeMeta(meta: SessionMeta): void {
     const file = this.metaFile(meta.id)
-    // meta 指针（leafId）一旦落后于 JSONL，回放就会丢消息；短暂重试吸收磁盘抖动
-    let lastErr: unknown
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const tmp = `${file}.tmp`
-        writeFileSync(tmp, JSON.stringify(meta, null, 2), 'utf8')
-        renameSync(tmp, file)
-        this.metaCache.set(meta.id, { stat: this.statOf(file), meta })
-        return
-      } catch (err) {
-        lastErr = err
-      }
+    atomicWriteFile(file, JSON.stringify(meta, null, 2))
+    try {
+      this.metaCache.set(meta.id, { stat: this.statOf(file), meta })
+    } catch {
+      // 文件已成功落盘；缓存读取失败不能让调用方误以为事务失败。
+      this.metaCache.delete(meta.id)
     }
-    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr))
   }
 }

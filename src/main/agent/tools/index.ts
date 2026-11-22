@@ -12,6 +12,7 @@ import { fetchTool } from './fetch'
 import { askTool } from './ask'
 import { ToolError } from './util'
 import { pluginHost } from '../../plugins'
+import { mcpHost } from '../../mcp'
 import { logger } from '../../logger'
 
 /**
@@ -53,9 +54,9 @@ const BUILTIN_NAMES = new Set(BUILTIN_TOOLS.map((t) => t.spec.name))
 /** 插件工具与内置工具重名时内置优先，插件那条被忽略 */
 function extraTools(): AgentTool[] {
   const out: AgentTool[] = []
-  for (const tool of pluginHost.tools()) {
+  for (const tool of [...pluginHost.tools(), ...mcpHost.tools()]) {
     if (BUILTIN_NAMES.has(tool.spec.name)) {
-      logger.warn('plugin.tool_conflict', { name: tool.spec.name })
+      logger.warn('tool.name_conflict', { name: tool.spec.name })
       continue
     }
     out.push(tool)
@@ -96,7 +97,9 @@ export async function executeTool(
     return { content: `Error: 未知工具 ${name}。可用工具：${names.join(', ')}`, isError: true }
   }
   try {
-    return await tool.run(effectiveInput, ctx)
+    const result = await tool.run(effectiveInput, ctx)
+    // 后置钩子看到的是工具真实结果；改写后的 content 才参与后续 digest/budget 判断。
+    return pluginHost.runAfterTool(name, effectiveInput, result)
   } catch (err) {
     if (err instanceof ToolError) return { content: `Error: ${err.message}`, isError: true }
     const msg = err instanceof Error ? err.message : String(err)

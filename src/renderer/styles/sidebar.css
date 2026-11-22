@@ -66,6 +66,221 @@
   color: var(--muted);
 }
 
+/* ------------------------------ 项目 ------------------------------ */
+
+.project-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 6px 14px;
+  color: var(--muted);
+}
+
+.project-head-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.project-head-count {
+  min-width: 17px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--panel-soft);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 16px;
+  text-align: center;
+}
+
+.project-head-add {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.project-head-add:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.project-list {
+  padding-top: 1px;
+}
+
+.project-group {
+  padding: 1px 0;
+}
+
+.project-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 31px;
+  min-width: 0;
+  padding: 0 5px 0 1px;
+  border-radius: 6px;
+  color: var(--text);
+  cursor: default;
+  outline: none;
+}
+
+.project-row:hover {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.project-row.active {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.project-row:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.project-chevron {
+  flex: none;
+  width: 16px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.project-chevron-spacer {
+  flex: none;
+  width: 16px;
+}
+
+.project-chevron-icon {
+  transition: transform 0.12s ease;
+}
+
+.project-chevron-icon.open {
+  transform: rotate(90deg);
+}
+
+.project-folder {
+  flex: none;
+  color: var(--muted);
+  opacity: 0.9;
+}
+
+.project-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.project-rename {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.project-actions {
+  flex: none;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.project-row:hover .project-actions,
+.project-row.active .project-actions,
+.project-row:focus-within .project-actions {
+  opacity: 1;
+}
+
+.project-icon-btn {
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.project-icon-btn:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.project-more {
+  font-size: 15px;
+}
+
+.project-sessions {
+  padding-left: 12px;
+}
+
+.project-sessions .session-row {
+  padding: 6px 8px 7px;
+  border-radius: 6px;
+}
+
+.project-sessions .session-title {
+  padding-right: 15px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.project-sessions .session-meta {
+  gap: 6px;
+  padding-left: 1px;
+  font-size: 10.5px;
+}
+
+.project-empty {
+  display: block;
+  width: calc(100% - 18px);
+  margin: 1px 0 3px 18px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.project-empty:hover {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+}
+
 .session-list {
   flex: 1;
   min-height: 0;

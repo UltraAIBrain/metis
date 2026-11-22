@@ -1,11 +1,14 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { atomicWriteFile } from './atomic-write'
 
 import type {
   ConfigPatch,
   ModelOption,
   ProfilePatch,
   Protocol,
+  McpSamplingPolicy,
+  ProjectTrustPolicy,
   PublicConfig,
   PublicProfile,
   ShellKind,
@@ -57,6 +60,12 @@ export interface StoredConfig {
   shell: ShellKind
   /** 思考强度，见 ThinkingEffort */
   thinking: ThinkingEffort
+  /** 上下文接近窗口上限时自动压缩；默认开启 */
+  autoCompact?: boolean
+  /** 项目级资源信任策略；默认无人确认时拒绝 */
+  projectTrust?: ProjectTrustPolicy
+  /** MCP sampling 授权策略；默认逐次询问 */
+  mcpSampling?: McpSamplingPolicy
   lastSessionId?: string
   window?: { width: number; height: number; x?: number; y?: number; maximized?: boolean }
 }
@@ -84,6 +93,14 @@ const PROTOCOLS: Protocol[] = ['openai', 'anthropic', 'responses']
 
 function clamp(n: number, min: number, max: number): number {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin
+  } catch {
+    return false
+  }
 }
 
 export class ConfigStore {
@@ -132,7 +149,10 @@ export class ConfigStore {
       maxTokens: 0,
       shell: 'auto',
       // GLM-5.x 的服务端默认是 max，这里取 high 更省时延，用户可在「运行」里改
-      thinking: 'high'
+      thinking: 'high',
+      autoCompact: true,
+      projectTrust: 'ask',
+      mcpSampling: 'ask'
     }
   }
 
@@ -219,6 +239,15 @@ export class ConfigStore {
       thinking: (['low', 'high', 'max'] as ThinkingEffort[]).includes(raw.thinking as ThinkingEffort)
         ? (raw.thinking as ThinkingEffort)
         : d.thinking,
+      autoCompact: raw.autoCompact !== false,
+      projectTrust:
+        raw.projectTrust === 'always' || raw.projectTrust === 'never' || raw.projectTrust === 'ask'
+          ? raw.projectTrust
+          : d.projectTrust,
+      mcpSampling:
+        raw.mcpSampling === 'always' || raw.mcpSampling === 'never' || raw.mcpSampling === 'ask'
+          ? raw.mcpSampling
+          : d.mcpSampling,
       lastSessionId: typeof raw.lastSessionId === 'string' ? raw.lastSessionId : undefined,
       window: raw.window
     }
@@ -228,9 +257,7 @@ export class ConfigStore {
     const cfg = this.load()
     try {
       mkdirSync(dirname(this.file), { recursive: true })
-      const tmp = `${this.file}.tmp`
-      writeFileSync(tmp, JSON.stringify(cfg, null, 2), 'utf8')
-      renameSync(tmp, this.file) // 原子替换，避免半截文件
+      atomicWriteFile(this.file, JSON.stringify(cfg, null, 2))
       this.existedAtLoad = true
     } catch (err) {
       // 写失败时丢弃内存缓存：cache 里的 cfg 已被就地修改，保留会让内存与磁盘持续不一致
@@ -259,6 +286,13 @@ export class ConfigStore {
     }
     if (p.shell && (['auto', 'powershell', 'cmd', 'bash'] as ShellKind[]).includes(p.shell)) cfg.shell = p.shell
     if (p.thinking && (['low', 'high', 'max'] as ThinkingEffort[]).includes(p.thinking)) cfg.thinking = p.thinking
+    if (typeof p.autoCompact === 'boolean') cfg.autoCompact = p.autoCompact
+    if (p.projectTrust === 'ask' || p.projectTrust === 'always' || p.projectTrust === 'never') {
+      cfg.projectTrust = p.projectTrust
+    }
+    if (p.mcpSampling === 'ask' || p.mcpSampling === 'always' || p.mcpSampling === 'never') {
+      cfg.mcpSampling = p.mcpSampling
+    }
     if (p.maxTokens !== undefined) {
       const value = Number(p.maxTokens)
       if (!Number.isFinite(value)) throw new Error('输出上限必须是有限数值')
@@ -318,10 +352,24 @@ export class ConfigStore {
     }
 
     if (typeof patch.label === 'string' && patch.label.trim()) profile.label = patch.label.trim()
+    const previousProtocol = profile.protocol
+    const previousBaseUrl = profile.baseUrl
     if (patch.protocol && PROTOCOLS.includes(patch.protocol)) profile.protocol = patch.protocol
     if (typeof patch.baseUrl === 'string' && patch.baseUrl.trim()) {
       profile.baseUrl = patch.baseUrl.trim().replace(/\/+$/, '')
     }
+    // 凭据绑定到协议和 origin：改到另一个服务时必须重新输入，不能把旧 Key/OAuth 带过去。
+    const endpointChanged =
+      profile.protocol !== previousProtocol || !sameOrigin(profile.baseUrl, previousBaseUrl)
+    if (endpointChanged) {
+      delete profile.apiKey
+      delete profile.keyProtected
+      delete profile.oauth
+      // 旧端点的模型目录与参数不能继续展示成新端点的能力。
+      profile.models = []
+      delete profile.modelsFetchedAt
+    }
+
     if (Array.isArray(patch.models)) {
       profile.models = patch.models.slice(0, 500)
       profile.modelsFetchedAt = patch.modelsFetchedAt ?? Date.now()
@@ -449,6 +497,9 @@ export class ConfigStore {
       maxTokens: cfg.maxTokens,
       shell: cfg.shell,
       thinking: cfg.thinking,
+      autoCompact: cfg.autoCompact !== false,
+      projectTrust: cfg.projectTrust ?? 'ask',
+      mcpSampling: cfg.mcpSampling ?? 'ask',
       lastSessionId: cfg.lastSessionId
     }
   }

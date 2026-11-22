@@ -218,11 +218,9 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
         throw new AgentFailure('bad_response', '模型返回了空内容（没有文本也没有工具调用）')
       }
 
-      const stopReason: StopReason = hasTools
-        ? 'toolUse'
-        : incompleteReason.includes('max_output')
-          ? 'maxTokens'
-          : 'stop'
+      const truncated = finish === 'incomplete' && incompleteReason.includes('max_output')
+      // 截断优先于 toolUse：不完整的 function_call 参数不能继续执行。
+      const stopReason: StopReason = truncated ? 'maxTokens' : hasTools ? 'toolUse' : 'stop'
       return { blocks, stopReason, usage }
     }
   }

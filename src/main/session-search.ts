@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs'
 import { paths } from './paths'
 import { tokenize } from './agent/memory-store'
 import type { SessionSummary } from '@shared/types'
@@ -23,12 +23,26 @@ export interface SessionSearchHit {
 }
 
 const MAX_SESSIONS = 50
-const MAX_FILE_CHARS = 200_000
+/** 约 200K 字符的 UTF-8 上限；按字节读取文件尾部，避免先载入整个长会话。 */
+const MAX_FILE_BYTES = 400_000
 const MAX_HITS = 20
 const SNIPPET = 120
 
+function readTail(file: string, maxBytes: number): string {
+  const fd = openSync(file, 'r')
+  try {
+    const size = fstatSync(fd).size
+    const start = Math.max(0, size - maxBytes)
+    const buf = Buffer.allocUnsafe(size - start)
+    if (buf.length) readSync(fd, buf, 0, buf.length, start)
+    return buf.toString('utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+
 export function searchSessions(query: string, sessions: SessionSummary[]): SessionSearchHit[] {
-  const q = query.trim()
+  const q = String(query ?? '').trim().slice(0, 2_000)
   if (!q) return []
   const queryTokens = [...new Set(tokenize(q))]
   if (!queryTokens.length) return []
@@ -41,7 +55,7 @@ export function searchSessions(query: string, sessions: SessionSummary[]): Sessi
     if (!existsSync(file)) continue
     let raw = ''
     try {
-      raw = statSync(file).size > MAX_FILE_CHARS ? readFileSync(file, 'utf8').slice(-MAX_FILE_CHARS) : readFileSync(file, 'utf8')
+      raw = readTail(file, MAX_FILE_BYTES)
     } catch {
       continue
     }

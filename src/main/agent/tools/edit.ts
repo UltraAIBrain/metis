@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { atomicWriteFile } from '../../atomic-write'
 import type { AgentTool, ToolResult } from './types'
 import { asOptionalBool, asString, relPath, resolveInside, ToolError } from './util'
 import { diffText } from '../diff'
@@ -60,7 +61,7 @@ export const editTool: AgentTool = {
     }
 
     const after = replaceAll ? before.split(oldStr).join(newStr) : before.replace(oldStr, newStr)
-    writeFileSync(abs, after, 'utf8')
+    atomicWriteFile(abs, after)
 
     const diff = diffText(before, after, rel)
     const summary = `已修改 ${rel}（+${diff.additions} −${diff.removals}${replaceAll && occurrences.length > 1 ? `，共 ${occurrences.length} 处` : ''}）`

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Attachment } from '@shared/types'
@@ -8,6 +8,9 @@ import { assertSessionId } from './agent/session'
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 export const MAX_TEXT_BYTES = 256 * 1024
 export const MAX_ATTACHMENTS = 8
+/** 单会话暂存配额，防止草稿/失败重试留下无限孤儿文件。 */
+const MAX_SESSION_ATTACHMENT_FILES = 256
+const MAX_SESSION_ATTACHMENT_BYTES = 512 * 1024 * 1024
 
 /** 两个协议族都能直接消费的图片格式 */
 const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
@@ -85,6 +88,23 @@ export function stageAttachment(sessionId: string, rawName: string, rawMime: str
 
   const dir = sessionAttachmentsDir(sessionId)
   mkdirSync(dir, { recursive: true })
+  let files = 0
+  let total = 0
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    files++
+    try {
+      total += statSync(join(dir, entry.name)).size
+    } catch {
+      /* 并发删除的文件不计入 */
+    }
+  }
+  if (files >= MAX_SESSION_ATTACHMENT_FILES) {
+    throw new Error(`该会话附件数量已达上限（${MAX_SESSION_ATTACHMENT_FILES} 个），请删除旧会话或清理附件`)
+  }
+  if (total + size > MAX_SESSION_ATTACHMENT_BYTES) {
+    throw new Error(`该会话附件总量已达上限（${MAX_SESSION_ATTACHMENT_BYTES / 1024 / 1024}MB）`)
+  }
   const id = `a_${Date.now().toString(36)}${randomBytes(4).toString('hex')}`
   const file = join(dir, `${id}-${name}`)
   writeFileSync(file, bytes)
@@ -125,6 +145,28 @@ export function validAttachmentsFor(sessionId: string, raw: unknown): Attachment
     })
   }
   return out
+}
+
+/** 批量发送失败时回滚本次已暂存的文件，避免重试不断制造孤儿副本。 */
+export function discardStagedAttachments(sessionId: string, ids: unknown): void {
+  const sid = assertSessionId(sessionId)
+  if (!Array.isArray(ids)) return
+  const dir = sessionAttachmentsDir(sid)
+  if (!existsSync(dir)) return
+  const wanted = new Set(
+    ids
+      .map((id) => String(id ?? ''))
+      .filter((id) => /^a_[a-z0-9]+$/i.test(id))
+  )
+  if (!wanted.size) return
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const id = entry.name.split('-', 1)[0]
+    if (!wanted.has(id)) continue
+    const file = join(dir, entry.name)
+    rmSync(file, { force: true })
+    uncache(file)
+  }
 }
 
 export function removeSessionAttachments(sessionId: string): void {

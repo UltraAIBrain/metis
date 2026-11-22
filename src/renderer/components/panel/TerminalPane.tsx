@@ -78,9 +78,13 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
   const historyRef = useRef<string[]>([])
   const histIdx = useRef(0)
   const draftRef = useRef('')
+  const sessionRef = useRef(sessionId)
+  sessionRef.current = sessionId
+  const opSeq = useRef(0)
 
   useEffect(() => {
     let cancelled = false
+    ++opSeq.current
     setOut('')
     setLine('')
     setAlive(true)
@@ -106,6 +110,24 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
       off()
     }
   }, [sessionId])
+
+  const restartTerm = async (kind: TermShellKind, killFirst: boolean): Promise<void> => {
+    const op = ++opSeq.current
+    const sid = sessionId
+    try {
+      if (killFirst) await store.killTerm(sid)
+      if (op !== opSeq.current || sessionRef.current !== sid) return
+      const hist = await store.spawnTerm(sid, kind)
+      if (op !== opSeq.current || sessionRef.current !== sid) return
+      setAlive(true)
+      setLine('')
+      setOut(clip(stripAnsi(hist)))
+    } catch (err) {
+      if (op !== opSeq.current || sessionRef.current !== sid) return
+      setAlive(false)
+      store.notify('error', (err as Error).message)
+    }
+  }
 
   useEffect(() => {
     const el = bodyRef.current
@@ -167,21 +189,11 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
           className="pane-select"
           value={shellKind}
           title="终端使用的 shell；自动 = 系统默认（Windows 优先 PowerShell 7）"
-          onChange={(e) => void (async () => {
+          onChange={(e) => {
             const kind = e.target.value as TermShellKind
             setShellKind(kind)
-            if (!alive) return
-            await store.killTerm(sessionId)
-            try {
-              const hist = await store.spawnTerm(sessionId, kind)
-              setAlive(true)
-              setLine('')
-              setOut(clip(stripAnsi(hist)))
-            } catch (err) {
-              setAlive(false)
-              store.notify('error', (err as Error).message)
-            }
-          })()}
+            if (alive) void restartTerm(kind, true)
+          }}
         >
           {(Object.keys(SHELL_LABELS) as TermShellKind[]).map((k) => (
             <option key={k} value={k}>
@@ -222,18 +234,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
         </select>
         <span className="pane-hint">{alive ? '点击终端直接输入 · ↑↓ 历史 · Ctrl+C 清行' : '已退出'}</span>
         <span className="pane-spacer" />
-        <button className="pane-btn" type="button" title="关闭并重启终端" onClick={() => void (async () => {
-          await store.killTerm(sessionId)
-          try {
-            const hist = await store.spawnTerm(sessionId, shellKind)
-            setAlive(true)
-            setLine('')
-            setOut(clip(stripAnsi(hist)))
-          } catch (err) {
-            setAlive(false)
-            store.notify('error', (err as Error).message)
-          }
-        })()}>
+        <button className="pane-btn" type="button" title="关闭并重启终端" onClick={() => void restartTerm(shellKind, true)}>
           重启
         </button>
       </div>
@@ -264,16 +265,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
         {!alive && (
           <div className="pane-overlay">
             <span>终端已退出</span>
-            <button className="pane-btn" type="button" onClick={() => void (async () => {
-              try {
-                const hist = await store.spawnTerm(sessionId, shellKind)
-                setAlive(true)
-                setLine('')
-                setOut(clip(stripAnsi(hist)))
-              } catch (err) {
-                store.notify('error', (err as Error).message)
-              }
-            })()}>
+            <button className="pane-btn" type="button" onClick={() => void restartTerm(shellKind, false)}>
               重新打开
             </button>
           </div>

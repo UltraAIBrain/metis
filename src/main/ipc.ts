@@ -1,6 +1,7 @@
-import { BrowserWindow, app, dialog, ipcMain, shell, type OpenDialogOptions } from 'electron'
-import { existsSync, writeFileSync } from 'node:fs'
+import { BrowserWindow, app, dialog, ipcMain, shell, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
+import { existsSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { buildTrajectory } from './trajectory'
 import { trajectoryToMarkdown } from './trajectory-md'
 import type {
@@ -8,7 +9,9 @@ import type {
   ConfigPatch,
   ModelListRequest,
   ModelListResult,
+  McpServerStatus,
   PluginInfo,
+  ProjectInfo,
   Protocol,
   SendResult,
   SessionSummary,
@@ -20,16 +23,20 @@ import { IPC } from '@shared/ipc'
 import { context } from './context'
 import { logger } from './logger'
 import { getDataDir, paths } from './paths'
-import { listModels } from './models'
+import { canReuseCredentials, listModels } from './models'
 import { resolveBearer, startLogin } from './oauth'
 import { pluginHost } from './plugins'
+import { isProjectTrusted, setProjectTrust } from './trust'
+import { mcpHost } from './mcp'
 import { describeFailure } from './agent/errors'
 import { assertSessionId } from './agent/session'
 import { answerAsk, bindAskCloseDelivery, bindAskDelivery } from './agent/tools/ask'
+import { answerMcpElicit, bindElicitCloseDelivery, bindElicitDelivery } from './mcp-elicit'
 import { createSchedule, listSchedules, removeSchedule, updateSchedule, type ScheduleTask } from './scheduler'
 import { searchSessions, type SessionSearchHit } from './session-search'
 import {
   attachmentLimit,
+  discardStagedAttachments,
   MAX_ATTACHMENTS,
   MAX_IMAGE_BYTES,
   MAX_TEXT_BYTES,
@@ -66,10 +73,42 @@ async function pickDirectory(win: BrowserWindow | null, defaultPath?: string): P
 export function registerIpc(getWindow: () => BrowserWindow | null): void {
   const ctx = context()
 
-  ipcMain.handle(IPC.bootstrap, (): Bootstrap => {
+  /**
+   * IPC 只接受主窗口主 frame 的调用。sender 校验不能替代 XSS 防护，
+   * 但能阻止远程 frame、异常 window 或未来新增的错误 preload 边界直接获得特权 API。
+   */
+  const trustedHandle = (
+    channel: string,
+    listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown
+  ): void => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const win = getWindow()
+      const frame = event.senderFrame
+      if (!win || event.sender !== win.webContents || !frame || frame !== event.sender.mainFrame) {
+        throw new Error('拒绝来自非主窗口主 frame 的 IPC 调用')
+      }
+      const devUrl = process.env['ELECTRON_RENDERER_URL']
+      let trusted = false
+      if (devUrl) {
+        try {
+          trusted = new URL(frame.url).origin === new URL(devUrl).origin
+        } catch {
+          trusted = false
+        }
+      } else {
+        trusted = frame.url.startsWith('file://')
+      }
+      if (!trusted) throw new Error('拒绝来自不可信页面的 IPC 调用')
+      return listener(event, ...args)
+    })
+  }
+
+  trustedHandle(IPC.bootstrap, (): Bootstrap => {
+    const synced = ctx.syncProjects()
     return {
       config: ctx.config.toPublic(),
-      sessions: ctx.sessions.list(),
+      sessions: synced.sessions,
+      projects: synced.projects,
       appVersion: app.getVersion(),
       platform: process.platform,
       dataDir: getDataDir(),
@@ -78,13 +117,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   })
 
-  ipcMain.handle(IPC.configSave, (_e, raw: unknown) => {
+  trustedHandle(IPC.configSave, (_e, raw: unknown) => {
     const patch = validatePatch(raw)
     ctx.config.patch(patch)
     return ctx.config.toPublic()
   })
 
-  ipcMain.handle(IPC.logsOpen, async () => {
+  trustedHandle(IPC.logsOpen, async () => {
     const dir = paths.logs()
     const err = await shell.openPath(dir)
     if (err) logger.warn('logs.open_failed', err)
@@ -92,7 +131,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
   /** 打开（必要时创建空模板）用户人格文件 SOUL.md，用系统默认编辑器编辑 */
-  ipcMain.handle(IPC.soulEdit, async (): Promise<string> => {
+  trustedHandle(IPC.soulEdit, async (): Promise<string> => {
     const file = paths.soul()
     if (!existsSync(file)) {
       try {
@@ -110,12 +149,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return file
   })
 
-  ipcMain.handle(IPC.sessionList, () => ctx.sessions.list())
+  trustedHandle(IPC.sessionList, () => ctx.syncProjects().sessions)
 
-  ipcMain.handle(IPC.sessionLoad, (_e, id: string): SessionView => ctx.sessions.view(id))
+  trustedHandle(IPC.sessionLoad, (_e, id: string): SessionView => ctx.sessions.view(id))
 
   /** 只弹目录选择框，不创建任何东西——新建项目时先把目录存在草稿里 */
-  ipcMain.handle(IPC.pickDir, async (): Promise<string | null> => {
+  trustedHandle(IPC.pickDir, async (): Promise<string | null> => {
     return pickDirectory(getWindow(), ctx.config.load().lastCwd || undefined)
   })
 
@@ -123,28 +162,88 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
    * 真正落盘创建会话。渲染层只会在"发送第一条消息"时调用，
    * 所以侧栏不会出现没发过消息的空会话。
    */
-  ipcMain.handle(
+  trustedHandle(
     IPC.sessionNew,
-    (_e, cwd?: string, preset?: { profileId?: string; model?: string; thinking?: ThinkingEffort }): SessionView => {
+    (
+      _e,
+      cwd?: string,
+      preset?: { profileId?: string; model?: string; thinking?: ThinkingEffort; projectId?: string }
+    ): SessionView => {
       const cfg = ctx.config.load()
-      const dir = typeof cwd === 'string' ? cwd.trim() : ''
+      const requested = typeof cwd === 'string' ? cwd.trim() : ''
+      const project = preset?.projectId ? ctx.projects.get(String(preset.projectId)) : undefined
+      if (preset?.projectId && !project) throw new Error('项目不存在或已被删除')
+      if (project && requested && resolve(project.cwd) !== resolve(requested)) {
+        throw new Error('会话目录必须与所属项目一致')
+      }
+      const dir = project?.cwd ?? requested
+      const owned = project ?? (dir ? ctx.projects.ensure(dir) : undefined)
       const profileId =
         preset?.profileId && cfg.profiles.some((p) => p.id === preset.profileId)
           ? preset.profileId
           : cfg.activeProfileId
       const model = preset?.model?.trim() || cfg.model
 
-      const meta = ctx.sessions.create(dir, { profileId, model })
+      const meta = ctx.sessions.create(owned?.cwd ?? dir, {
+        profileId,
+        model,
+        projectId: owned?.id
+      })
       if (preset?.thinking) ctx.sessions.setThinking(meta.id, preset.thinking)
       if (dir) ctx.config.setLastCwd(dir)
       ctx.config.setLastSession(meta.id)
-      logger.info('session.created', { id: meta.id, cwd: dir || '(lazy)' })
+      logger.info('session.created', { id: meta.id, cwd: dir || '(lazy)', projectId: owned?.id })
       return ctx.sessions.view(meta.id)
     }
   )
 
+  trustedHandle(IPC.projectList, (): ProjectInfo[] => ctx.syncProjects().projects)
+
+  trustedHandle(IPC.projectCreate, (_e, rawCwd: string): { project: ProjectInfo; projects: ProjectInfo[] } => {
+    const cwd = String(rawCwd ?? '').trim()
+    if (!cwd) throw new Error('请选择项目目录')
+    const abs = resolve(cwd)
+    let isDir = false
+    try {
+      isDir = statSync(abs).isDirectory()
+    } catch {
+      isDir = false
+    }
+    if (!isDir) throw new Error(`目录不存在或不可用：${abs}`)
+    const project = ctx.projects.ensure(abs)
+    ctx.config.setLastCwd(abs)
+    logger.info('project.created', { id: project.id, cwd: abs })
+    return { project, projects: ctx.projects.list() }
+  })
+
+  trustedHandle(IPC.projectRename, (_e, rawId: string, rawName: string): ProjectInfo[] => {
+    return ctx.projects.rename(String(rawId ?? ''), String(rawName ?? ''))
+  })
+
+  trustedHandle(IPC.projectToggle, (_e, rawId: string, collapsed: boolean): ProjectInfo[] => {
+    return ctx.projects.toggle(String(rawId ?? ''), Boolean(collapsed))
+  })
+
+  trustedHandle(IPC.projectDelete, (_e, rawId: string): ProjectInfo[] => {
+    const id = String(rawId ?? '')
+    const synced = ctx.syncProjects()
+    const used = synced.sessions.filter((session) => session.projectId === id)
+    if (used.length) throw new Error(`项目下还有 ${used.length} 个会话，请先删除会话`)
+    const projects = ctx.projects.remove(id)
+    logger.info('project.deleted', { id })
+    return projects
+  })
+
+  trustedHandle(IPC.projectReveal, async (_e, rawId: string): Promise<string> => {
+    const project = ctx.projects.get(String(rawId ?? ''))
+    if (!project) throw new Error('项目不存在')
+    const err = await shell.openPath(project.cwd)
+    if (err) logger.warn('project.reveal_failed', { id: project.id, message: err })
+    return project.cwd
+  })
+
   /** 更换某个项目的工作目录；会话一旦开始就不允许再改，避免历史消息的路径失效。 */
-  ipcMain.handle(IPC.sessionCwd, async (_e, id: string): Promise<SessionView | null> => {
+  trustedHandle(IPC.sessionCwd, async (_e, id: string): Promise<SessionView | null> => {
     if (ctx.sessions.hasStarted(id)) {
       throw new Error('会话已经开始，目录不可更改。需要换目录请新建项目。')
     }
@@ -152,13 +251,15 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     const dir = await pickDirectory(getWindow(), current.cwd || ctx.config.load().lastCwd || undefined)
     if (!dir) return null
 
+    const project = ctx.projects.ensure(dir)
     ctx.sessions.setCwd(id, dir)
+    ctx.sessions.setProject(id, project.id)
     ctx.config.setLastCwd(dir)
-    logger.info('session.cwd_changed', { id, cwd: dir })
+    logger.info('session.cwd_changed', { id, cwd: dir, projectId: project.id })
     return ctx.sessions.view(id)
   })
 
-  ipcMain.handle(IPC.sessionModel, (_e, rawId: string, profileId: string, model: string): SessionView => {
+  trustedHandle(IPC.sessionModel, (_e, rawId: string, profileId: string, model: string): SessionView => {
     const id = assertSessionId(rawId)
     const profile = ctx.config.profileById(String(profileId)) ?? ctx.config.activeProfile()
     ctx.sessions.setModel(id, profile.id, String(model ?? ''))
@@ -166,7 +267,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return ctx.sessions.view(id)
   })
 
-  ipcMain.handle(IPC.sessionThinking, (_e, rawId: string, thinking: string | null): SessionView => {
+  trustedHandle(IPC.sessionThinking, (_e, rawId: string, thinking: string | null): SessionView => {
     const id = assertSessionId(rawId)
     const value = (['low', 'high', 'max'] as ThinkingEffort[]).includes(thinking as ThinkingEffort)
       ? (thinking as ThinkingEffort)
@@ -177,7 +278,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
 
-  ipcMain.handle(IPC.sessionPin, (_e, rawId: string, pinned: boolean): SessionSummary[] => {
+  trustedHandle(IPC.sessionPin, (_e, rawId: string, pinned: boolean): SessionSummary[] => {
     const id = assertSessionId(rawId)
     ctx.sessions.setPinned(id, Boolean(pinned))
     logger.info('session.pinned', { id, pinned: Boolean(pinned) })
@@ -185,7 +286,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
   /** 在系统文件管理器里定位项目目录；目录还没建好时给出明确提示 */
-  ipcMain.handle(IPC.sessionReveal, (_e, id: string): void => {
+  trustedHandle(IPC.sessionReveal, (_e, id: string): void => {
     const cwd = ctx.sessions.meta(id).cwd
     if (!cwd) throw new Error('这个项目还没有目录，先发一条消息再打开')
     if (!existsSync(cwd)) throw new Error(`目录不存在：${cwd}`)
@@ -197,7 +298,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
    * format=json 是机器可读的完整结构；md 是人类可读的分段报告。
    * 弹系统保存框，取消返回 null。
    */
-  ipcMain.handle(IPC.sessionTrajectory, async (_e, id: string, format: 'json' | 'md'): Promise<string | null> => {
+  trustedHandle(IPC.sessionTrajectory, async (_e, id: string, format: 'json' | 'md'): Promise<string | null> => {
     const trajectory = buildTrajectory(ctx.sessions, id)
     const safeTitle = (trajectory.title || 'session').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 50)
     const ext = format === 'json' ? 'json' : 'md'
@@ -217,12 +318,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return picked.filePath
   })
 
-  ipcMain.handle(IPC.sessionRename, (_e, id: string, title: string): SessionView => {
+  trustedHandle(IPC.sessionRename, (_e, id: string, title: string): SessionView => {
     ctx.sessions.rename(id, String(title ?? ''))
     return ctx.sessions.view(id)
   })
 
-  ipcMain.handle(IPC.sessionDelete, async (_e, rawId: string) => {
+  trustedHandle(IPC.sessionDelete, async (_e, rawId: string) => {
     const id = assertSessionId(rawId)
     // 先停掉正在跑的任务，等它把收尾消息落盘后再删文件，
     // 否则残留的 append 会把已删除的会话文件重新创建出来。
@@ -242,40 +343,83 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return ctx.sessions.list()
   })
 
-  ipcMain.handle(IPC.sessionFork, (_e, id: string, messageId: string): SessionView => {
+  trustedHandle(IPC.sessionFork, (_e, id: string, messageId: string): SessionView => {
     if (ctx.runner.isRunning(id)) throw new Error('运行中无法切换分支，请先停止')
     return ctx.sessions.fork(id, messageId)
   })
 
-  ipcMain.handle(IPC.sessionSwitch, (_e, id: string, entryId: string, direction: -1 | 1): SessionView => {
-    if (ctx.runner.isRunning(id)) throw new Error('运行中无法切换分支，请先停止')
-    return ctx.sessions.switchBranch(id, entryId, direction === -1 ? -1 : 1)
+  trustedHandle(IPC.sessionClone, (_e, id: string): SessionView => {
+    if (ctx.runner.isRunning(id)) throw new Error('运行中无法克隆会话，请先停止')
+    return ctx.sessions.clone(id)
   })
 
-  ipcMain.handle(IPC.chatSend, (_e, id: string, text: string, attachments?: unknown): SendResult => {
-    return ctx.runner.send(id, String(text ?? ''), attachments)
+  trustedHandle(IPC.sessionSwitch, async (_e, id: string, entryId: string, direction: -1 | 1): Promise<SessionView> => {
+    return ctx.runner.switchBranchWithSummary(id, entryId, direction === -1 ? -1 : 1)
   })
 
-  ipcMain.handle(IPC.chatAbort, (_e, id: string) => {
+  trustedHandle(IPC.sessionLabel, (_e, id: string, messageId: string, label?: string): SessionView => {
+    ctx.sessions.setLabel(id, messageId, label)
+    return ctx.sessions.view(id)
+  })
+
+  trustedHandle(IPC.sessionTrust, (_e, id: string, trusted: boolean): boolean => {
+    const cwd = ctx.sessions.meta(id).cwd
+    if (!cwd) throw new Error('会话目录尚未确定')
+    setProjectTrust(cwd, Boolean(trusted))
+    return true
+  })
+
+  const mcpStatus = async (id: string): Promise<McpServerStatus[]> => {
+    const cwd = ctx.sessions.meta(id).cwd
+    const policy = ctx.config.load().projectTrust ?? 'ask'
+    await mcpHost.reload(cwd, cwd ? isProjectTrusted(cwd, policy) : false)
+    return mcpHost.status()
+  }
+  trustedHandle(IPC.mcpStatus, (_e, id: string) => mcpStatus(id))
+  trustedHandle(IPC.mcpReload, (_e, id: string) => mcpStatus(id))
+
+  trustedHandle(
+    IPC.chatSend,
+    (_e, id: string, text: string, attachments?: unknown, mode?: 'steer' | 'followUp'): SendResult => {
+      return ctx.runner.send(id, String(text ?? ''), attachments, mode)
+    }
+  )
+
+  trustedHandle(IPC.chatTakeQueue, (_e, id: string): { id: string; text: string }[] => {
+    return ctx.runner.takeFollowUps(id).map((item) => ({ id: item.id, text: item.text }))
+  })
+
+  trustedHandle(IPC.chatAbort, (_e, id: string) => {
     ctx.runner.abort(id)
     return true
   })
 
   /** 重试上一步：回退一格重新生成，不新增 user 消息 */
-  ipcMain.handle(IPC.chatRetry, (_e, id: string): SessionView => {
+  trustedHandle(IPC.chatRetry, (_e, id: string): SessionView => {
     ctx.runner.retry(id)
     return ctx.sessions.view(id)
   })
 
   // ask 工具：渲染层把用户选择回填给等待中的提问（未知的 callId 忽略）
-  ipcMain.handle(IPC.askAnswer, (_e, callId: string, choice: number, text: string): boolean =>
+  trustedHandle(IPC.askAnswer, (_e, callId: string, choice: number, text: string): boolean =>
     answerAsk(String(callId ?? ''), Number(choice ?? -1), String(text ?? ''))
   )
 
+  // MCP elicitation：渲染层把一次性表单的答案回填给等待中的反向请求
+  trustedHandle(IPC.mcpElicitAnswer, (_e, callId: string, action: string, content: unknown): boolean => {
+    const values = (content ?? {}) as Record<string, unknown>
+    const clean: Record<string, string> = {}
+    for (const [key, value] of Object.entries(values)) {
+      const text = String(value ?? '').trim().slice(0, 2000)
+      if (text) clean[key] = text
+    }
+    return answerMcpElicit(String(callId ?? ''), action === 'accept' ? 'accept' : 'decline', clean)
+  })
+
   /* ---------------- 定时任务 ---------------- */
 
-  ipcMain.handle(IPC.scheduleList, (): ScheduleTask[] => listSchedules())
-  ipcMain.handle(
+  trustedHandle(IPC.scheduleList, (): ScheduleTask[] => listSchedules())
+  trustedHandle(
     IPC.scheduleCreate,
     (_e, raw: { name?: unknown; cron?: unknown; prompt?: unknown; sessionId?: unknown }): ScheduleTask =>
       createSchedule({
@@ -285,7 +429,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
         sessionId: String(raw?.sessionId ?? '')
       })
   )
-  ipcMain.handle(IPC.scheduleUpdate, (_e, id: string, patch: unknown): ScheduleTask => {
+  trustedHandle(IPC.scheduleUpdate, (_e, id: string, patch: unknown): ScheduleTask => {
     const p = (patch ?? {}) as Record<string, unknown>
     return updateSchedule(String(id ?? ''), {
       name: typeof p.name === 'string' ? p.name : undefined,
@@ -295,27 +439,32 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
       enabled: typeof p.enabled === 'boolean' ? p.enabled : undefined
     })
   })
-  ipcMain.handle(IPC.scheduleRemove, (_e, id: string): void => removeSchedule(String(id ?? '')))
+  trustedHandle(IPC.scheduleRemove, (_e, id: string): void => removeSchedule(String(id ?? '')))
 
   /** 跨会话检索：拿当前会话列表做范围，扫最近 50 个会话的 JSONL */
-  ipcMain.handle(IPC.sessionSearch, (_e, query: string): SessionSearchHit[] =>
+  trustedHandle(IPC.sessionSearch, (_e, query: string): SessionSearchHit[] =>
     searchSessions(String(query ?? ''), ctx.sessions.list())
   )
 
   /* ---------------- 附件 ---------------- */
 
   /** 渲染层把文件字节传进来，主进程写到本会话的附件目录并返回元数据 */
-  ipcMain.handle(IPC.attachmentStage, (_e, sessionId: string, name: string, mime: string, bytes: unknown) => {
+  trustedHandle(IPC.attachmentStage, (_e, sessionId: string, name: string, mime: string, bytes: unknown) => {
     const sid = assertSessionId(sessionId)
+    if (!ctx.sessions.exists(sid)) throw new Error(`会话不存在：${sid}`)
     if (!(bytes instanceof Uint8Array)) throw new Error('无效的附件数据')
     return stageAttachment(sid, String(name ?? ''), String(mime ?? ''), bytes)
+  })
+
+  trustedHandle(IPC.attachmentDiscard, (_e, sessionId: string, ids: unknown): void => {
+    discardStagedAttachments(sessionId, ids)
   })
 
   /**
    * 弹系统文件选择框并读出字节（渲染进程沙箱里读不了任意路径）。
    * 只返回字节与元数据，真正的暂存发生在发送时——这样草稿会话也能先挑好附件。
    */
-  ipcMain.handle(IPC.attachmentPick, async (_e): Promise<PickedFile[] | null> => {
+  trustedHandle(IPC.attachmentPick, async (_e): Promise<PickedFile[] | null> => {
     const win = getWindow()
     const opts: OpenDialogOptions = {
       title: '添加附件',
@@ -358,35 +507,35 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return cwd
   }
 
-  ipcMain.handle(IPC.workspaceOpen, (_e, id: string): Promise<void> => openWorkspace(requireCwd(id)))
+  trustedHandle(IPC.workspaceOpen, (_e, id: string): Promise<void> => openWorkspace(requireCwd(id)))
 
-  ipcMain.handle(IPC.workspaceChanges, (_e, id: string) => workspaceChanges(requireCwd(id)))
+  trustedHandle(IPC.workspaceChanges, (_e, id: string) => workspaceChanges(requireCwd(id)))
 
-  ipcMain.handle(IPC.workspaceDiff, (_e, id: string, file: string) => diffOf(requireCwd(id), String(file ?? '')))
+  trustedHandle(IPC.workspaceDiff, (_e, id: string, file: string) => diffOf(requireCwd(id), String(file ?? '')))
 
-  ipcMain.handle(IPC.workspaceFileOpen, (_e, id: string, file: string): Promise<void> =>
+  trustedHandle(IPC.workspaceFileOpen, (_e, id: string, file: string): Promise<void> =>
     openFile(requireCwd(id), String(file ?? ''))
   )
 
   /* ---------------- 面板内嵌：文件树 / 终端 ---------------- */
 
-  ipcMain.handle(IPC.fsList, (_e, rawId: string, rel: string) => listDir(requireCwd(rawId), String(rel ?? '')))
+  trustedHandle(IPC.fsList, (_e, rawId: string, rel: string) => listDir(requireCwd(rawId), String(rel ?? '')))
 
   /** @ 引用：搜文件名 / 读文本文件（发送时内联），都限定在会话工作目录内 */
-  ipcMain.handle(IPC.fsSearch, (_e, rawId: string, query: string): string[] =>
+  trustedHandle(IPC.fsSearch, (_e, rawId: string, query: string): string[] =>
     searchFiles(requireCwd(rawId), String(query ?? ''))
   )
-  ipcMain.handle(IPC.fsRead, (_e, rawId: string, rel: string): { name: string; text: string } | null =>
+  trustedHandle(IPC.fsRead, (_e, rawId: string, rel: string): { name: string; text: string } | null =>
     readTextFile(requireCwd(rawId), String(rel ?? ''))
   )
 
   /** 轨迹数据（面板内检查器，不弹保存框） */
-  ipcMain.handle(IPC.sessionTrajectoryData, (_e, rawId: string): Trajectory =>
+  trustedHandle(IPC.sessionTrajectoryData, (_e, rawId: string): Trajectory =>
     buildTrajectory(ctx.sessions, assertSessionId(rawId))
   )
 
   /** 上下文压缩：当前分支 → 摘要新分支（耗时模型调用，渲染层自行展示等待态） */
-  ipcMain.handle(IPC.sessionCompact, async (_e, rawId: string): Promise<SessionView> => {
+  trustedHandle(IPC.sessionCompact, async (_e, rawId: string): Promise<SessionView> => {
     const id = assertSessionId(rawId)
     await ctx.runner.compact(id)
     return ctx.sessions.view(id)
@@ -401,6 +550,15 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     const win = getWindow()
     if (win) win.webContents.send(IPC.event, { type: 'ask_closed', ...payload })
   })
+  // MCP elicitation：一次性表单事件（独立于 askQueue 的反向请求队列）
+  bindElicitDelivery((req) => {
+    const win = getWindow()
+    if (win) win.webContents.send(IPC.event, { type: 'mcp_elicit', ...req })
+  })
+  bindElicitCloseDelivery((payload) => {
+    const win = getWindow()
+    if (win) win.webContents.send(IPC.event, { type: 'mcp_elicit_closed', ...payload })
+  })
 
   // 内嵌终端事件（流式输出 / 退出）按会话广播给渲染层，渲染层自行按当前会话过滤
   termHost.bind((_sessionId, event) => {
@@ -408,28 +566,28 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     if (win) win.webContents.send(IPC.termEvent, event)
   })
 
-  ipcMain.handle(IPC.termSpawn, (_e, rawId: string, kind: unknown): string =>
+  trustedHandle(IPC.termSpawn, (_e, rawId: string, kind: unknown): string =>
     termHost.spawn(assertSessionId(rawId), requireCwd(rawId), kind as TermShellKind)
   )
 
-  ipcMain.handle(IPC.termWrite, (_e, rawId: string, line: string): void => {
+  trustedHandle(IPC.termWrite, (_e, rawId: string, line: string): void => {
     termHost.write(assertSessionId(rawId), String(line ?? ''))
   })
 
-  ipcMain.handle(IPC.termData, (_e, rawId: string): string => termHost.data(assertSessionId(rawId)))
+  trustedHandle(IPC.termData, (_e, rawId: string): string => termHost.data(assertSessionId(rawId)))
 
-  ipcMain.handle(IPC.termKill, (_e, rawId: string): boolean => {
+  trustedHandle(IPC.termKill, (_e, rawId: string): boolean => {
     termHost.kill(assertSessionId(rawId))
     return true
   })
 
   /* ---------------- 插件 ---------------- */
 
-  ipcMain.handle(IPC.pluginsList, (): PluginInfo[] => pluginHost.list())
+  trustedHandle(IPC.pluginsList, (): PluginInfo[] => pluginHost.list())
 
-  ipcMain.handle(IPC.pluginsReload, (): PluginInfo[] => pluginHost.reload())
+  trustedHandle(IPC.pluginsReload, (): PluginInfo[] => pluginHost.reload())
 
-  ipcMain.handle(IPC.pluginsInstall, async (_e, mode: 'file' | 'dir'): Promise<PluginInfo[] | null> => {
+  trustedHandle(IPC.pluginsInstall, async (_e, mode: 'file' | 'dir'): Promise<PluginInfo[] | null> => {
     const win = getWindow()
     const opts: OpenDialogOptions =
       mode === 'dir'
@@ -451,7 +609,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
   /** 从 GitHub 仓库安装；失败把原因带回渲染层直接显示 */
-  ipcMain.handle(
+  trustedHandle(
     IPC.pluginsInstallGithub,
     async (_e, url: string): Promise<{ ok: boolean; plugins?: PluginInfo[]; error?: string }> => {
       try {
@@ -465,17 +623,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   )
 
-  ipcMain.handle(IPC.pluginsToggle, (_e, id: string, enabled: boolean): PluginInfo[] => {
+  trustedHandle(IPC.pluginsToggle, (_e, id: string, enabled: boolean): PluginInfo[] => {
     pluginHost.setEnabled(String(id), Boolean(enabled))
     return pluginHost.list()
   })
 
-  ipcMain.handle(IPC.pluginsRemove, (_e, id: string): PluginInfo[] => {
+  trustedHandle(IPC.pluginsRemove, (_e, id: string): PluginInfo[] => {
     pluginHost.remove(String(id))
     return pluginHost.list()
   })
 
-  ipcMain.handle(IPC.pluginsOpenDir, async (): Promise<string> => {
+  trustedHandle(IPC.pluginsOpenDir, async (): Promise<string> => {
     const dir = paths.plugins()
     const err = await shell.openPath(dir)
     if (err) logger.warn('plugins.open_dir_failed', err)
@@ -486,24 +644,31 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
    * 读取服务商支持的模型名。
    * 优先用界面上尚未保存的 key（用户刚粘贴完就想看列表），否则回落到已存 key / OAuth token。
    */
-  ipcMain.handle(IPC.modelsFetch, async (_e, raw: ModelListRequest): Promise<ModelListResult> => {
+  trustedHandle(IPC.modelsFetch, async (_e, raw: ModelListRequest): Promise<ModelListResult> => {
     const profileId = String(raw?.profileId ?? '')
     const profile = ctx.config.profileById(profileId)
     const protocol: Protocol =
-      raw?.protocol === 'anthropic' || raw?.protocol === 'responses' ? raw.protocol : 'openai'
+      raw?.protocol === 'anthropic' || raw?.protocol === 'responses'
+        ? raw.protocol
+        : profile?.protocol ?? 'openai'
     const baseUrl = String(raw?.baseUrl || profile?.baseUrl || '').trim()
     const typedKey = String(raw?.apiKey ?? '').trim()
-    const key = typedKey || (await resolveBearer(ctx.config, profile ?? ctx.config.activeProfile()))
+    // 已保存凭据只允许发回原来的协议和 origin。改 Base URL 后必须重新输入 Key，
+    // 否则“读取模型”会变成把档案凭据转发到任意主机的通道。
+    const sameEndpoint = Boolean(
+      profile && canReuseCredentials(profile.protocol, profile.baseUrl, protocol, baseUrl)
+    )
+    const key = typedKey || (sameEndpoint && profile ? await resolveBearer(ctx.config, profile) : '')
 
     try {
       const models = await listModels(protocol, baseUrl, key)
-      if (profile) ctx.config.saveModels(profileId, models)
+      if (profile && sameEndpoint) ctx.config.saveModels(profileId, models)
       logger.info('models.fetched', { profileId, protocol, baseUrl, count: models.length })
       return { ok: true, models, fetchedAt: Date.now() }
     } catch (err) {
       const error = describeFailure(err)
       logger.warn('models.fetch_failed', { profileId, protocol, baseUrl, kind: error.kind, message: error.message })
-      return { ok: false, models: profile?.models ?? [], error }
+      return { ok: false, models: sameEndpoint ? profile?.models ?? [] : [], error }
     }
   })
 
@@ -511,7 +676,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
    * OpenAI OAuth 登录：起本地回调服务 → 打开浏览器授权 → token 加密存进档案。
    * 全程最多 5 分钟；端口被占用（已有一次登录在进行）直接报错。
    */
-  ipcMain.handle(IPC.oauthLogin, async (_e, rawId: string): Promise<{ connected: true; account?: string }> => {
+  trustedHandle(IPC.oauthLogin, async (_e, rawId: string): Promise<{ connected: true; account?: string }> => {
     const profileId = String(rawId ?? '')
     if (!ctx.config.profileById(profileId)) throw new Error(`档案不存在：${profileId}`)
     const login = startLogin({ open: (url) => void shell.openExternal(url) })
@@ -525,7 +690,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   })
 
-  ipcMain.handle(IPC.oauthLogout, (_e, rawId: string): void => {
+  trustedHandle(IPC.oauthLogout, (_e, rawId: string): void => {
     const profileId = String(rawId ?? '')
     ctx.config.clearOAuth(profileId)
     logger.info('oauth.disconnected', { profile: profileId })

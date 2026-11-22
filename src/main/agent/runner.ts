@@ -1,12 +1,14 @@
 import type {
   AgentError,
   AgentEvent,
+  Attachment,
   SubagentRun,
   SubagentType,
   AssistantMessage,
   Block,
   Message,
   SendResult,
+  SessionView,
   ToolMessage,
   ToolUseBlock
 } from '@shared/types'
@@ -25,10 +27,18 @@ import { resolveBearer } from '../oauth'
 import { consumeNudge, noteRunEnd } from './memory-store'
 import { pluginHost } from '../plugins'
 import { ensureProjectDir } from '../projects'
+import { hasProjectResources, isProjectTrusted } from '../trust'
+import { mcpHost } from '../mcp'
 import { paths } from '../paths'
 import { validAttachmentsFor } from '../attachments'
 import { assess, callKey, resultDigest, type Outcome } from './stuck-guard'
 import { assessBudget, type BudgetState } from './budget-guard'
+import {
+  extractFileOperations,
+  fileOperationsSection,
+  findAutoCompactionCut,
+  serializeConversation
+} from './compaction'
 
 /** 子过程落盘时工具输出的回放截断（回放够用，防单行 JSON 数 MB） */
 const SUB_TOOL_CLIP = 8_000
@@ -63,9 +73,17 @@ const COMPACT_SYSTEM = [
   '只输出摘要正文，不要客套。文件路径、命令、报错关键句原样保留。'
 ].join('\n')
 
+export interface QueuedMessage {
+  id: string
+  text: string
+  attachments?: Attachment[]
+  createdAt: number
+}
+
 interface ActiveRun {
   sessionId: string
   abort: AbortController
+  /** 当前任务内的 steering：下一步开始前注入 */
   queue: string[]
   startedAt: number
   /**
@@ -85,6 +103,8 @@ interface ActiveRun {
  */
 export class AgentRunner {
   private active = new Map<string, ActiveRun>()
+  /** follow-up：当前任务正常结束后再提交；中止/出错时保留，等待手动继续 */
+  private followUps = new Map<string, QueuedMessage[]>()
   /** 正在压缩的会话（用于给出比"任务运行中"更准确的提示） */
   private compacting = new Set<string>()
 
@@ -103,13 +123,22 @@ export class AgentRunner {
     return this.active.has(sessionId)
   }
 
-  send(sessionId: string, raw: string, rawAttachments?: unknown): SendResult {
+  send(
+    sessionId: string,
+    raw: string,
+    rawAttachments?: unknown,
+    mode: 'steer' | 'followUp' = 'steer'
+  ): SendResult {
     const text = raw.trim()
     if (!text && !(rawAttachments as unknown[] | undefined)?.length) throw new Error('消息不能为空')
     if (!this.sessions.exists(sessionId)) throw new Error('会话不存在或已被删除')
 
     const running = this.active.get(sessionId)
     if (running) {
+      if (mode === 'followUp') {
+        this.enqueueFollowUp(sessionId, text, rawAttachments)
+        return { queued: true }
+      }
       // 排队中的消息同样可能带附件：把暂存校验放在入队前，出错时直接拒绝而不是烂在队列里
       const attachments = validAttachmentsFor(sessionId, rawAttachments)
       running.queue.push(JSON.stringify({ text, attachments }))
@@ -117,7 +146,8 @@ export class AgentRunner {
         type: 'steering_queued',
         sessionId,
         text: text || `（${attachments?.length ?? 0} 个附件）`,
-        pending: running.queue.length
+        pending: running.queue.length,
+        mode: 'steer'
       })
       this.log.info('run.steering', { sessionId, pending: running.queue.length, attachments: attachments?.length ?? 0 })
       return { queued: true }
@@ -134,11 +164,170 @@ export class AgentRunner {
     return { queued: false, message }
   }
 
+  /** 加入 follow-up 队列；运行中不会打断当前任务，空闲时也不会自动开跑。 */
+  enqueueFollowUp(sessionId: string, raw: string, rawAttachments?: unknown): QueuedMessage {
+    const text = raw.trim()
+    if (!text && !(rawAttachments as unknown[] | undefined)?.length) throw new Error('消息不能为空')
+    if (!this.sessions.exists(sessionId)) throw new Error('会话不存在或已被删除')
+    const attachments = validAttachmentsFor(sessionId, rawAttachments)
+    const item: QueuedMessage = { id: newId('q'), text, attachments, createdAt: Date.now() }
+    const queue = this.followUps.get(sessionId) ?? []
+    queue.push(item)
+    this.followUps.set(sessionId, queue)
+    this.emit({
+      type: 'steering_queued',
+      sessionId,
+      text: text || `（${attachments?.length ?? 0} 个附件）`,
+      pending: queue.length,
+      mode: 'followUp'
+    })
+    this.log.info('run.follow_up_queued', { sessionId, pending: queue.length })
+    return item
+  }
+
+  followUpItems(sessionId: string): QueuedMessage[] {
+    return [...(this.followUps.get(sessionId) ?? [])]
+  }
+
+  followUpCount(sessionId: string): number {
+    return this.followUps.get(sessionId)?.length ?? 0
+  }
+
+  clearFollowUps(sessionId: string): number {
+    const count = this.followUps.get(sessionId)?.length ?? 0
+    this.followUps.delete(sessionId)
+    return count
+  }
+
+  /** 取回并清空 follow-up 队列；用于界面把排队消息退回编辑器。 */
+  takeFollowUps(sessionId: string): QueuedMessage[] {
+    const items = this.followUps.get(sessionId) ?? []
+    this.followUps.delete(sessionId)
+    return items
+  }
+
+  /** 空闲时手动提交下一条 follow-up；运行中返回 false。 */
+  startNextFollowUp(sessionId: string): boolean {
+    if (this.active.has(sessionId)) return false
+    const queue = this.followUps.get(sessionId)
+    const next = queue?.shift()
+    if (!next) return false
+    if (!queue?.length) this.followUps.delete(sessionId)
+    if (next.text.trim() || next.attachments?.length) {
+      this.emit({ type: 'follow_up_started', sessionId, text: next.text, queuedId: next.id, manual: true })
+      const message: Message = {
+        role: 'user',
+        id: newId('u'),
+        ts: Date.now(),
+        text: next.text,
+        attachments: next.attachments
+      }
+      this.sessions.append(sessionId, message)
+      this.emit({ type: 'message_added', sessionId, message })
+    }
+    const run: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    this.active.set(sessionId, run)
+    void this.loop(run)
+    return true
+  }
+
   abort(sessionId: string): void {
     const run = this.active.get(sessionId)
     if (!run) return
     this.log.info('run.abort_requested', { sessionId })
     run.abort.abort()
+  }
+
+  /**
+   * 共用的摘要生成：把消息序列化为纯文本，按模型窗口控制输入预算。
+   * 手动压缩和自动压缩都走这里，避免两套提示词/截断规则漂移。
+   */
+  private async summarizeHistory(
+    sessionId: string,
+    messages: Message[],
+    signal: AbortSignal,
+    mode: 'manual' | 'auto' | 'branch'
+  ): Promise<{ text: string; contextWindow: number; clipped: boolean; omitted: boolean }> {
+    const cfg = this.config.load()
+    const meta = this.sessions.meta(sessionId)
+    const pinned = meta.profileId ? this.config.profileById(meta.profileId) : undefined
+    const profile = pinned ?? this.config.activeProfile()
+    const model = meta.model?.trim() || cfg.model
+    if (!model) throw new AgentFailure('config', '当前会话还没有选择模型，无法压缩。')
+
+    const bearer = await resolveBearer(this.config, profile)
+    if (!bearer && !isLocalHost(profile.baseUrl)) {
+      throw new AgentFailure('config', `「${profile.label}」还没有配置凭据，无法压缩。`)
+    }
+    const provider = createProvider(profile.protocol, profile.baseUrl, bearer, (event, data) =>
+      this.log.info(event, data)
+    )
+
+    const contextWindow =
+      profile.models?.find((item) => item.id === model)?.contextWindow ??
+      lookupModel(model)?.contextWindow ??
+      128_000
+    const inputTokens = Math.max(1_000, Math.min(Math.floor(contextWindow * 0.6), contextWindow - 2_000))
+    const serialized = serializeConversation(messages, inputTokens * 4)
+    const summaryInput: Message = {
+      role: 'user',
+      id: newId('u'),
+      ts: Date.now(),
+      text: `<conversation>\n${serialized.text}\n</conversation>`
+    }
+    const summaryMaxTokens = Math.max(512, Math.min(4_000, Math.floor(contextWindow * 0.2)))
+
+    this.emit({
+      type: 'notice',
+      sessionId,
+      level: 'info',
+      text:
+        mode === 'auto'
+          ? '上下文接近上限，正在自动压缩并保留最近消息…'
+          : mode === 'branch'
+            ? '正在总结被放弃的分支…'
+            : '正在压缩上下文（总结当前分支）…'
+    })
+    if (serialized.clipped || serialized.omitted) {
+      this.emit({
+        type: 'notice',
+        sessionId,
+        level: 'info',
+        text: '压缩输入较长，已截断旧工具输出并省略部分较早对话，以控制在上下文窗口内。'
+      })
+    }
+
+    const result = await streamWithRetry(
+      provider,
+      {
+        system: COMPACT_SYSTEM,
+        messages: [summaryInput],
+        tools: [],
+        model,
+        temperature: 0.2,
+        thinking: 'low',
+        maxTokens: summaryMaxTokens,
+        signal,
+        onTextDelta: () => {}
+      },
+      (event, data) => this.log.info(event, data),
+      { onRetry: (info) => this.emitRetry(sessionId, info) }
+    )
+    const text = result.blocks
+      .filter((b): b is Extract<Block, { type: 'text' }> => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n')
+      .trim()
+    if (!text) throw new AgentFailure('bad_response', '压缩失败：模型没有返回摘要。')
+
+    // 模型总结可能漏掉精确路径；文件清单由工具结果确定性生成，避免压缩后重复探索。
+    const files = extractFileOperations(messages)
+    return {
+      text: `${text}${fileOperationsSection(files)}`,
+      contextWindow,
+      clipped: serialized.clipped,
+      omitted: serialized.omitted
+    }
   }
 
   /**
@@ -155,13 +344,6 @@ export class AgentRunner {
     if (this.active.has(sessionId)) throw new Error('任务运行中，请等结束后再压缩。')
     if (this.compacting.has(sessionId)) throw new Error('正在压缩上下文，请稍候。')
 
-    const cfg = this.config.load()
-    const meta = this.sessions.meta(sessionId)
-    const pinned = meta.profileId ? this.config.profileById(meta.profileId) : undefined
-    const profile = pinned ?? this.config.activeProfile()
-    const model = meta.model?.trim() || cfg.model
-    if (!model) throw new AgentFailure('config', '当前会话还没有选择模型，无法压缩。')
-
     const history = this.sessions.view(sessionId).messages
     if (history.length < 2) throw new AgentFailure('config', '会话内容太少，无需压缩。')
 
@@ -170,44 +352,13 @@ export class AgentRunner {
     this.active.set(sessionId, lease)
     this.compacting.add(sessionId)
     this.emit({ type: 'run_start', sessionId, at: Date.now() })
-    this.log.info('session.compact_start', { sessionId, fromMessages: history.length, model })
+    this.log.info('session.compact_start', { sessionId, fromMessages: history.length })
 
     let status: 'done' | 'aborted' | 'error' = 'done'
     let failure: AgentError | undefined
 
     try {
-      const bearer = await resolveBearer(this.config, profile)
-      if (!bearer && !isLocalHost(profile.baseUrl)) {
-        throw new AgentFailure('config', `「${profile.label}」还没有配置凭据，无法压缩。`)
-      }
-      const provider = createProvider(profile.protocol, profile.baseUrl, bearer, (event, data) =>
-        this.log.info(event, data)
-      )
-
-      this.emit({ type: 'notice', sessionId, level: 'info', text: '正在压缩上下文（总结当前分支）…' })
-      const result = await streamWithRetry(
-        provider,
-        {
-          system: COMPACT_SYSTEM,
-          messages: history,
-          tools: [],
-          model,
-          temperature: 0.2,
-          thinking: 'low',
-          maxTokens: 4000,
-          signal: lease.abort.signal,
-          onTextDelta: () => {}
-        },
-        (event, data) => this.log.info(event, data),
-        { onRetry: (info) => this.emitRetry(sessionId, info) }
-      )
-      const text = result.blocks
-        .filter((b): b is Extract<Block, { type: 'text' }> => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n')
-        .trim()
-      if (!text) throw new AgentFailure('bad_response', '压缩失败：模型没有返回摘要。')
-
+      const { text } = await this.summarizeHistory(sessionId, history, lease.abort.signal, 'manual')
       const summary: Message = {
         role: 'user',
         id: newId('u'),
@@ -254,8 +405,206 @@ export class AgentRunner {
         }
         this.active.set(sessionId, next)
         void this.loop(next)
+      } else if (!aborted && this.followUpCount(sessionId)) {
+        this.startNextFollowUp(sessionId)
       }
     }
+  }
+
+  private cloneForBranch(message: Message): Message {
+    if (message.role === 'user') return { ...message, id: newId('u') }
+    if (message.role === 'assistant') return { ...message, id: newId('a') }
+    return { ...message, id: newId('t') }
+  }
+
+  /**
+   * 自动压缩：摘要 + 保留最近消息，构造一条新分支。
+   * 与手动整段压缩不同，刚产生的回答和最近工具进展仍在当前视图中；
+   * 旧分支完整保留，分支切换仍可回看。
+   */
+  private async autoCompactRun(run: ActiveRun, contextWindow: number): Promise<boolean> {
+    const sessionId = run.sessionId
+    const history = this.sessions.view(sessionId).messages
+    const keepTokens = Math.min(20_000, Math.max(4_000, Math.floor(contextWindow * 0.2)))
+    const cut = findAutoCompactionCut(history, keepTokens)
+    if (cut <= 0) {
+      this.emit({
+        type: 'notice',
+        sessionId,
+        level: 'info',
+        text: '上下文接近上限，但当前轮次本身就占用了大部分窗口，未自动压缩；可手动 /compact。'
+      })
+      return false
+    }
+
+    const older = history.slice(0, cut)
+    const recent = history.slice(cut)
+    const oldLeaf = this.sessions.meta(sessionId).leafId
+    this.compacting.add(sessionId)
+    try {
+      const { text } = await this.summarizeHistory(sessionId, older, run.abort.signal, 'auto')
+      if (run.abort.signal.aborted) return false
+      const summary: Message = {
+        role: 'user',
+        id: newId('u'),
+        ts: Date.now(),
+        text:
+          `[上下文自动压缩摘要 · ${new Date().toLocaleString('zh-CN')}]\n\n` +
+          `此前对话已自动压缩，并保留最近 ${recent.length} 条消息；完整原对话保留在另一条分支上。\n\n${text}`
+      }
+      try {
+        this.sessions.appendRoot(sessionId, summary)
+        for (const message of recent) this.sessions.append(sessionId, this.cloneForBranch(message))
+      } catch (err) {
+        // 分支只写了一半时把 leaf 指回旧分支，避免用户看到残缺上下文。
+        if (oldLeaf) this.sessions.setLeaf(sessionId, oldLeaf)
+        throw err
+      }
+      this.log.info('session.auto_compacted', {
+        sessionId,
+        fromMessages: history.length,
+        keptMessages: recent.length,
+        summaryChars: text.length
+      })
+      this.emit({ type: 'session_compacted', sessionId })
+      this.emit({
+        type: 'notice',
+        sessionId,
+        level: 'info',
+        text: `上下文已自动压缩：${older.length} 条旧消息 → 摘要，保留最近 ${recent.length} 条（原分支保留）`
+      })
+      return true
+    } catch (err) {
+      if (run.abort.signal.aborted) return false
+      this.log.warn('session.auto_compact_failed', { sessionId, message: (err as Error).message })
+      this.emit({
+        type: 'notice',
+        sessionId,
+        level: 'warn',
+        text: `自动压缩失败，原分支未改动：${(err as Error).message}`
+      })
+      return false
+    } finally {
+      this.compacting.delete(sessionId)
+    }
+  }
+
+  /** MCP sampling：server 反向请求客户端用当前模型生成一段文本。 */
+  async sampleFromMcp(
+    server: string,
+    params: Record<string, unknown>
+  ): Promise<{ role: 'assistant'; content: { type: 'text'; text: string }; model: string }> {
+    const cfg = this.config.load()
+    const profile = this.config.activeProfile()
+    const model = cfg.model
+    if (!model) throw new AgentFailure('config', '尚未选择模型，无法响应 MCP sampling。')
+    const bearer = await resolveBearer(this.config, profile)
+    if (!bearer && !isLocalHost(profile.baseUrl)) {
+      throw new AgentFailure('config', `「${profile.label}」还没有配置凭据，无法响应 MCP sampling。`)
+    }
+    const provider = createProvider(profile.protocol, profile.baseUrl, bearer, (event, data) =>
+      this.log.info(event, data)
+    )
+    const rawMessages = Array.isArray(params.messages) ? params.messages : []
+    const messages: Message[] = []
+    for (const [index, item] of rawMessages.entries()) {
+      const entry = item as { role?: string; content?: unknown }
+      const text =
+        typeof entry.content === 'string'
+          ? entry.content
+          : Array.isArray(entry.content)
+            ? entry.content
+                .map((part) => {
+                  const block = part as { type?: string; text?: string }
+                  return block.type === 'text' ? block.text ?? '' : ''
+                })
+                .join('')
+            : ''
+      if (!text) continue
+      messages.push(
+        entry.role === 'assistant'
+          ? {
+              role: 'assistant',
+              id: newId('a'),
+              ts: Date.now() + index,
+              blocks: [{ type: 'text', text }],
+              model,
+              provider: profile.protocol === 'anthropic' ? 'anthropic' : 'openai',
+              stopReason: 'stop'
+            }
+          : { role: 'user', id: newId('u'), ts: Date.now() + index, text }
+      )
+    }
+    if (!messages.length) throw new AgentFailure('config', 'MCP sampling 没有可用的文本消息。')
+    const sessionId = this.runningIds()[0]
+    if (sessionId) {
+      this.emit({ type: 'notice', sessionId, level: 'info', text: `MCP server「${server}」请求采样，已用当前模型响应。` })
+    }
+    const maxTokens = Math.max(64, Math.min(8_000, Number(params.maxTokens) || 2_048))
+    const result = await streamWithRetry(
+      provider,
+      {
+        system: typeof params.systemPrompt === 'string' ? params.systemPrompt : 'You are a helpful assistant.',
+        messages,
+        tools: [],
+        model,
+        temperature: 0.2,
+        thinking: 'low',
+        maxTokens,
+        signal: new AbortController().signal,
+        onTextDelta: () => {}
+      },
+      (event, data) => this.log.info(event, data)
+    )
+    const text = result.blocks
+      .filter((block): block is Extract<Block, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('')
+      .trim()
+    if (!text) throw new AgentFailure('bad_response', 'MCP sampling 没有返回文本。')
+    return { role: 'assistant', content: { type: 'text', text }, model }
+  }
+
+  /**
+   * 切换兄弟分支，并总结被放弃路径。
+   * 摘要作为新分支末尾的 user 消息进入上下文；原分支仍完整保留。
+   */
+  async switchBranchWithSummary(sessionId: string, entryId: string, direction: -1 | 1): Promise<SessionView> {
+    if (!this.sessions.exists(sessionId)) throw new Error('会话不存在或已被删除')
+    if (this.active.has(sessionId)) throw new Error('任务运行中，请先停止再切换分支。')
+    const before = this.sessions.view(sessionId)
+    const index = before.messages.findIndex((message) => message.id === entryId)
+    const abandoned = index >= 0 ? before.messages.slice(index) : []
+    if (!abandoned.length) return this.sessions.switchBranch(sessionId, entryId, direction)
+
+    const lease: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    this.active.set(sessionId, lease)
+    this.compacting.add(sessionId)
+    try {
+      const { text } = await this.summarizeHistory(sessionId, abandoned, lease.abort.signal, 'branch')
+      this.sessions.switchBranch(sessionId, entryId, direction)
+      const note: Message = {
+        role: 'user',
+        id: newId('u'),
+        ts: Date.now(),
+        text: `[分支摘要 · 被放弃的路径]\n\n${text}\n\n（原分支完整保留，可用分支切换回看）`
+      }
+      this.sessions.append(sessionId, note)
+      this.emit({ type: 'message_added', sessionId, message: note })
+      this.log.info('session.branch_summary', { sessionId, entryId, direction, abandoned: abandoned.length })
+      return this.sessions.view(sessionId)
+    } finally {
+      this.compacting.delete(sessionId)
+      this.active.delete(sessionId)
+      if (lease.queue.length) this.startNextSteering(sessionId, lease.queue)
+    }
+  }
+
+  private startNextSteering(sessionId: string, queue: string[]): void {
+    if (this.active.has(sessionId) || !queue.length) return
+    const run: ActiveRun = { sessionId, abort: new AbortController(), queue, startedAt: Date.now() }
+    this.active.set(sessionId, run)
+    void this.loop(run)
   }
 
   /**
@@ -347,6 +696,10 @@ export class AgentRunner {
     let steps = 0
     /** 最近一次响应的 input token（下一次请求的基数），预算提醒用它算剩余比例 */
     let lastUsageInput = 0
+    /** 同一次 run 最多自动压缩一次，避免压缩后仍按旧 usage 反复触发 */
+    let autoCompacted = false
+    const projectTrusted = isProjectTrusted(cwd, cfg.projectTrust ?? 'ask')
+    let trustNoticeShown = false
     this.emit({ type: 'run_start', sessionId, at: Date.now() })
     this.log.info('run.start', {
       sessionId,
@@ -381,6 +734,8 @@ export class AgentRunner {
         )
       }
       const provider = createProvider(providerId, profile.baseUrl, bearer, (event, data) => this.log.info(event, data))
+      // 项目级 MCP 只有在目录确定且信任后才加载；用户级 MCP 由启动路径加载。
+      await mcpHost.reload(cwd, projectTrusted)
 
       for (;;) {
         // 运行中被追加的用户消息，在这里注入为新的 user turn（队列元素是 {text, attachments} 的 JSON）
@@ -412,9 +767,19 @@ export class AgentRunner {
         const lastUser = [...historyForQuery(sessionId)].reverse().find((m) => m.role === 'user') as
           | { text?: string }
           | undefined
+        if (!projectTrusted && !trustNoticeShown && hasProjectResources(cwd)) {
+          trustNoticeShown = true
+          this.emit({
+            type: 'notice',
+            sessionId,
+            level: 'warn',
+            text: '当前目录包含项目级资源，但尚未信任；本次不加载 AGENTS.md 和项目提示模板。可在 CLI 使用 /trust allow，或在设置中调整项目信任策略。'
+          })
+        }
         const system = buildSystemPrompt(cwd, pluginHost.instructions(), {
           userQuery: lastUser?.text ?? '',
-          nudge
+          nudge,
+          projectTrusted
         })
 
         const history = sanitizeToolPairing(this.sessions.view(sessionId).messages)
@@ -529,6 +894,24 @@ export class AgentRunner {
         }
 
         const toolUses = result.blocks.filter((b): b is ToolUseBlock => b.type === 'tool_use')
+        if (toolUses.length && result.stopReason === 'maxTokens') {
+          // 输出被长度上限截断时，工具参数可能只写了一半。执行它们比拒绝更危险；
+          // 给每个调用补一条可重发的错误结果，让模型在下一步重新组织完整调用。
+          usedTools = true
+          this.emit({
+            type: 'notice',
+            sessionId,
+            level: 'warn',
+            text: '输出达到长度上限，工具参数可能不完整；本轮工具调用已跳过，请重新发起。'
+          })
+          for (const call of toolUses) {
+            this.emit({ type: 'tool_start', sessionId, callId: call.id, name: call.name, input: call.input })
+            const skipped = this.truncatedToolResult(call)
+            this.sessions.append(sessionId, skipped)
+            this.emit({ type: 'tool_end', sessionId, message: skipped })
+          }
+          continue
+        }
         if (toolUses.length) {
           // 子智能体执行器：独立消息历史，复用父的 provider / 模型 / 工作目录 / 中止信号。
           // 定义成闭包而不是类方法，省去把 provider、system、cfg 一路传参。
@@ -745,6 +1128,8 @@ export class AgentRunner {
               shell: cfg.shell,
               signal: run.abort.signal,
               log: (event, data) => this.log.info(event, data),
+              progress: (text) =>
+                this.emit({ type: 'tool_update', sessionId, callId: call.id, name: call.name, text }),
               sessionId,
               callId: call.id,
               // 只允许主循环派生子智能体（allowSpawn 由调用方按场景传）
@@ -807,7 +1192,8 @@ export class AgentRunner {
               input: call.input,
               content: out.content,
               isError: out.isError,
-              meta: out.meta
+              meta: out.meta,
+              structured: out.structured
             }
             this.sessions.append(sessionId, toolMessage)
             this.emit({ type: 'tool_end', sessionId, message: toolMessage })
@@ -846,8 +1232,40 @@ export class AgentRunner {
           })
         }
 
-        // 没有工具调用：若队列里没有新消息，本轮结束
-        if (run.queue.length === 0) break
+        // 没有工具调用：steering 为空时先接 follow-up，再判断自动压缩，最后结束本轮。
+        if (run.queue.length === 0) {
+          const queue = this.followUps.get(sessionId)
+          const next = queue?.shift()
+          if (next) {
+            if (!queue?.length) this.followUps.delete(sessionId)
+            this.emit({ type: 'follow_up_started', sessionId, text: next.text, queuedId: next.id, manual: false })
+            const message: Message = {
+              role: 'user',
+              id: newId('u'),
+              ts: Date.now(),
+              text: next.text,
+              attachments: next.attachments
+            }
+            this.sessions.append(sessionId, message)
+            this.emit({ type: 'message_added', sessionId, message })
+            run.outcomes = []
+            continue
+          }
+          const remainingRatio =
+            budgetWindow && budgetWindow > 0 && lastUsageInput > 0
+              ? (budgetWindow - lastUsageInput) / budgetWindow
+              : 1
+          if (
+            cfg.autoCompact !== false &&
+            !autoCompacted &&
+            remainingRatio <= 0.1 &&
+            budgetWindow &&
+            budgetWindow > 0
+          ) {
+            autoCompacted = await this.autoCompactRun(run, budgetWindow)
+          }
+          if (run.queue.length === 0) break
+        }
       }
     } catch (err) {
       failure = describeFailure(err)
@@ -934,6 +1352,19 @@ export class AgentRunner {
       name: call.name,
       input: call.input,
       content: '已中止：用户中断了本次运行。',
+      isError: true
+    }
+  }
+
+  private truncatedToolResult(call: ToolUseBlock): ToolMessage {
+    return {
+      role: 'tool',
+      id: newId('t'),
+      ts: Date.now(),
+      toolCallId: call.id,
+      name: call.name,
+      input: call.input,
+      content: '本次调用被跳过：模型输出达到长度上限，工具参数可能不完整。请重新发起一次完整调用。',
       isError: true
     }
   }

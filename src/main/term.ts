@@ -197,7 +197,6 @@ class TermHost {
       errTail: Buffer.alloc(0),
       gbkMode: false
     }
-    this.procs.set(sessionId, proc)
 
     // 启动程序字面量分派：Windows 用固定系统 shell 名（pwsh 走 PATH 解析，WindowsApps 别名在
     // PATH 上）；Unix 用用户登录 shell（绝对路径校验后才进入 spawn，杜绝任意字符串）。
@@ -205,7 +204,7 @@ class TermHost {
     if (process.platform !== 'win32') {
       const login = process.env.SHELL || '/bin/bash'
       if (!login.startsWith('/')) throw new Error(`拒绝非绝对路径的登录 shell：${login}`)
-      child = spawn(login, args, { cwd, windowsHide: true, env: shellSpawnEnv() })
+      child = spawn(login, args, { cwd, windowsHide: true, env: shellSpawnEnv(), detached: true })
     } else if (shellKind === 'cmd') {
       child = spawn('cmd.exe', args, { cwd, windowsHide: true, env: shellSpawnEnv() })
     } else if (shellKind === 'bash') {
@@ -217,6 +216,8 @@ class TermHost {
     }
 
     proc.child = child
+    // spawn 同步抛错时不能留下 alive:true 但 child 为空的记录，否则后续 spawn 永远复用坏状态。
+    this.procs.set(sessionId, proc)
 
     child.stdout?.on('data', (d: Buffer) => this.push(sessionId, proc, this.decodeChunk(proc, d, false)))
     child.stderr?.on('data', (d: Buffer) => this.push(sessionId, proc, this.decodeChunk(proc, d, true)))
@@ -275,8 +276,13 @@ class TermHost {
         } else {
           proc.child.kill()
         }
-      } else {
-        proc.child.kill()
+      } else if (proc.child.pid) {
+        // 独立进程组：同时终止 shell 与它启动的开发服务器/watcher。
+        try {
+          process.kill(-proc.child.pid, 'SIGKILL')
+        } catch {
+          proc.child.kill()
+        }
       }
     } catch {
       /* 已退出 */
