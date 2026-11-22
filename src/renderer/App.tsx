@@ -54,6 +54,9 @@ export function App(): JSX.Element {
     return Number.isFinite(saved) && saved >= 220 && saved <= 640 ? saved : null
   })
   const appRef = useRef<HTMLDivElement>(null)
+  /** 拖拽中的实时宽度：apply 直接写 CSS 变量，但运行中会话的消息事件会触发重渲染——
+      渲染若回读 state 会把分割线拉回旧位置（跳回再被鼠标拉走）。ref 始终是最新值。 */
+  const dragLive = useRef<{ sidebar?: number; panel?: number }>({})
 
   /**
    * 拖拽分割线：拖动过程直接改 CSS 变量（零重渲染），松手才落状态与 localStorage。
@@ -75,6 +78,8 @@ export function App(): JSX.Element {
       let last = clamp(startW)
       const apply = (px: number): void => {
         last = px
+        if (cssVar === '--sidebar-w') dragLive.current.sidebar = px
+        else dragLive.current.panel = px
         appRef.current?.style.setProperty(cssVar, `${px}px`)
       }
 
@@ -146,8 +151,11 @@ export function App(): JSX.Element {
       }`}
       style={
         {
-          '--sidebar-w': `${sidebarW}px`,
-          ...(panelW != null ? { '--panel-w': `${panelW}px` } : {})
+          // 拖拽中优先读 ref（实时值）：重渲染回读 state 会把分割线拉回拖拽前的位置
+          '--sidebar-w': `${dragLive.current.sidebar ?? sidebarW}px`,
+          ...(panelW != null || dragLive.current.panel != null
+            ? { '--panel-w': `${dragLive.current.panel ?? panelW}px` }
+            : {})
         } as CSSProperties
       }
     >

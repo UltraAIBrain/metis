@@ -29,7 +29,7 @@ const SHELL_LABELS: Record<TermShellKind, string> = {
   bash: 'bash'
 }
 
-/* ---------------- 终端主题（深色为主，符合终端直觉；localStorage 记忆） ---------------- */
+/* ---------------- 终端主题（默认浅色，与面板底色一致；localStorage 记忆） ---------------- */
 
 interface TermTheme {
   label: string
@@ -54,7 +54,7 @@ const FONT_SIZES: { label: string; px: number }[] = [
 
 function loadThemeId(): string {
   const saved = localStorage.getItem('pi.termTheme')
-  return saved && TERM_THEMES[saved] ? saved : 'dark'
+  return saved && TERM_THEMES[saved] ? saved : 'light'
 }
 
 function loadFontSize(): number {
@@ -69,7 +69,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
   const [shellKind, setShellKind] = useState<TermShellKind>('auto')
   const [themeId, setThemeId] = useState(loadThemeId)
   const [fontPx, setFontPx] = useState(loadFontSize)
-  const theme = TERM_THEMES[themeId] ?? TERM_THEMES.dark
+  const theme = TERM_THEMES[themeId] ?? TERM_THEMES.light
   const bodyRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const kindRef = useRef<TermShellKind>('auto')

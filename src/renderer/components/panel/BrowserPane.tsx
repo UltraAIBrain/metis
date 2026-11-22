@@ -13,6 +13,10 @@ export function normalizeUrl(raw: string): string {
   const t = raw.trim()
   if (!t) return HOME
   if (/^https?:\/\//i.test(t)) return t
+  // localhost:3000 / 127.0.0.1:8080 / [::1]:3000 是编码代理的高频场景，别当搜索词
+  if (/^localhost(:\d+)?(\/\S*)?$/i.test(t)) return `http://${t}`
+  if (/^\[::1\](:\d+)?(\/\S*)?$/i.test(t)) return `http://${t}`
+  if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/\S*)?$/.test(t)) return `http://${t}`
   if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t)) return `https://${t}`
   return `https://www.bing.com/search?q=${encodeURIComponent(t)}`
 }

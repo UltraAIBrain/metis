@@ -3,6 +3,7 @@ import type { PickedFile } from '@shared/types'
 import { isDraftId, store, type SendOutcome } from '../store'
 import { formatSize } from '../util'
 import { SessionDir } from './SessionDir'
+import { SessionTrust } from './SessionTrust'
 import { SessionModelPicker } from './SessionModelPicker'
 import { SessionThinking } from './SessionThinking'
 
@@ -447,6 +448,7 @@ export const Composer = memo(function Composer({
               </svg>
             </button>
             <SessionDir />
+            <SessionTrust />
             <SessionModelPicker />
             <SessionThinking />
           </div>

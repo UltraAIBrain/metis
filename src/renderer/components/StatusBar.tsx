@@ -17,9 +17,9 @@ function totalTokens(messages: { role: string; usage?: { input: number; output: 
   return { input, output }
 }
 
-/** 有服务商价格元数据时才估算；未知价格返回 0，不猜固定单价。 */
+/** 有服务商价格元数据时才估算；未知价格返回 0，不猜固定单价。缓存命中 token 按 0.1x 计价。 */
 function estimateCost(
-  messages: { role: string; model?: string; usage?: { input: number; output: number } }[],
+  messages: { role: string; model?: string; usage?: { input: number; output: number; cachedInput?: number } }[],
   pricing: Map<string, { input: number; output: number }>
 ): number {
   let total = 0
@@ -27,7 +27,9 @@ function estimateCost(
     if (message.role !== 'assistant' || !message.usage || !message.model) continue
     const price = pricing.get(message.model)
     if (!price) continue
-    total += (message.usage.input * price.input + message.usage.output * price.output) / 1_000_000
+    const cached = Math.min(message.usage.cachedInput ?? 0, message.usage.input)
+    const full = message.usage.input - cached
+    total += ((full * price.input + cached * price.input * 0.1 + message.usage.output * price.output) / 1_000_000)
   }
   return total
 }

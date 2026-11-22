@@ -176,7 +176,7 @@ function parseBlocks(src: string): Block[] {
 const SAFE_HREF = /^(https?:\/\/|mailto:)/i
 
 const INLINE =
-  /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<![A-Za-z0-9])_[^_\n]+_(?![A-Za-z0-9]))|(!?\[[^\]\n]*\]\([^)\s]+\))|(<(?:https?:\/\/|mailto:)[^>\s]+>)/g
+  /(`[^`\n]+`)|(\*\*(?:[^*\n]|\*(?!\*))+?\*\*)|(__[^_\n]+__)|(~~[^~\n]+~~)|(\*[^*\n]+\*)|((?<![A-Za-z0-9])_[^_\n]+_(?![A-Za-z0-9]))|(!?\[[^\]\n]*\]\([^)\s]+\))|(<(?:https?:\/\/|mailto:)[^>\s]+>)/g
 
 function toNodes(text: string): ReactNode[] {
   const out: ReactNode[] = []
@@ -196,11 +196,21 @@ function toNodes(text: string): ReactNode[] {
         </code>
       )
     } else if (token.startsWith('**') || token.startsWith('__')) {
-      out.push(<strong key={key++}>{token.slice(2, -2)}</strong>)
+      // 内容递归解析：粗体套斜体（**a *b* c**）与粗体内链接是 LLM 输出的高频格式，
+      // 旧正则 [^*]+ 容不下内嵌单星号，整段退化成裸星号。
+      // 递归会重置共享正则的 lastIndex（g 标志），外层迭代位置必须保存/恢复，
+      // 否则 exec 从头重扫、永远命中同一个 token，渲染进程死循环。
+      const saved = INLINE.lastIndex
+      out.push(<strong key={key++}>{toNodes(token.slice(2, -2))}</strong>)
+      INLINE.lastIndex = saved
     } else if (token.startsWith('~~')) {
-      out.push(<del key={key++}>{token.slice(2, -2)}</del>)
+      const saved = INLINE.lastIndex
+      out.push(<del key={key++}>{toNodes(token.slice(2, -2))}</del>)
+      INLINE.lastIndex = saved
     } else if (token.startsWith('*') || token.startsWith('_')) {
-      out.push(<em key={key++}>{token.slice(1, -1)}</em>)
+      const saved = INLINE.lastIndex
+      out.push(<em key={key++}>{toNodes(token.slice(1, -1))}</em>)
+      INLINE.lastIndex = saved
     } else if (token.startsWith('<')) {
       const url = token.slice(1, -1)
       out.push(
@@ -391,9 +401,34 @@ function BlockView({ block }: { block: Block }): JSX.Element {
   }
 }
 
+/**
+ * 流式分块解析：只缓存最后一个空行边界之前的「已稳定前缀」。
+ * 流式追加只改尾部，前缀不变——命中缓存时 O(n²) 的全文重解析降为 O(尾部)。
+ * 围栏奇偶校验：前缀若停在未闭合代码块内（```计数为奇），回退全文解析，
+ * 否则尾段会把围栏行当成新代码块。单条缓存即可：流式期间只有一条消息在增长，
+ * 历史消息被 React memo 整体跳过。
+ */
+const stableCache = new Map<string, Block[]>()
+
+function parseStreaming(text: string): Block[] {
+  if (text.length < 2_000) return parseBlocks(text)
+  const cut = text.lastIndexOf('\n\n')
+  if (cut < 0) return parseBlocks(text)
+  const prefix = text.slice(0, cut)
+  const fences = prefix.match(/^\s{0,3}```/gm)?.length ?? 0
+  if (fences % 2 !== 0) return parseBlocks(text)
+  let head = stableCache.get(prefix)
+  if (!head) {
+    head = parseBlocks(prefix)
+    stableCache.clear()
+    stableCache.set(prefix, head)
+  }
+  return [...head, ...parseBlocks(text.slice(cut))]
+}
+
 /** memo：流式输出时历史消息的 text 不变，跳过重复的全文解析 */
 export const Markdown = memo(function Markdown({ text }: { text: string }): JSX.Element {
-  const blocks = useMemo(() => parseBlocks(text), [text])
+  const blocks = useMemo(() => parseStreaming(text), [text])
   return (
     <div className="md">
       {blocks.map((b, i) => (

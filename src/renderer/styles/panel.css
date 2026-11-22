@@ -283,6 +283,64 @@
   font-size: 11.5px;
 }
 
+/* 文件预览：源代码 / 文本（等宽、保留空白、横向滚动）与 markdown 渲染 */
+.file-preview {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: 46vh;
+  overflow: auto;
+  tab-size: 4;
+}
+
+.file-md {
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: 46vh;
+  overflow: auto;
+  font-size: 12px;
+}
+
+.file-md .md {
+  font-size: 12px;
+}
+
+/* 预览 / 变更 切换 */
+.pane-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.pane-seg-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.pane-seg-btn + .pane-seg-btn {
+  border-left: 1px solid var(--border);
+}
+
+.pane-seg-btn.active {
+  background: var(--panel);
+  color: var(--text);
+}
+
+
 /* ------------------------------ 产物 ------------------------------ */
 
 .panel-section {
@@ -1101,13 +1159,12 @@
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: 9px;
-  background: #1b1c1f;
-  font-family: Consolas, 'Cascadia Mono', 'Courier New', monospace;
+  /* 背景与文字色由 TerminalPane 的主题内联注入（默认浅色） */
+  font-family: var(--mono);
   font-size: 13.5px;
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-all;
-  color: #e4e4e8;
 }
 
 /* 行内光标：输出末尾直接输入，块状闪烁光标模拟真实终端 */

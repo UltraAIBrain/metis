@@ -3,17 +3,21 @@ import type { PublicConfig, ShellKind } from '@shared/types'
 import { store } from '../store'
 import { useModelDrafts } from './settings/useModelDrafts'
 import { GeneralTab } from './settings/GeneralTab'
+import { McpTab } from './settings/McpTab'
 import { ModelsTab } from './settings/ModelsTab'
 import { PluginsTab } from './settings/PluginsTab'
 import { RuntimeTab, type RuntimeValues } from './settings/RuntimeTab'
 import { SchedulesTab } from './settings/SchedulesTab'
+import { SkillsTab } from './settings/SkillsTab'
 
-type Tab = 'general' | 'models' | 'plugins' | 'runtime' | 'schedules'
+type Tab = 'general' | 'models' | 'mcp' | 'plugins' | 'skills' | 'runtime' | 'schedules'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'general', label: '通用' },
   { id: 'models', label: '模型服务' },
+  { id: 'mcp', label: 'MCP' },
   { id: 'plugins', label: '插件' },
+  { id: 'skills', label: '技能' },
   { id: 'runtime', label: '运行' },
   { id: 'schedules', label: '自动化' }
 ]
@@ -46,7 +50,8 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
     thinking: config.thinking,
     autoCompact: config.autoCompact !== false,
     projectTrust: config.projectTrust ?? 'ask',
-    mcpSampling: config.mcpSampling ?? 'ask'
+    mcpSampling: config.mcpSampling ?? 'ask',
+    sensitiveFiles: config.sensitiveFiles ?? 'block'
   })
 
   const api = useModelDrafts(config)
@@ -132,7 +137,8 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
       thinking: runtime.thinking,
       autoCompact: runtime.autoCompact,
       projectTrust: runtime.projectTrust,
-      mcpSampling: runtime.mcpSampling
+      mcpSampling: runtime.mcpSampling,
+      sensitiveFiles: runtime.sensitiveFiles
     })
     if (!ok) setSaving(false)
   }
@@ -161,14 +167,16 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
           <div className="settings-pane">
             {tab === 'general' && <GeneralTab />}
             {tab === 'models' && <ModelsTab api={api} />}
+            {tab === 'mcp' && <McpTab />}
             {tab === 'plugins' && <PluginsTab />}
+            {tab === 'skills' && <SkillsTab />}
             {tab === 'runtime' && <RuntimeTab values={runtime} onChange={(p) => setRuntime((v) => ({ ...v, ...p }))} />}
             {tab === 'schedules' && <SchedulesTab />}
           </div>
         </div>
 
-        {/* 插件与自动化页的操作即时生效，没有"未保存"状态 */}
-        <div className={`dialog-foot ${tab === 'plugins' || tab === 'schedules' ? 'hidden' : ''}`}>
+        {/* 插件/技能与自动化页的操作即时生效，没有"未保存"状态 */}
+        <div className={`dialog-foot ${tab === 'plugins' || tab === 'skills' || tab === 'schedules' ? 'hidden' : ''}`}>
           <span className="foot-note" role="status">
             {validationError ||
               (!api.model.trim()

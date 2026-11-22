@@ -1,5 +1,4 @@
 import type { McpSamplingPolicy, ProjectTrustPolicy, ShellKind, ThinkingEffort } from '@shared/types'
-import { isDraftId, store, useSlice } from '../../store'
 
 export interface RuntimeValues {
   temperature: string
@@ -9,6 +8,7 @@ export interface RuntimeValues {
   autoCompact: boolean
   projectTrust: ProjectTrustPolicy
   mcpSampling: McpSamplingPolicy
+  sensitiveFiles: 'block' | 'allow'
 }
 
 const LEVELS: { id: ThinkingEffort; label: string; hint: string }[] = [
@@ -24,7 +24,6 @@ export function RuntimeTab({
   values: RuntimeValues
   onChange: (patch: Partial<RuntimeValues>) => void
 }): JSX.Element {
-  const session = useSlice((state) => state.session)
   return (
     <>
       <div className="field">
@@ -120,28 +119,9 @@ export function RuntimeTab({
           ))}
         </div>
         <p className="field-hint">
-          项目级 AGENTS.md、.metis/prompts 和项目技能可能影响模型；CLI 可用 /trust allow|deny 按目录决定。
+          项目级 AGENTS.md、.metis/prompts 和项目技能可能影响模型；单个项目的信任/取消在会话工具条的
+          信任 chip 里操作，CLI 可用 /trust allow|deny 按目录决定。
         </p>
-        {session?.cwd && !isDraftId(session.id) && (
-          <div className="choice-row" style={{ marginTop: 8 }}>
-            <button
-              type="button"
-              className="choice"
-              onClick={() => void store.setProjectTrust(true)}
-            >
-              <span className="choice-label">信任当前项目</span>
-              <span className="choice-hint">{session.cwd}</span>
-            </button>
-            <button
-              type="button"
-              className="choice"
-              onClick={() => void store.setProjectTrust(false)}
-            >
-              <span className="choice-label">取消当前项目信任</span>
-              <span className="choice-hint">下一次运行恢复为未信任</span>
-            </button>
-          </div>
-        )}
       </div>
 
       <div className="field">
@@ -157,6 +137,26 @@ export function RuntimeTab({
               type="button"
               className={`choice ${values.mcpSampling === value ? 'active' : ''}`}
               onClick={() => onChange({ mcpSampling: value })}
+            >
+              <span className="choice-label">{label}</span>
+              <span className="choice-hint">{hint}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="field">
+        <label>敏感文件读取</label>
+        <div className="choice-row">
+          {([
+            ['block', '拒绝', '.env / 密钥 / 凭据类文件不可读（推荐）'],
+            ['allow', '允许', '信任本项目时开放读取，模型可见全部内容']
+          ] as const).map(([value, label, hint]) => (
+            <button
+              key={value}
+              type="button"
+              className={`choice ${values.sensitiveFiles === value ? 'active' : ''}`}
+              onClick={() => onChange({ sensitiveFiles: value })}
             >
               <span className="choice-label">{label}</span>
               <span className="choice-hint">{hint}</span>

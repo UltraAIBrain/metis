@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import type { PublicProfile } from '@shared/types'
-import { profileShortName } from '@shared/providers'
+import { isLocalHost, profileShortName } from '@shared/providers'
 import { modelsOf, sessionModelOf, sessionProfileOf, store, useSlice } from '../store'
 
 /**
@@ -43,7 +43,8 @@ export const SessionModelPicker = memo(function SessionModelPicker(): JSX.Elemen
   }, [open])
 
   const load = async (profile: PublicProfile, silent = false): Promise<void> => {
-    const local = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/i.test(profile.baseUrl)
+    // 复用 shared 的 isLocalHost（带右边界与端口处理）：组件内私有正则会被 localhost.evil.com 绕过
+    const local = isLocalHost(profile.baseUrl)
     if (!profile.hasKey && !local) {
       if (!silent) setError('该提供商还没配置 API Key，可在设置里补上')
       return

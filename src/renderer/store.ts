@@ -134,7 +134,8 @@ const EMPTY_CONFIG: PublicConfig = {
   thinking: 'high',
   autoCompact: true,
   projectTrust: 'ask',
-  mcpSampling: 'ask'
+  mcpSampling: 'ask',
+  sensitiveFiles: 'block'
 }
 
 let noticeSeq = 0
@@ -156,7 +157,8 @@ class Store {
     loading: false,
     modelCache: {},
     plugins: [],
-    panelOpen: localStorage.getItem('pi.panelOpen') !== '0',
+    // 面板按需打开：默认收起，用户手动展开后记忆（'1' = 展开）
+    panelOpen: localStorage.getItem('pi.panelOpen') === '1',
     panelFull: false,
     askQueue: [],
     elicitQueue: []
@@ -240,7 +242,21 @@ class Store {
         runningIds: app.running
       })
       initializing = false
-      for (const event of buffered) this.onEvent(event)
+      // 缓冲期事件可能晚于初始快照落盘：按消息 id 去重，避免同一消息在 UI 出现两份
+      // （快照已含该消息、message_added 又到一次），直到该 run 的 run_end 触发 reload 才自愈
+      const seenIds = new Set(
+        (this.state.session?.messages ?? []).map((m) => (m as { id?: string }).id ?? '')
+      )
+      for (const event of buffered) {
+        if (
+          event.type === 'message_added' &&
+          event.message.id &&
+          seenIds.has(event.message.id)
+        ) {
+          continue
+        }
+        this.onEvent(event)
+      }
       buffered.length = 0
       this.set({ ready: true })
       void this.loadPlugins()
@@ -303,12 +319,14 @@ class Store {
 
   private openProjectDraft(project: ProjectInfo): void {
     this.navigationSeq++
+    this.draftSendSessionId = null
     this.set({ session: draftSession(project.cwd, project.id), loading: false })
   }
 
   /** 无目录的临时草稿；旧数据/未归档会话仍可用。 */
   newSession(): void {
     this.navigationSeq++
+    this.draftSendSessionId = null
     this.set({ session: draftSession(), loading: false })
   }
 
@@ -413,6 +431,9 @@ class Store {
   async selectSession(id: string): Promise<void> {
     if (id === this.currentId) return
     const request = ++this.navigationSeq
+    // 手动切换即放弃"草稿发送在途"的标记：陈旧 id 会让 Composer 把目标会话
+    // 误判成草稿落盘的延续，导致发送态卡死与跨会话草稿污染。
+    this.draftSendSessionId = null
     this.set({ loading: true })
     try {
       const view = await window.pi.loadSession(id)
@@ -536,6 +557,18 @@ class Store {
     }
   }
 
+  /** 等待某个 MCP server 的 OAuth 授权会话完成（显式用户动作），成功后刷新状态 */
+  async authorizeMcp(name: string): Promise<boolean> {
+    const id = this.currentId
+    if (!id || isDraftId(id)) return false
+    try {
+      return await window.pi.authorizeMcp(id, name)
+    } catch (err) {
+      this.notify('error', `MCP 授权失败：${cleanIpcError(err)}`)
+      return false
+    }
+  }
+
   async setProjectTrust(trusted: boolean): Promise<void> {
     const id = this.currentId
     if (!id || isDraftId(id)) return
@@ -544,6 +577,22 @@ class Store {
       this.notify('info', trusted ? '已信任当前项目，下一次运行加载 AGENTS.md / .metis 资源。' : '已取消当前项目信任。')
     } catch (err) {
       this.notify('error', `项目信任设置失败：${cleanIpcError(err)}`)
+    }
+  }
+
+  /** 查询当前项目的信任状态（explicit 决定 + 全局策略下的生效值）。 */
+  async trustState(
+    id: string
+  ): Promise<{ hasDir: false } | { hasDir: true; cwd: string; explicit: boolean | undefined; effective: boolean }> {
+    return window.pi.projectTrustState(id)
+  }
+
+  /** 清除项目的显式信任决定：回落全局策略（设置 → 运行）。 */
+  async clearProjectTrust(id: string): Promise<void> {
+    try {
+      await window.pi.clearProjectTrust(id)
+    } catch (err) {
+      this.notify('error', `清除项目信任失败：${cleanIpcError(err)}`)
     }
   }
 
@@ -694,13 +743,22 @@ class Store {
         }
       }
       // chat:send 失败时消息可能已经落盘，不能在这里删除附件，否则会留下悬空引用。
-      await window.pi.send(session.id, trimmed, attachments, mode)
+      // clientId 幂等：同一次用户动作的 IPC 重发不会造成重复消息
+      const outcome = await window.pi.send(session.id, trimmed, attachments, mode, {
+        clientId: `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+      })
+      if (outcome.type === 'declined') {
+        this.notify('warn', '消息未提交：会话状态已变化（当前任务已不是发送时的那个），请重试')
+        return { ok: false, sessionId: session.id }
+      }
       return { ok: true, sessionId: session.id }
     } catch (err) {
       this.notify('error', `${isDraftId(session.id) ? '创建会话' : '发送'}失败：${(err as Error).message}`)
       return { ok: false, sessionId: session.id }
     } finally {
       locks.forEach((id) => this.sendingIds.delete(id))
+      // 发送已结束（成功或失败），"草稿落盘的会话"标记使命完成；留着只会造成陈旧匹配
+      this.draftSendSessionId = null
       // 标题由首条消息生成，落盘后再刷新列表，侧栏才不会停在"新会话"
       if (createdFromDraft) {
         try {

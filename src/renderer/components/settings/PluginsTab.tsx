@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { store, useSlice } from '../../store'
 
 const SAMPLE = `// plugin.json
@@ -23,22 +23,9 @@ module.exports = {
 
 export function PluginsTab(): JSX.Element {
   const plugins = useSlice((s) => s.plugins)
-  const session = useSlice((s) => s.session)
   const [repoUrl, setRepoUrl] = useState('')
   const [installing, setInstalling] = useState(false)
   const [installError, setInstallError] = useState<string | null>(null)
-  const [mcp, setMcp] = useState<import('@shared/types').McpServerStatus[]>([])
-  const [mcpBusy, setMcpBusy] = useState(false)
-
-  useEffect(() => {
-    void store.mcpStatus().then(setMcp)
-  }, [session?.id, session?.cwd])
-
-  const reloadMcp = async (): Promise<void> => {
-    setMcpBusy(true)
-    setMcp(await store.mcpStatus(true))
-    setMcpBusy(false)
-  }
 
   const installFromGitHub = async (): Promise<void> => {
     const url = repoUrl.trim()
@@ -102,52 +89,6 @@ export function PluginsTab(): JSX.Element {
           </button>
           <button className="link-btn" type="button" onClick={() => void store.openPluginsDir()}>
             打开插件目录
-          </button>
-        </div>
-      </div>
-
-      <div className="field">
-        <label>MCP Servers</label>
-        {mcp.length ? (
-          <div className="plugin-list">
-            {mcp.map((server) => (
-              <div className={`plugin-item ${server.error ? 'off' : ''}`} key={server.name}>
-                <div className="plugin-head">
-                  <span className="plugin-name">{server.name}</span>
-                  <span className="plugin-ver">
-                    {server.error
-                      ? '连接失败'
-                      : `${server.transport.toUpperCase()} · ${server.tools.length} 工具${
-                          server.resources ? ` · ${server.resources} 资源` : ''
-                        }${server.prompts ? ` · ${server.prompts} 提示词` : ''}`}
-                  </span>
-                </div>
-                {server.tools.length > 0 && (
-                  <div className="plugin-tools">
-                    {server.tools.map((tool) => (
-                      <code key={tool}>{tool}</code>
-                    ))}
-                  </div>
-                )}
-                {server.error && <div className="plugin-error">{server.error}</div>}
-                {server.authUrl && (
-                  <div className="plugin-error">
-                    <a href={server.authUrl} target="_blank" rel="noreferrer">
-                      打开 OAuth 授权页面
-                    </a>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        ) : (
-          <p className="field-hint">
-            还没有 MCP server。用户级配置：<code>~/.metis/mcp.json</code>；项目级：<code>.metis/mcp.json</code>（需信任项目）。
-          </p>
-        )}
-        <div className="plugin-actions">
-          <button className="link-btn" type="button" disabled={mcpBusy} onClick={() => void reloadMcp()}>
-            {mcpBusy ? '正在重连…' : '重新加载 MCP'}
           </button>
         </div>
       </div>

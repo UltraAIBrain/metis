@@ -37,6 +37,44 @@
   color: var(--muted);
 }
 
+/* 技能编辑器（设置 → 技能）：头部行、标签与等宽正文，样式与其它设置页同源 */
+.skills-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.skills-editor-label {
+  display: block;
+  margin: 12px 0 5px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.skills-editor-body {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+}
+
+.skills-editor-body:focus {
+  border-color: var(--border-strong);
+}
+
+.skills-creating {
+  margin-top: 12px;
+}
+
 .plugin-desc {
   margin-top: 3px;
   font-size: 11.5px;

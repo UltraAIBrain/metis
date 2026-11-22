@@ -4,13 +4,35 @@ import { store } from '../../store'
 import { baseName } from '../../util'
 import { RowIcon } from '../../file-icons'
 import { DiffView } from '../DiffView'
+import { Markdown } from '../Markdown'
 
 /**
- * 面板内嵌工作空间：目录树懒加载（每层一个 IPC），点文件看对 HEAD 的 diff，
- * 也可以用系统程序打开。树状态在组件内；会话切换时重置回根目录。
+ * 面板内嵌工作空间：目录树懒加载（每层一个 IPC），点文件打开内容预览
+ * （markdown 渲染 / 源码文本 / 文档与图片引导系统打开），也可切换看对 HEAD 的 diff。
+ * 树状态在组件内；会话切换时重置回根目录。
  */
 
 type Entries = DirEntry[] | 'loading' | 'error'
+
+type PreviewKind = 'md' | 'text' | 'image' | 'doc'
+
+const MD_RE = /\.(md|markdown)$/i
+const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|ico)$/i
+const DOC_RE = /\.(pdf|docx?|xlsx?|pptx?|zip|7z|rar|gz|exe|dll|woff2?|ttf|otf|mp4|mp3|wav|avi|mov)$/i
+
+function previewKind(rel: string): PreviewKind {
+  if (MD_RE.test(rel)) return 'md'
+  if (IMAGE_RE.test(rel)) return 'image'
+  if (DOC_RE.test(rel)) return 'doc'
+  return 'text'
+}
+
+const KIND_LABEL: Record<PreviewKind, string> = {
+  md: 'Markdown 文档',
+  text: '文本 / 源代码',
+  image: '图片',
+  doc: '文档（应用内不解析）'
+}
 
 function formatSize(n: number): string {
   if (n < 1024) return `${n} B`
@@ -25,6 +47,8 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
   const [dirs, setDirs] = useState<Record<string, Entries>>({ '': 'loading' })
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['']))
   const [selected, setSelected] = useState<string | null>(null)
+  const [view, setView] = useState<'preview' | 'diff'>('preview')
+  const [preview, setPreview] = useState<{ loading: boolean; text: string | null; tooLarge: boolean } | null>(null)
   const [diff, setDiff] = useState<{ text: string; loading: boolean }>({ text: '', loading: false })
   const reqRef = useRef(0)
   const diffRequest = useRef(0)
@@ -37,6 +61,8 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
     setDirs({ '': 'loading' })
     setExpanded(new Set(['']))
     setSelected(null)
+    setPreview(null)
+    setView('preview')
     setDiff({ text: '', loading: false })
     let cancelled = false
     store
@@ -64,7 +90,8 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
       else next.add(rel)
       return next
     })
-    if (dirs[rel]) return
+    // 'error' 状态不缓存拦截：一次 IPC 失败不能让该目录永远无法重试
+    if (dirs[rel] && dirs[rel] !== 'error') return
     const request = reqRef.current
     setDirs((d) => ({ ...d, [rel]: 'loading' }))
     store
@@ -81,22 +108,53 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
   }
 
   const selectFile = async (rel: string): Promise<void> => {
-    const request = ++diffRequest.current
     if (selected === rel) {
+      // 再点一次收起
       setSelected(null)
+      setPreview(null)
       setDiff({ text: '', loading: false })
       return
     }
     setSelected(rel)
+    // 仅首次展开默认「预览」；在文件间切换时保留用户所在的页签（否则 diff 视图会被顶回）
+    if (selected === null) setView('preview')
+    const kind = previewKind(rel)
+
+    // 预览：markdown / 文本读内容；图片与文档类不解析，引导系统打开
+    if (kind === 'md' || kind === 'text') {
+      setPreview({ loading: true, text: null, tooLarge: false })
+    } else {
+      setPreview({ loading: false, text: null, tooLarge: false })
+    }
+
+    // diff 仍然并行拉取（切到「变更」页签时无需再等）
+    const request = ++diffRequest.current
     setDiff({ text: '', loading: true })
+    store
+      .fetchDiff(sessionId, rel)
+      .then((text) => {
+        if (request !== diffRequest.current || sessionRef.current !== sessionId) return
+        setDiff({ text, loading: false })
+      })
+      .catch(() => {
+        if (request !== diffRequest.current || sessionRef.current !== sessionId) return
+        setDiff({ text: '', loading: false })
+      })
+
+    if (kind !== 'md' && kind !== 'text') return
     try {
-      const text = await store.fetchDiff(sessionId, rel)
+      const file = await store.readFile(sessionId, rel)
       if (request !== diffRequest.current || sessionRef.current !== sessionId) return
-      setDiff({ text, loading: false })
+      if (!file) {
+        // fsRead 对超过 256KB 或含 NUL（二进制）的文件返回 null
+        setPreview({ loading: false, text: null, tooLarge: true })
+        return
+      }
+      setPreview({ loading: false, text: file.text, tooLarge: false })
     } catch {
       if (request !== diffRequest.current || sessionRef.current !== sessionId) return
-      setDiff({ text: '', loading: false })
-      store.notify('error', '读取差异失败')
+      setPreview({ loading: false, text: null, tooLarge: false })
+      store.notify('error', '读取文件失败')
     }
   }
 
@@ -170,6 +228,22 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
             <span className="panel-file-name" title={selected}>
               {selected}
             </span>
+            <div className="pane-seg" role="tablist">
+              <button
+                className={`pane-seg-btn ${view === 'preview' ? 'active' : ''}`}
+                type="button"
+                onClick={() => setView('preview')}
+              >
+                预览
+              </button>
+              <button
+                className={`pane-seg-btn ${view === 'diff' ? 'active' : ''}`}
+                type="button"
+                onClick={() => setView('diff')}
+              >
+                变更
+              </button>
+            </div>
             <button className="pane-btn" type="button" onClick={() => void store.openWorkspaceFile(sessionId, selected)}>
               系统打开
             </button>
@@ -177,15 +251,38 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
               收起
             </button>
           </div>
-          <div className="panel-diff">
-            {diff.loading ? (
-              <div className="panel-empty">读取差异…</div>
-            ) : diff.text ? (
-              <DiffView diff={diff.text} />
-            ) : (
-              <div className="panel-empty">对 HEAD 无差异（可能是未跟踪的新文件）</div>
-            )}
-          </div>
+          {view === 'diff' ? (
+            <div className="panel-diff">
+              {diff.loading ? (
+                <div className="panel-empty">读取差异…</div>
+              ) : diff.text ? (
+                <DiffView diff={diff.text} />
+              ) : (
+                <div className="panel-empty">对 HEAD 无差异（可能是未跟踪的新文件）</div>
+              )}
+            </div>
+          ) : (
+            <div className="panel-diff file-preview-box">
+              {preview?.loading ? (
+                <div className="panel-empty">读取文件…</div>
+              ) : preview?.text != null ? (
+                MD_RE.test(selected) ? (
+                  <div className="file-md">
+                    <Markdown text={preview.text} />
+                  </div>
+                ) : (
+                  <pre className="file-preview">{preview.text}</pre>
+                )
+              ) : (
+                <div className="panel-empty">
+                  {preview?.tooLarge
+                    ? '文件超过 256 KB 或含二进制内容，应用内不预览；'
+                    : `这是 ${KIND_LABEL[previewKind(selected)]}，`}
+                  用「系统打开」查看。
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
     </div>

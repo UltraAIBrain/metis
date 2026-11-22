@@ -47,6 +47,9 @@ export const MessageItem = memo(function MessageItem({
   onRetry
 }: Props): JSX.Element {
   const [copied, setCopied] = useState(false)
+  // 标签的行内编辑器：Electron 渲染层不支持 window.prompt（直接抛异常），
+  // 之前用它实现的标签功能在应用里实际是坏的——换成行内输入 + Enter 保存
+  const [labelEditing, setLabelEditing] = useState(false)
   if (message.role === 'user') {
     return (
       <div className="msg msg-user">
@@ -120,17 +123,34 @@ export const MessageItem = memo(function MessageItem({
             </span>
           )}
           {label && <span className="tag msg-label"># {label}</span>}
-          <button
-            className="ghost-btn"
-            type="button"
-            onClick={() => {
-              const next = window.prompt('标签名称（留空清除）', label ?? '')
-              if (next !== null) onLabel(message.id, next.trim() || undefined)
-            }}
-            title="给这条消息加书签"
-          >
-            标签
-          </button>
+          {labelEditing ? (
+            <span className="msg-label-editor">
+              <input
+                type="text"
+                defaultValue={label ?? ''}
+                autoFocus
+                placeholder="标签名（留空清除）"
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    onLabel(message.id, e.currentTarget.value.trim() || undefined)
+                    setLabelEditing(false)
+                  } else if (e.key === 'Escape') {
+                    setLabelEditing(false)
+                  }
+                }}
+                onBlur={() => setLabelEditing(false)}
+              />
+            </span>
+          ) : (
+            <button
+              className="ghost-btn"
+              type="button"
+              onClick={() => setLabelEditing(true)}
+              title="给这条消息加书签（Enter 保存，Esc 取消）"
+            >
+              标签
+            </button>
+          )}
           {canFork && (
             <button className="ghost-btn" type="button" onClick={() => onFork(message.id)} title="从这条消息分叉出新分支">
               分叉

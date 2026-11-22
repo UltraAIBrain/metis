@@ -332,6 +332,78 @@
   color: var(--muted);
 }
 
+/* 项目信任 chip：与目录 chip 同形，颜色表达信任状态 */
+.trust-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.trust-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.trust-chip:hover {
+  background: var(--panel-soft);
+  border-color: var(--border-strong);
+}
+
+.trust-chip.on {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, var(--border));
+}
+
+.trust-chip.off {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 30%, var(--border));
+}
+
+.trust-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 230px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  z-index: 30;
+}
+
+.trust-menu button {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.trust-menu button:hover {
+  background: var(--panel-soft);
+}
+
+.trust-menu-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .composer-box .model-chip:hover,
 .composer-box .dir-chip:hover:not(.locked) {
   background: var(--panel-soft);
@@ -399,12 +471,12 @@ kbd {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #22c55e;
+  background: var(--ok);
   flex: none;
 }
 
 .status-dot.busy {
-  background: #f59e0b;
+  background: var(--warn);
   animation: pulse 1.4s ease-in-out infinite;
 }
 

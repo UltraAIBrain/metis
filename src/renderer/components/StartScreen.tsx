@@ -28,6 +28,8 @@ export function StartScreen(): JSX.Element {
     const q = raw.trim()
     if (debounceRef.current) clearTimeout(debounceRef.current)
     if (!q) {
+      // 递增请求序号：在途搜索回来后不再把旧结果覆盖到已清空的输入框上
+      seq.current++
       setHits(null)
       setSearching(false)
       return

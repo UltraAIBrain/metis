@@ -498,7 +498,7 @@
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--panel-soft);
-  color: var(--warn, #b8860b);
+  color: var(--warn);
   font-size: 10.5px;
   font-style: normal;
 }
@@ -530,7 +530,7 @@
 .elicit-error {
   margin: 8px 0 0;
   font-size: 12px;
-  color: var(--danger, #d24242);
+  color: var(--err);
 }
 
 .elicit-actions {

@@ -271,8 +271,13 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
   useEffect(() => {
     changesRequest.current++
     diffRequest.current++
-    // 切会话回到「新标签页」；变更视图是会话级数据，一并退回
-    setTabs((prev) => prev.map((t) => (t.id === activeId || t.view === 'changes' ? { ...t, view: 'menu' } : t)))
+    // 切会话：会话级视图（变更/目录/轨迹/终端）退回「新标签页」；
+    // 浏览器页与会话无关，保留激活态——否则 <webview> 被卸载，页面状态丢失。
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.view === 'changes' || (t.id === activeId && t.view !== 'browser') ? { ...t, view: 'menu' } : t
+      )
+    )
     setChanges(null)
     setChangesLoading(false)
     setExpanded(null)
