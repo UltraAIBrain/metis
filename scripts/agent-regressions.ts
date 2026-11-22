@@ -276,13 +276,14 @@ export async function runAgentRegressions(): Promise<void> {
       assert.ok(alpha && beta)
 
       // 先回答后投递的任务；第一个任务仍等待时，父运行不能提前结束。
-      assert.equal(answerAsk(beta.callId, 1, 'B'), true)
+      // （真实 UI：选择选项时 text 为空，"其他" 才带自由文本）
+      assert.equal(answerAsk(beta.callId, 1, ''), true)
       await waitUntil(() => childRequests.get('ask-child-beta')?.length === 2, 'beta 获取自己的回答并继续')
       assert.ok(runner.isRunning(sid))
       assert.equal(parentRequests, 1)
       assert.equal(childRequests.get('ask-child-alpha')?.length, 1)
       assert.deepEqual(closed, [{ sessionId: sid, callId: beta.callId }])
-      assert.equal(answerAsk(alpha.callId, 0, 'A'), true)
+      assert.equal(answerAsk(alpha.callId, 0, ''), true)
       await waitUntil(() => !runner.isRunning(sid), '两个提问回答后父任务完成')
       assertDone(sid)
       assert.equal(parentRequests, 2)

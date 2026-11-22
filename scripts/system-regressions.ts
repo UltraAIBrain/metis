@@ -38,7 +38,8 @@ export function runSystemRegressions(): void {
     const calls: { file: string; args: string[]; options: { cwd: string; windowsHide: boolean; env: Record<string, string> } }[] = []
     const child = Object.assign(new EventEmitter(), {
       stdout: new EventEmitter(), stderr: new EventEmitter(),
-      stdin: { write: () => true }, kill: () => true
+      // 真实 stdin 是一个 Socket（EventEmitter）：term.ts 会在上面挂 error 监听
+      stdin: Object.assign(new EventEmitter(), { write: () => true }), kill: () => true
     })
     const { termHost } = loadModule<{ termHost: { spawn: (id: string, cwd: string, kind: TermShellKind) => string } }>('term.ts', {
       'node:child_process': { spawn: (file: string, args: string[], options: typeof calls[number]['options']) => {

@@ -12,7 +12,7 @@ Metis 是一个极简编码代理的桌面客户端：可双击启动、看得�
 | 职责 | 说明 |
 | --- | --- |
 | 代理循环 | 调模型 → 执行工具 → 回填结果 → 继续，直到模型不再调用工具（或你按 Esc 中止） |
-| 工具执行 | `read` / `write` / `edit` / `bash` / `task` / `ask` / `memory` / `skills` / `repomind` / `fetch` 十个内置工具 + 插件工具，结果结构化回传 |
+| 工具执行 | `read` / `write` / `edit` / `bash` / `task` / `ask` / `memory` / `skills` / `repomind` / `fetch` / `schedule` 十一个内置工具 + 插件工具，结果结构化回传 |
 | 会话持久化 | 每会话一个 JSONL 追加文件，消息带 `parentId`，构成可回溯的**树** |
 | 上下文构造 | 把树上的当前路径还原成 provider 需要的消息序列（OpenAI / Anthropic 两套协议） |
 | 打断与插话 | 运行中可停止；追加消息可选**插话**（下一步注入）或**排队跟进**（任务结束后再提交，随时取回编辑） |
@@ -27,7 +27,8 @@ Metis 是一个极简编码代理的桌面客户端：可双击启动、看得�
 | 模型发现 | 按协议调用服务商的 `/models` 接口读取可用模型名，失败时退回手动输入 |
 | 状态与日志 | 流式文本、工具状态与进度、token 用量与会话成本估算（来自服务商 `pricing` 元数据）、`JSONL` 日志（按天轮转，保留 7 天） |
 
-**边界很明确**：不做内置 todo。MCP 由**自研宿主**接入（不引 SDK）：外部工具命名空间化为
+**边界很明确**：不做内置 todo。内置工具刻意保持少而正交；**当内置工具不够用时，正道是接 MCP server
+（自研宿主，不引 SDK），而不是往内核加第 12 个工具**——外部工具命名空间化为
 `mcp__server__tool`，sampling 与 elicitation 反向请求按用户策略把关，项目级配置有信任门控。
 子智能体（`task`）与计划型子任务（`plan` 类型）
 是当前仅有的"多代理"能力：子任务一次性派生、独立历史、汇报后即结束，不可再嵌套。
@@ -114,7 +115,7 @@ metis/
     │       ├── budget-guard.ts  # 上下文预算提醒（对齐 Codex RolloutBudget）
     │       ├── diff.ts          # 行级 diff（给 edit 用）
     │       ├── errors.ts        # 错误分类与用户提示
-    │       ├── tools/           # 10 个内置工具 + 路径守卫
+    │       ├── tools/           # 11 个内置工具 + 路径守卫
     │       │   ├── index.ts     # 规格表 / 执行 / 按子智能体类型裁剪
     │       │   ├── util.ts      # resolveInside 路径守卫 + 参数校验
     │       │   ├── read.ts  write.ts  edit.ts  bash.ts  task.ts
@@ -340,6 +341,9 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
   （frontmatter 一行描述 + markdown 正文），system prompt 只注入**一行索引**、正文按需 `read`——
   技能多了也不烧 token。规则 11：开工前查索引，有匹配就先读再照做；做完发现技能不对就改进它。
   纯文本过程说明，不是可执行代码。
+  **设置 → 技能** 提供同一批文件的可视化管理：列表（描述 / 字数 / 更新日期）、
+  新建并编辑、全文编辑（描述 + 正文，12,000 字符上限）、删除（两步确认）——
+  模型写的你能改，你写的模型也能用（格式与 agent 工具完全兼容）。
 
 - **人格文件 SOUL.md**：`~/.metis/SOUL.md` 存在即注入 system prompt（口吻、称呼、回复风格）；
   设置 → 通用 →「编辑人格文件」创建并打开（首次给注释模板）。留空/删除即恢复默认风格。
@@ -354,6 +358,9 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 - **定时任务**（设置 → 自动化）：cron（本地时区 5 段，支持 `*/n`、区间、列表，dom/dow 同时受限按 OR）
   到点把一条 prompt 注入指定会话——任务在跑就是排队插话，空闲则立即开跑。
   存 `schedules.json`，30s 粒度轮询 + 分钟去重；会话被删则任务自动停用。操作即时生效。
+  **会话内也可直接对话管理**（`schedule` 工具）："每天早上9点检查邮件"这类请求模型会直接创建
+  （list / create / update / delete，含启停）；任务绑定当前会话，update/delete 只对本会话的任务生效，
+  跨会话管理走设置页。
 - **跨会话检索**：起始页搜索框扫最近 50 个会话的消息全文（复用记忆分词，命中至少一半查询词），
   按相关度排序、单会话最多出 4 条，点结果直接进入会话。
 - **内联图表（```chart 围栏）**：助手回复里的 ```chart 代码块（JSON：type bar/line + labels + values）
@@ -439,8 +446,11 @@ module.exports = {
   `always` 直接放行，`never` 拒绝；
 - **elicitation（server 向你讨表单）**：桌面端弹一次性表单（必填校验、可整体拒绝），
   终端版逐字段顺序填写（enum 给编号选择，输入「取消」整体拒绝）；9 分钟无响应自动作废；
-- **OAuth**：HTTP server 的 token 用 safeStorage 加密存 `mcp-tokens.json`；
-- 设置 → 插件 底部有 **MCP Servers** 区块：每个 server 的传输 / 工具数 / 工具名列表 / 连接错误 /
+- **OAuth**：HTTP server 的 token 用 safeStorage 加密存 `mcp-tokens.json`（含 tokenEndpoint，过期自动刷新）；
+  **授权是显式用户动作，不在请求路径里**：401 时建立非阻塞授权会话（run 继续跑），
+  设置 → MCP 页签展示授权链接 + 「我已完成授权」按钮；
+- **反向请求按连接归属会话**：sampling / elicitation 投递给发起连接的会话，多会话并行不再串台；
+- **设置 → MCP** 独立页签（与插件分离）：每个 server 的传输 / 工具数 / 工具名列表 / 连接错误 /
   授权链接，可整体重载；单个 server 失败只降级它自己，不影响主流程。
 
 ### 7.5 项目信任与提示模板
@@ -502,7 +512,7 @@ module.exports = {
 **链接点击开新选项卡**——target=_blank 与 window.open 会新建一个独立浏览器标签（各自 webview 与地址栏，
 标签芯片显示站点名），非 http(s) 一律拒绝）；**查看工作空间** = 面板内目录树（懒加载逐层展开、显示文件大小，点文件看对 HEAD 的 diff 或用系统程序打开）；**查看变更** = git 变更列表与差异；**查看轨迹** = 按回合检查运行轨迹（工具参数 / 结果 / 耗时 / 成败逐层展开，带刷新）；**打开终端** = 面板内嵌终端（会话级持久 shell，保留 cd 状态与历史；**点击终端区域直接输入**——
 输出末尾行内块状光标 + 闪烁动画，↑↓ 回溯输入历史，Ctrl+C 清行，支持 IME 与粘贴；
-**5 套配色主题**（深色默认 / 纯黑 / 深蓝 / Solarized / 浅色）与三档字号，圆角终端卡片，偏好记忆；全屏交互程序不支持；
+**5 套配色主题**（浅色默认 / 纯黑 / 深蓝 / Solarized / 深色）与三档字号，圆角终端卡片，偏好记忆；全屏交互程序不支持；
 终端全链路 UTF-8（严格解码失败自动回退 GBK、解不出的字符丢弃），工具栏可切换 PowerShell 7 / 5.1 / cmd / bash，「自动」= 系统默认，
 Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsApps 执行别名），启动带版本横幅，
 父进程的 PSModulePath 不会传入 shell（防模块解析错乱）），另有会话产物列表（write/edit 产出过的文件，点击用系统程序打开） |
@@ -519,14 +529,25 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 - **bash 不在路径守卫之内**：`bash` 在工作目录里起进程，但命令本身可以 `cd` 或用绝对路径读到目录外的东西
   ——这是"能跑构建 / 测试 / git"的前提，不是遗漏。越界拦截只对 `read` / `write` / `edit` 与面板操作生效；
   bash 侧只做凭据过滤（见下一条）。要限制代理的活动范围，就把项目指向只读或隔离的仓库。
-- **凭据隔离**：bash 子进程的环境变量会剔除名字带 KEY / TOKEN / SECRET / PASSWORD / CREDENTIAL 的条目，
-  避免模型用 `env` 之类命令直接读走 API Key。
+- **命令前置筛查**（判定与强制分离，对齐 Codex execpolicy）：执行前做保守拆解
+  （含重定向/命令替换的整条视为不可拆）+ 包装器解包（sudo/env，深度 8）+ 危险启发式
+  （`rm -rf` / `git push --force` / `git reset --hard` / 格式化 / `reg add` / 管道进解释器等）——
+  命中即弹 ask 卡片由你放行，「允许并记住」把**非解释器首 token** 记进项目 `.metis/allowlist.json`
+  （`bash -c` / `sudo` / `rm` / `python -c` 等红线永不入列）。判定层被打穿最多多一次确认，不是一次事故。
+- **敏感文件 deny-read**：`read` 默认拒绝 `.env*` / `*.pem` / `id_rsa*` / `*credential*` 类文件
+  （deny-read 是唯一不能通过升级获得的东西）；设置 → 运行 可调。
+- **凭据隔离**：bash 子进程**与 MCP stdio 子进程**的环境变量都会剔除名字带 KEY / TOKEN / SECRET /
+  PASSWORD / CREDENTIAL 的条目，避免模型用 `env` 之类命令直接读走 API Key。
+- **fetch 只面向公网**：DNS 解析后拒绝私网 / 回环 / 链路本地 / 云 metadata（169.254.169.254），
+  DNS 失败按拒绝处理（fail-closed）；重定向手动跟随、每一跳复检。
 - **提示注入边界**：AGENTS.md、全局记忆与插件说明注入 system prompt 时会声明它们是"本地数据"，
   与 `Rules` 冲突时以 `Rules` 为准。
 - **中断一致性**：任何中断都会为已发出的 `tool_use` 补一条 `tool_result`，避免会话结构损坏导致后续请求 400。
 - **重试策略**（对齐 Codex / Claude Code）：连接阶段失败退避 **0.5 / 1 / 2 / 4 / 8 秒**（±20% 抖动，
-  总预算 25s）；限流与 5xx 起步更缓并**尊重 `Retry-After`**（秒数与 HTTP 日期都认，封顶 60s，总预算 60s）；
-  **已经推过 token 就不再重试**（否则出现重复文本/重影思考），401/403/400 与 TLS 证书错误立刻失败。
+  总预算 25s）；限流与 5xx 起步更缓并**尊重 `Retry-After`**（秒数与 HTTP 日期都认，封顶 60s，保底 500ms，
+  总预算 60s）；**已经推过 token 就不再重试**（否则出现重复文本/重影思考），401/403/400 与 TLS 证书错误
+  立刻失败，408 视为可重试的服务端错误；SSE body 中段的 socket 断开也走统一分类与重试
+  （裸 `TypeError: terminated` 不再不可读）。兼容网关不认识的参数按**报错字段名**精确剔除重试。
   每次重试都发一条「连接失败，1.0 秒后重试（1/5）」——静默重试和卡死在观感上没有区别。
 - **网络错误可诊断**：undici 只抛 `TypeError: fetch failed`，真正原因挂在 `cause` 上
   （Node 20+ 的 autoSelectFamily 还会把多地址失败包成 `AggregateError.errors`）。这里把整条 cause 链摊平，
@@ -548,12 +569,17 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   绝不因为一个可选参数把请求打死；其它 400（真实参数错误）原样透传，不盲目删参数。
 - **原子写与跨进程文件锁**：所有 JSON 落盘走 `tmp + fsync + rename`（临时名带 pid，桌面端与 CLI
   共用数据目录时不会互相覆盖临时文件）；会话 meta / JSONL 追加、记忆与项目记录的读改写都包在
-  **mkdir 文件锁**里（跨进程互斥、`Atomics.wait` 自旋等待、过期锁自动回收）。
-  JSONL 追加后 meta 写失败会 `truncate` 回滚，不留半截状态；损坏的记忆图谱 / 项目文件**拒绝用默认值覆盖**，
-  宁可报错也不静默清空。
+  **mkdir 文件锁**里（跨进程互斥、`Atomics.wait` 自旋等待、过期锁回收带双重确认）。
+  JSONL 条目带**单调序号 `ord`**（旧格式行读取按行号补齐——fork 按引用、增量恢复的地基），
+  追加前**自愈半行**（崩溃留下的无换行尾行不会吞掉新条目）；meta 写失败 `truncate` 回滚，
+  损坏的记忆图谱 / 项目文件**拒绝用默认值覆盖**，宁可报错也不静默清空。
 - **IPC 与 Webview 加固**：所有 IPC handler 只接受主窗口的主 frame（校验 dev origin / `file://` 协议），
   远程 iframe 拿不到特权 API；`will-attach-webview` 强制去 preload、关 nodeIntegration、开沙箱、只放行 http(s)；
-  设备 / 隐私权限默认全拒。
+  设备 / 隐私权限默认全拒。可变 IPC 通道按 **serialization scope** 串行
+  （会话级：chat/分支/重试/压缩；全局级：配置/项目/MCP——对齐 Codex app-server 的声明式并发）。
+- **发送协议契约**（对齐 Codex StartOrSteer）：发送返回 `started / steered / followUpQueued / declined`
+  四型——**declined 既不落盘也不入队**；`expectedRunId` 乐观并发（run 已换代时拒绝，不注入调用方
+  没见过的上下文），`clientId` 幂等（重发不产生重复消息）。
 - **截断的工具调用不执行**：输出因长度截断（`finish_reason=length`）时，未写完的 tool_use 参数一律不执行，
   而是为每个调用补一条可重发的错误结果，模型下一步自行重发——半截参数被执行比报错危险得多。
 - **OAuth 竞态**：回调先验 `state` 再处理 error / code（跨站伪造的 error 不能中止有效登录）；
@@ -649,6 +675,18 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 42. MCP：stdio 工具（initialize / tools 列表 / tools/call、`mcp__server__tool` 命名空间、坏配置报 error）、
     streamable HTTP（resources / prompts / OAuth）、旧版 HTTP+SSE 传输、elicitation 表单桥
     （schema 解析 enum / required、统一回填、decline 拒绝、结束后不可重复回填）。
+45. MCP 失败路径与非阻塞授权（smoke `[45]`）：stdio ENOENT 记为错误、401 建立授权会话后 reload 立即返回
+    （status 带 authUrl）、closeAll 取消授权、并发 reload 串行化、run_end 统一取消未决表单、
+    schema 推断 elicitation 值类型。
+46. 协议契约（`[46]`）：`started / steered / followUpQueued / declined` 全类型、同 `clientId` 重放不产生重复消息、
+    `expectedRunId` 不匹配 declined 且不落盘不入队。
+47. 存储进化（`[47]`）：JSONL 条目带单调 `ord`、旧格式行读取补齐、半行自愈、子任务过程文件同锁追加。
+48. 命令筛查与敏感文件（`[48]`）：保守拆解 / 危险启发式（rm -rf、sudo 解包、管道进解释器）/ 重定向不可拆、
+    allowlist 拒绝红线 token、fetch 拒绝回环与 DNS 失败 fail-closed、read 敏感文件默认拒绝与 allow 放行。
+49. 技能管理（`[49]`）：管理器创建的技能与 agent 工具的 `loadSkills` 格式互通、更新覆盖正文与描述、
+    路径穿越 / 大写等非法 id 拒绝且目录外无写入、删除后读取报错可读。
+50. 定时任务工具（`[50]`）：对话创建（绑定当前会话）、list 只见本会话、update 改 cron 与启停、
+    非法 cron 拒绝、跨会话 update/delete 拒绝、落盘与设置页同源、删除后列表为空。
 
 边界与并发回归（smoke 输出 `[34]`，拆在 `scripts/boundary-regressions.ts` / `system-regressions.ts` /
 `agent-regressions.ts`）：路径守卫的新文件 / 多级父目录 / 悬空链接越界、并发提问各自关闭一次、

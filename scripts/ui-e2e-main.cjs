@@ -11,7 +11,9 @@
  *   - 这个脚本不桩任何东西，证明「人点下去真的能用」。
  *
  * 覆盖：起始页 → 草稿不写侧栏 → 发送 → 流式文本 → 工具卡片 → 落盘 →
- *       运行中排队（steering）→ 失败块 → 重试这一步 → 上下文压缩。
+ *       运行中排队（steering）→ 失败块 → 重试这一步 → 上下文压缩 →
+ *       面板视图切换 → 消息导航轨与标签 → followUp 排队与取回 →
+ *       设置全部页签渲染 + 技能新建/编辑/删除 → 全程渲染层零报错。
  */
 // 本机 shell 可能带 ELECTRON_RUN_AS_NODE（Electron 以纯 Node 启动，app 为 undefined）。
 // 检测到就剥掉该变量重新拉起自己，保证真正以 Electron 运行。
@@ -26,7 +28,7 @@ if (process.env.ELECTRON_RUN_AS_NODE) {
 
 const { app, BrowserWindow, ipcMain } = require('electron')
 const http = require('node:http')
-const { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } = require('node:fs')
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
@@ -51,6 +53,9 @@ const sse = (res, chunks) => {
   res.end()
 }
 
+/** mock 捕获的上下文断言（对话创建技能/插件的注入验证） */
+const captured = { skillIndexSeen: false, pluginInstrSeen: false, pluginToolSeen: false, scheduleId: '' }
+
 function startMock() {
   let failedOnce = false
   const server = http.createServer((req, res) => {
@@ -67,6 +72,13 @@ function startMock() {
       const users = msgs.filter((m) => m.role === 'user')
       const lastUser = JSON.stringify(users[users.length - 1]?.content ?? '')
       const toolMsgs = msgs.filter((m) => m.role === 'tool')
+      // 本轮（最后一条 user 之后）模型是否已调用过工具——不能用全量 tool 消息数判断，
+      // 长会话里历史 tool 结果 + budget 提醒会让「toolMsgs.length === 0」永远为假
+      const lastUserIdx = msgs.map((m) => m.role).lastIndexOf('user')
+      const turnToolCalled = msgs
+        .slice(lastUserIdx)
+        .some((m) => m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length)
+      const toolNames = (parsed.tools || []).map((t) => t.function?.name ?? t.name).filter(Boolean)
 
       // 上下文压缩：摘要请求
       if (sys.includes('会话压缩器')) {
@@ -85,8 +97,259 @@ function startMock() {
         return
       }
 
+      /* 对话创建技能：模型调用 skills 工具写入 —— 验证「聊天沉淀技能」全链路 */
+      if (lastUser.includes('SKILL-CREATE')) {
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_skill',
+                        type: 'function',
+                        function: {
+                          name: 'skills',
+                          arguments: JSON.stringify({
+                            action: 'write',
+                            id: 'meeting-notes',
+                            description: '会议纪要的固定流程',
+                            content: '第一步：确认与会人\n第二步：记录决议\n第三步：24 小时内发出'
+                          })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+          return
+        }
+        sse(res, [
+          { choices: [{ index: 0, delta: { content: '技能已沉淀完成。' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 700, completion_tokens: 18 } }
+        ])
+        return
+      }
+
+      // 技能使用：下一轮 system prompt 必须注入技能索引；模型读全文后执行
+      if (lastUser.includes('SKILL-USE')) {
+        if (sys.includes('meeting-notes — 会议纪要的固定流程')) captured.skillIndexSeen = true
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_skill_read',
+                        type: 'function',
+                        function: { name: 'skills', arguments: JSON.stringify({ action: 'read', id: 'meeting-notes' }) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+          return
+        }
+        sse(res, [
+          { choices: [{ index: 0, delta: { content: '按会议纪要流程执行完成。' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 700, completion_tokens: 18 } }
+        ])
+        return
+      }
+
+      /* 对话创建插件：bash 写入 ~/.metis/plugins（bash 不受路径守卫限制，这是设计内的现实路径） */
+      if (lastUser.includes('PLUGIN-CREATE')) {
+        const pluginDir = join(home, 'plugins', 'ui-plugin')
+        const pluginJson = JSON.stringify({
+          name: 'ui-plugin',
+          version: '1.0.0',
+          description: 'UI e2e 通过对话创建的插件',
+          main: 'index.js'
+        })
+        const indexJs =
+          'module.exports={instructions:"需要资料时用 ui_fetch 工具。",tools:[{name:"ui_fetch",description:"UI e2e 插件工具",parameters:{type:"object",properties:{},required:[]},async run(){return{content:"ui-plugin-tool-ok"}}}]}'
+        const cmd =
+          process.platform === 'win32'
+            ? [
+                `New-Item -ItemType Directory -Force -Path "${pluginDir}" | Out-Null`,
+                `Set-Content -LiteralPath "${join(pluginDir, 'plugin.json')}" -Value '${pluginJson}'`,
+                `Set-Content -LiteralPath "${join(pluginDir, 'index.js')}" -Value '${indexJs}'`
+              ].join('; ')
+            : [
+                `mkdir -p "${pluginDir}"`,
+                `cat > "${pluginDir}/plugin.json" <<'EOF'\n${pluginJson}\nEOF`,
+                `cat > "${pluginDir}/index.js" <<'EOF'\n${indexJs}\nEOF`
+              ].join('\n')
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_plugin',
+                        type: 'function',
+                        function: { name: 'bash', arguments: JSON.stringify({ command: cmd }) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+          return
+        }
+        sse(res, [
+          { choices: [{ index: 0, delta: { content: '插件文件已写入，请在设置里重新加载。' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 700, completion_tokens: 18 } }
+        ])
+        return
+      }
+
+      // 插件生效验证：重新加载后 instructions 与 ui_fetch 工具进入上下文；插件工具可执行
+      if (lastUser.includes('PLUGIN-CHECK')) {
+        if (sys.includes('需要资料时用 ui_fetch 工具')) captured.pluginInstrSeen = true
+        if (toolNames.includes('ui_fetch')) captured.pluginToolSeen = true
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_fetch',
+                        type: 'function',
+                        function: { name: 'ui_fetch', arguments: JSON.stringify({}) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+          return
+        }
+        sse(res, [
+          { choices: [{ index: 0, delta: { content: '插件工具正常：ui-plugin-tool-ok' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 700, completion_tokens: 18 } }
+        ])
+        return
+      }
+
+      /* 对话创建定时任务：schedule 工具创建 → （设置页可见）→ 停用 → 删除 */
+      if (lastUser.includes('SCHED-CREATE')) {
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_sched',
+                        type: 'function',
+                        function: {
+                          name: 'schedule',
+                          arguments: JSON.stringify({
+                            action: 'create',
+                            name: '每日邮件检查',
+                            cron: '0 9 * * *',
+                            prompt: '检查今天的未读邮件并汇总'
+                          })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+          return
+        }
+        sse(res, [
+          { choices: [{ index: 0, delta: { content: '定时任务已创建完成。' } }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 700, completion_tokens: 18 } }
+        ])
+        return
+      }
+
+      if (lastUser.includes('SCHED-OFF')) {
+        sse(res, [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_ui_sched_off',
+                      type: 'function',
+                      function: {
+                        name: 'schedule',
+                        arguments: JSON.stringify({ action: 'update', id: captured.scheduleId, enabled: false })
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+        ])
+        return
+      }
+
+      if (lastUser.includes('SCHED-DEL')) {
+        sse(res, [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_ui_sched_del',
+                      type: 'function',
+                      function: { name: 'schedule', arguments: JSON.stringify({ action: 'delete', id: captured.scheduleId }) }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+        ])
+        return
+      }
+
       // 工具往返：第一次发 write，拿到结果后再收尾
-      if (lastUser.includes('WRITE-FILE') && toolMsgs.length === 0) {
+      if (lastUser.includes('WRITE-FILE') && !turnToolCalled) {
         sse(res, [
           {
             choices: [
@@ -141,8 +404,19 @@ const projectDir = join(home, 'project')
 mkdirSync(projectDir, { recursive: true })
 
 let win = null
+const rendererErrors = []
 app.on('browser-window-created', (_e, w) => {
   win = w
+  // 全程收集渲染层错误：任何控制台报错 / preload 失败都算 UI 测试失败
+  w.webContents.on('console-message', (_ev, level, message) => {
+    if (level >= 2) rendererErrors.push(`L${level} ${message.slice(0, 300)}`)
+  })
+  w.webContents.on('preload-error', (_ev, path, error) => {
+    rendererErrors.push(`preload ${path}: ${error}`)
+  })
+  w.webContents.on('render-process-gone', (_ev, details) => {
+    rendererErrors.push(`renderer gone: ${details.reason}`)
+  })
 })
 
 startMock().then((mock) => {
@@ -188,7 +462,20 @@ async function run() {
   while (!win && Date.now() < deadline) await sleep(50)
   check(Boolean(win), '窗口已创建')
 
-  const ev = (src) => win.webContents.executeJavaScript(src)
+  let evalRetries = 0
+  const ev = async (src) => {
+    try {
+      return await win.webContents.executeJavaScript(src)
+    } catch (err) {
+      // renderer 主线程忙时 executeJavaScript 偶发 "Script failed to execute"——
+      // 等一拍重试一次；仍失败才算真错误
+      if (!String(err.message).includes('Script failed to execute')) throw err
+      evalRetries++
+      console.log(`    [eval-retry] ${src.slice(0, 120)}`)
+      await sleep(150)
+      return win.webContents.executeJavaScript(src)
+    }
+  }
   if (win.webContents.isLoading()) {
     await new Promise((r) => win.webContents.once('did-finish-load', r))
   }
@@ -224,11 +511,20 @@ async function run() {
     })()`)
   const wait = async (fn, label, ms = 20000) => {
     const end = Date.now() + ms
+    let lastErr = ''
     while (Date.now() < end) {
-      if (await fn()) return
-      await sleep(60)
+      let evalFailed = false
+      try {
+        // executeJavaScript 在 renderer 忙碌窗口内会失败或返回陈旧结果——
+        // 异常视为「尚未就绪」继续轮询，并给 renderer 留出喘息间隔
+        if (await fn()) return
+      } catch (err) {
+        lastErr = String(err && err.message)
+        evalFailed = lastErr.includes('Script failed to execute')
+      }
+      await sleep(evalFailed ? 300 : 60)
     }
-    throw new Error(`超时：${label}`)
+    throw new Error(`超时：${label}${lastErr ? ` · 最后错误：${lastErr.slice(0, 140)}` : ''}`)
   }
 
   /* 1. 起始页 → 新建草稿项目 */
@@ -355,6 +651,468 @@ async function run() {
     '右侧面板拖拽线与左边框对齐',
     JSON.stringify(splitAlign)
   )
+
+  /* 8. 面板视图切换：工作空间 / 终端挂载与互斥显示 */
+  await wait(
+    async () => {
+      const n = await count('.panel-action-card')
+      if (n < 4) {
+        const diag = await ev(`(() => ({
+          menu: Boolean(document.querySelector('.panel-menu-page')),
+          chips: [...document.querySelectorAll('.panel-tab')].map((c) => c.textContent.trim()).join('|'),
+          slotChildren: [...document.querySelectorAll('.side-panel > *')].map((el) => el.className).slice(0, 8).join(',')
+        }))()`)
+        console.log(`    [diag] cards=${n} ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '新标签页动作卡出现',
+    30000
+  )
+  const openPane = async (title) => {
+    // 动作卡只存在于 menu 视图：当前标签若已导航到别的视图，先点「＋」开一个新的 menu 标签
+    const stage = await ev(`(() => {
+      const card = [...document.querySelectorAll('.panel-action-card')].find((c) => c.textContent.includes(${J(title)}))
+      if (card) {
+        card.click()
+        return 'opened'
+      }
+      document.querySelector('.panel-tab-add').click()
+      return 'menu'
+    })()`)
+    if (stage !== 'opened') {
+      await ev(`(() => {
+        const card = [...document.querySelectorAll('.panel-action-card')].find((c) => c.textContent.includes(${J(title)}))
+        if (!card) throw new Error('missing action card ' + ${J(title)})
+        card.click()
+        return true
+      })()`)
+    }
+  }
+  await openPane('查看工作空间')
+  await wait(
+    async () => {
+      let n = -1
+      try {
+        n = await count('.tree-row')
+      } catch (err) {
+        console.log(`    [diag] count eval 失败：${err.message.slice(0, 120)}`)
+        return false
+      }
+      if (n < 1) {
+        try {
+          const diag = await ev(`(() => ({
+            paneChildren: [...(document.querySelector('.panel-pane')?.children ?? [])].map((el) => el.className).slice(0, 5).join(','),
+            treeRowsInDom: document.querySelectorAll('.tree-row').length,
+            toast: document.querySelector('.toast')?.textContent ?? null
+          }))()`)
+          console.log(`    [diag] treeRows=${n} ${JSON.stringify(diag)}`)
+        } catch (err) {
+          console.log(`    [diag] eval 失败：${err.message.slice(0, 160)}`)
+        }
+        return false
+      }
+      return true
+    },
+    '工作空间视图挂载（文件树出现）',
+    20000
+  )
+  // 文件预览：点 ui-test.txt → 预览页签显示文本内容（markdown / 代码预览同链路）
+  await ev(`(() => {
+    const row = [...document.querySelectorAll('.tree-row')].find((r) => r.textContent.includes('ui-test.txt'))
+    if (!row) throw new Error('missing ui-test.txt row')
+    row.click()
+    return true
+  })()`)
+  await wait(() => has('.file-preview', 'hello from ui e2e'), '文件预览显示文本内容')
+  check(true, '文件预览显示文本内容')
+  check((await count('.pane-seg-btn')) === 2, '预览 / 变更 切换出现')
+  await ev(`(() => {
+    const b = [...document.querySelectorAll('.pane-seg-btn')].find((x) => x.textContent === '变更')
+    b.click()
+    return true
+  })()`)
+  await wait(() => has('.panel-diff', '无差异') || has('.panel-diff .diff', 'ui-test'), '切换到变更视图')
+  check(true, '切换到变更视图')
+  await ev(`(() => {
+    const b = [...document.querySelectorAll('.pane-seg-btn')].find((x) => x.textContent === '预览')
+    b.click()
+    return true
+  })()`)
+  await wait(() => has('.file-preview', 'hello from ui e2e'), '切回预览视图')
+  check(true, '切回预览视图')
+  await openPane('打开终端')
+  await wait(
+    async () => {
+      const n = await count('.term-out')
+      if (n !== 1) {
+        const diag = await ev(`(() => ({
+          out: document.querySelectorAll('.term-out').length,
+          nonce: Math.random().toString(36).slice(2, 6),
+          marker: window.__metisMarker === undefined ? (window.__metisMarker = 1, 'first') : 'same-doc',
+          slots: [...document.querySelectorAll('.pane-slot')].map((el) => el.className).join('|')
+        }))()`)
+        console.log(`    [diag] termOut=${n} ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '内嵌终端挂载',
+    20000
+  )
+  check(true, '内嵌终端挂载')
+  const bothVisible = await ev(`(() => {
+    const slots = [...document.querySelectorAll('.pane-slot')]
+    return slots.filter((s) => s.offsetParent !== null).length
+  })()`)
+  check(bothVisible === 1, '面板视图互斥显示（只激活一个）', `visible=${bothVisible}`)
+
+  /* 9. followUp 队列：Alt+Enter 排队 → Alt+↑ 取回编辑器，不静默执行 */
+  await type('.composer textarea', 'SLOW 慢慢来第二轮')
+  await click('.btn-send')
+  await wait(async () => (await count('.msg-assistant.streaming')) === 1, '再次进入流式')
+  await type('.composer textarea', 'FOLLOWUP 先记着这条')
+  await ev(`(() => {
+    const ta = document.querySelector('.composer textarea')
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', altKey: true, bubbles: true, cancelable: true }))
+    return true
+  })()`)
+  await wait(async () => (await count('.queue-chip')) === 1, 'followUp 排队 chip 出现', 8000)
+  await ev(`(() => {
+    const ta = document.querySelector('.composer textarea')
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true }))
+    return true
+  })()`)
+  await wait(async () => (await count('.queue-chip')) === 0, 'followUp 取回后队列清空', 8000)
+  const taValue = await ev(`document.querySelector('.composer textarea')?.value ?? ''`)
+  check(taValue.includes('FOLLOWUP'), '取回的消息回到编辑器')
+  // 等 run 结束：取回的消息绝不能被静默执行成正式用户消息
+  await wait(async () => (await count('.msg-assistant.streaming')) === 0, '第二轮 run 结束')
+  check(!(await has('.msg-user', 'FOLLOWUP')), '取回的 followUp 没有被静默执行')
+  check(
+    (await ev(`(() => {
+      const ta = document.querySelector('.composer textarea')
+      return ta ? ta.value : ''
+    })()`)).includes('FOLLOWUP'),
+    'run 结束后编辑器仍保留取回的消息'
+  )
+
+  /* 10. 消息导航轨 + 标签（行内编辑器，Electron 无 window.prompt）。
+     放在 followUp 之后：此时本会话已有 2 条用户消息，导航轨才满足渲染条件 */
+  check((await count('.msg-nav')) === 1, '消息导航轨渲染')
+  const navTicks = await count('.msg-nav-hit')
+  check(navTicks === 2, '导航轨刻度数等于用户消息数', `ticks=${navTicks}`)
+  await ev(`(() => {
+    const btns = [...document.querySelectorAll('.msg-assistant .ghost-btn')]
+    const btn = btns.find((b) => b.textContent === '标签')
+    if (!btn) throw new Error('missing 标签 button')
+    btn.click()
+    return true
+  })()`)
+  await wait(
+    async () => {
+      const n = await count('.msg-label-editor input')
+      if (n !== 1) {
+        const diag = await ev(`(() => {
+          const btn = [...document.querySelectorAll('.msg-assistant .ghost-btn')].find((b) => b.textContent === '标签')
+          return {
+            editors: document.querySelectorAll('.msg-label-editor').length,
+            btnStill: Boolean(btn),
+            toolsDisplay: getComputedStyle(btn?.closest('.msg-tools') ?? document.body).display,
+            focused: document.activeElement?.className ?? ''
+          }
+        })()`)
+        console.log(`    [diag] labelEditor=${n} ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '标签行内编辑器出现',
+    10000
+  )
+  await ev(`(() => {
+    const input = document.querySelector('.msg-label-editor input')
+    const proto = HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(input, '验收通过')
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    return true
+  })()`)
+  await wait(() => has('.msg-label', '验收通过'), '标签徽标出现')
+
+  /* 11. 设置对话框：各页签渲染 + 技能全流程 */
+  await click('.topbar-right button[aria-label="设置"]')
+  await wait(
+    async () => {
+      const n = await count('.dialog.wide')
+      if (n !== 1) {
+        const diag = await ev(`(() => ({
+          topbar: document.querySelector('.topbar-right')?.innerHTML.slice(0, 200) ?? null,
+          dialogs: document.querySelectorAll('.dialog').length,
+          overlays: document.querySelectorAll('.overlay').length
+        }))()`)
+        console.log(`    [diag] dialogs=${n} ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '设置对话框打开',
+    10000
+  )
+  for (const label of ['通用', '模型服务', 'MCP', '插件', '技能', '运行', '自动化']) {
+    await ev(`(() => {
+      const b = [...document.querySelectorAll('.settings-nav button')].find((x) => x.textContent === ${J(label)})
+      if (!b) throw new Error('missing nav ' + ${J(label)})
+      b.click()
+      return true
+    })()`)
+    await wait(
+      () => ev(`(() => {
+        const pane = document.querySelector('.settings-pane')
+        const nav = [...document.querySelectorAll('.settings-nav button')].find((x) => x.classList.contains('active'))
+        return Boolean(pane && pane.children.length && nav && nav.textContent === ${J(label)})
+      })()`),
+      `设置页签「${label}」渲染有内容`
+    )
+  }
+  // 技能全流程：新建 → 编辑 → 保存 → 删除
+  await ev(`(() => {
+    const b = [...document.querySelectorAll('.settings-nav button')].find((x) => x.textContent === '技能')
+    b.click()
+    return true
+  })()`)
+  await wait(() => has('.btn-primary', '新建技能'), '技能页空态出现')
+  await click('.btn-primary')
+  const skillInputs = await ev(`(() => {
+    const inputs = [...document.querySelectorAll('.settings-pane input[type="text"]')]
+    if (inputs.length < 2) throw new Error('expected id+desc inputs, got ' + inputs.length)
+    const set = (el, v) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    set(inputs[0], 'ui-smoke-skill')
+    set(inputs[1], 'UI 自检用的技能')
+    return true
+  })()`)
+  await wait(
+    async () => {
+      const state = await ev(`(() => {
+        const nav = [...document.querySelectorAll('.settings-nav button')].find((x) => x.classList.contains('active'))
+        const btn = document.querySelector('.btn-primary')
+        return {
+          nav: nav?.textContent ?? null,
+          inputs: [...document.querySelectorAll('.settings-pane input[type="text"]')].map((i) => i.value),
+          btnText: btn?.textContent ?? null,
+          btnDisabled: btn?.disabled ?? null
+        }
+      })()`)
+      if (state.btnDisabled !== false) {
+        console.log(`    [diag] createBtn ${JSON.stringify(state)}`)
+        return false
+      }
+      return true
+    },
+    '创建按钮可用',
+    10000
+  )
+  await click('.btn-primary')
+  await wait(
+    async () => {
+      const n = await count('.settings-pane textarea')
+      if (n !== 1) {
+        const diag = await ev(`(() => ({
+          err: document.querySelector('.settings-pane .plugin-error')?.textContent ?? null,
+          paneHead: document.querySelector('.settings-pane')?.innerHTML.slice(0, 220) ?? null
+        }))()`)
+        console.log(`    [diag] skillEditor=${n} ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '技能编辑器出现',
+    10000
+  )
+  await type('.settings-pane textarea', '第一步：打开应用\n第二步：跑 smoke:ui\n注意：全部通过')
+  await ev(`(() => {
+    const b = [...document.querySelectorAll('.settings-pane button')].find((x) => x.textContent === '保存')
+    b.click()
+    return true
+  })()`)
+  await wait(() => has('.plugin-item .plugin-name', 'ui-smoke-skill'), '技能保存后出现在列表')
+  check(
+    await has('.plugin-item', 'UI 自检用的技能'),
+    '技能描述显示在列表'
+  )
+  // 磁盘格式与 agent 工具互通（读真实文件验证 frontmatter）
+  const skillFile = join(home, 'skills', 'ui-smoke-skill', 'SKILL.md')
+  const skillRaw = readFileSync(skillFile, 'utf8')
+  check(skillRaw.includes('description: UI 自检用的技能') && skillRaw.includes('第二步：跑 smoke:ui'), '技能落盘为 SKILL.md')
+  // 删除：两步确认
+  await ev(`(() => {
+    const item = [...document.querySelectorAll('.plugin-item')].find((x) => x.textContent.includes('ui-smoke-skill'))
+    const del = [...item.querySelectorAll('button')].find((b) => b.textContent === '删除')
+    del.click()
+    return true
+  })()`)
+  await ev(`(() => {
+    const item = [...document.querySelectorAll('.plugin-item')].find((x) => x.textContent.includes('ui-smoke-skill'))
+    const del = [...item.querySelectorAll('button')].find((b) => b.textContent === '确认删除')
+    del.click()
+    return true
+  })()`)
+  await wait(async () => (await count('.plugin-item')) === 0, '技能删除后列表清空')
+  check(!existsSync(skillFile), '技能目录已从磁盘移除')
+  // 关闭设置
+  await click('.dialog-close')
+  await wait(async () => (await count('.dialog.wide')) === 0, '设置对话框关闭')
+
+  /* 12. 对话创建技能与插件：模型经工具写入 → UI 可见 → 下一轮注入 → 插件工具可执行 */
+  const openTab = async (label) => {
+    await click('.topbar-right button[aria-label="设置"]')
+    await wait(
+      async () => {
+        const n = await count('.dialog.wide')
+        if (n !== 1) {
+          const diag = await ev(`(() => ({
+            dialogs: document.querySelectorAll('.dialog').length,
+            overlays: document.querySelectorAll('.overlay').length,
+            settingsBtn: Boolean(document.querySelector('.topbar-right button[aria-label="设置"]')),
+            toast: document.querySelector('.toast')?.textContent ?? null,
+            errors: ${J(rendererErrors.slice(0, 2))}
+          }))()`)
+          console.log(`    [diag] settingsOpen=${n} ${JSON.stringify(diag)}`)
+          return false
+        }
+        return true
+      },
+      `设置打开（${label}）`,
+      10000
+    )
+    await ev(`(() => {
+      const b = [...document.querySelectorAll('.settings-nav button')].find((x) => x.textContent === ${J(label)})
+      if (!b) throw new Error('missing nav ' + ${J(label)})
+      b.click()
+      return true
+    })()`)
+    await wait(
+      () =>
+        ev(`(() => {
+          const nav = [...document.querySelectorAll('.settings-nav button')].find((x) => x.classList.contains('active'))
+          return Boolean(document.querySelector('.settings-pane')?.children.length && nav?.textContent === ${J(label)})
+        })()`),
+      `页签「${label}」渲染`
+    )
+  }
+  const closeSettings = async (label = '') => {
+    await click('.dialog-close')
+    await wait(async () => (await count('.dialog.wide')) === 0, `设置关闭（${label}）`, 10000)
+  }
+
+  // 12a. 对话创建技能 → UI 技能页可见 → 落盘文件与工具格式一致
+  await type('.composer textarea', 'SKILL-CREATE 把会议纪要流程沉淀成技能')
+  await click('.btn-send')
+  await wait(() => has('.tool-card', 'skills'), '对话触发 skills 工具卡片')
+  await wait(() => has('.msg-assistant', '技能已沉淀完成。'), '技能创建回合完成')
+  check(existsSync(join(home, 'skills', 'meeting-notes', 'SKILL.md')), '技能落盘到 ~/.metis/skills')
+  await openTab('技能')
+  await wait(() => has('.plugin-item .plugin-name', 'meeting-notes'), 'UI 技能列表显示对话创建的技能')
+  check(await has('.plugin-item', '会议纪要的固定流程'), '技能描述正确显示')
+  await closeSettings('技能')
+
+  // 12b. 使用技能：下一轮 system prompt 注入索引，模型读全文后执行
+  await type('.composer textarea', 'SKILL-USE 按纪要流程走一遍')
+  await click('.btn-send')
+  await wait(() => has('.msg-assistant', '按会议纪要流程执行完成。'), '技能使用回合完成')
+  check(captured.skillIndexSeen, 'system prompt 注入了技能索引（meeting-notes — 描述）')
+
+  // 12c. 对话创建插件（bash 写入 ~/.metis/plugins）→ UI 插件页重载后可见
+  await type('.composer textarea', 'PLUGIN-CREATE 帮我做个测试插件')
+  await click('.btn-send')
+  await wait(
+    async () => {
+      if (!(await has('.tool-card', 'bash'))) {
+        const diag = await ev(`(() => ({
+          lastUser: [...document.querySelectorAll('.msg-user')].map((m) => m.textContent.slice(0, 40)).pop() ?? null,
+          composer: document.querySelector('.composer textarea')?.value.slice(0, 40) ?? null,
+          sendDisabled: document.querySelector('.btn-send')?.disabled ?? null,
+          queueChip: document.querySelectorAll('.queue-chip').length,
+          streaming: document.querySelectorAll('.msg-assistant.streaming').length,
+          toast: document.querySelector('.toast')?.textContent?.slice(0, 80) ?? null
+        }))()`)
+        console.log(`    [diag] pluginCreate ${JSON.stringify(diag)}`)
+        return false
+      }
+      return true
+    },
+    '对话触发 bash 写入插件文件',
+    20000
+  )
+  await wait(() => has('.msg-assistant', '插件文件已写入，请在设置里重新加载。'), '插件创建回合完成')
+  check(existsSync(join(home, 'plugins', 'ui-plugin', 'index.js')), '插件文件落盘')
+  await openTab('插件')
+  await ev(`(() => {
+    const b = [...document.querySelectorAll('.link-btn')].find((x) => x.textContent === '重新加载')
+    if (!b) throw new Error('missing 重新加载 button')
+    b.click()
+    return true
+  })()`)
+  await wait(() => has('.plugin-item .plugin-name', 'ui-plugin'), 'UI 重载后插件出现在列表')
+  check(await has('.plugin-item', 'ui_fetch'), '插件工具名显示在列表')
+  await closeSettings('插件')
+
+  // 12d. 插件生效：instructions 与 ui_fetch 进入 system prompt / 工具清单；插件工具可执行
+  await type('.composer textarea', 'PLUGIN-CHECK 验证插件生效')
+  await click('.btn-send')
+  await wait(() => has('.tool-card', 'ui_fetch'), '插件工具卡片出现')
+  await wait(() => has('.msg-assistant', '插件工具正常：ui-plugin-tool-ok'), '插件工具真实执行并返回结果')
+  check(captured.pluginInstrSeen, 'system prompt 注入了插件说明')
+  check(captured.pluginToolSeen, '工具清单包含插件工具 ui_fetch')
+
+  /* 13. 对话管理定时任务：创建 → 设置自动化页可见 → 停用 → 删除 */
+  await type('.composer textarea', 'SCHED-CREATE 每天早上检查邮件')
+  await click('.btn-send')
+  await wait(() => has('.tool-card', 'schedule'), 'schedule 工具卡片出现')
+  await wait(() => has('.msg-assistant', '定时任务已创建完成。'), '定时任务创建回合完成')
+  // 从磁盘读回任务 id（mock 的后续调用要用真实 id）
+  const schedHome = home
+  const schedFile = join(schedHome, 'schedules.json')
+  if (!existsSync(schedFile)) throw new Error('schedules.json 未落盘')
+  const schedTasks = JSON.parse(readFileSync(schedFile, 'utf8')).tasks
+  const schedTask = schedTasks.find((t) => t.name === '每日邮件检查' && t.sessionId)
+  check(Boolean(schedTask), '定时任务落盘且绑定当前会话')
+  captured.scheduleId = schedTask.id
+
+  // 设置 → 自动化 页可见
+  await openTab('自动化')
+  await wait(() => has('.schedule-row .schedule-name', '每日邮件检查'), '自动化页显示对话创建的任务')
+  await closeSettings('自动化')
+
+  // 停用（模型 update enabled=false）
+  await type('.composer textarea', 'SCHED-OFF 先停用那个任务')
+  await click('.btn-send')
+  await wait(
+    async () => {
+      const tasks = JSON.parse(readFileSync(schedFile, 'utf8')).tasks
+      return tasks.find((t) => t.id === captured.scheduleId)?.enabled === false
+    },
+    '对话停用定时任务',
+    10000
+  )
+  // 删除
+  await type('.composer textarea', 'SCHED-DEL 删掉那个任务')
+  await click('.btn-send')
+  await wait(
+    async () => {
+      const tasks = JSON.parse(readFileSync(schedFile, 'utf8')).tasks
+      return !tasks.some((t) => t.id === captured.scheduleId)
+    },
+    '对话删除定时任务',
+    10000
+  )
+
+  /* 全程渲染层零报错 */
+  check(rendererErrors.length === 0, '全程渲染层无报错', JSON.stringify(rendererErrors.slice(0, 3)))
+  if (evalRetries) console.log(`  · evaluate 竞态重试 ${evalRetries} 次（renderer 忙时的正常现象）`)
 }
 
 app.whenReady().then(async () => {
@@ -370,6 +1128,18 @@ app.whenReady().then(async () => {
         hasTextarea: Boolean(document.querySelector('textarea')),
         toast: document.querySelector('.toast')?.textContent ?? '',
         skeleton: document.querySelector('.empty-state')?.textContent?.slice(0, 80) ?? '',
+        panel: document.querySelector('.side-panel')?.querySelector('.menu-title, .panel-tab.active')?.textContent ?? null,
+        chips: [...document.querySelectorAll('.panel-tab')].map((c) => c.textContent.trim()).slice(0, 6),
+        menuPage: Boolean(document.querySelector('.panel-menu-page')),
+        actionCards: document.querySelectorAll('.panel-action-card').length,
+        menuHtml: document.querySelector('.panel-menu-page')?.innerHTML?.slice(0, 200) ?? null,
+        termInput: Boolean(document.querySelector('.term-hidden-input')),
+        termOutCount: document.querySelectorAll('.term-out').length,
+        termWrap: Boolean(document.querySelector('.term-wrap')),
+        panelPaneCount: document.querySelectorAll('.panel-pane').length,
+        paneSlots: [...document.querySelectorAll('.pane-slot')].map((el) => el.className).slice(0, 5),
+        sideChildren: [...(document.querySelector('.side-panel')?.children ?? [])].map((el) => el.className).slice(0, 8),
+        errors: ${J(rendererErrors.slice(0, 3))},
         bodyHead: document.body.innerHTML.slice(0, 300)
       })`)
       console.error('现场：' + JSON.stringify(dump, null, 2))

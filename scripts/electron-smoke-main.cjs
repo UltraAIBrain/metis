@@ -181,6 +181,10 @@ function fail(error) {
   if (finished) return
   finished = true
   console.error(`Electron smoke failed: ${error instanceof Error ? error.stack : String(error)}`)
+  if (rendererErrors.length) {
+    console.error(`渲染层错误（${rendererErrors.length}）：`)
+    for (const e of rendererErrors.slice(0, 6)) console.error(`  · ${e}`)
+  }
   app.exit(1)
 }
 
@@ -258,6 +262,15 @@ async function rendererRegressions(win) {
 
   // 原生目录选择在自动测试里固定到夹具目录；项目创建/持久化仍走真实 IPC。
   replace('dialog:pick-dir', () => join(home, 'workspace'))
+
+  // 面板默认收起（按需打开）：面板回归前先展开
+  await evaluate(`(() => {
+    if (!document.querySelector('.side-panel')) {
+      document.querySelector('.topbar-right button[aria-label="功能面板"]')?.click()
+    }
+    return Boolean(document.querySelector('.side-panel'))
+  })()`)
+  await waitFor(() => evaluate("Boolean(document.querySelector('.side-panel'))"), '功能面板展开')
 
   // 右侧消息导航：用户消息计数、悬停预览、点击回跳到对应轮次。
   await selectSession('导航回归会话')
@@ -397,6 +410,8 @@ async function rendererRegressions(win) {
   await visible('.pane-tree', 'A.txt')
   await click('.tree-row', 'A.txt')
   await waitFor(() => diffs.has('A.txt'), 'A diff requested')
+  // 默认打开的是预览页签：diff 内容在「变更」页签下渲染
+  await click('.pane-seg-btn', '变更')
   await click('.tree-row', 'B.txt')
   await waitFor(() => diffs.has('B.txt'), 'B diff requested')
   diffs.get('B.txt')('@@ -1 +1 @@\n-old\n+B-result')
