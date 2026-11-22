@@ -16,23 +16,26 @@ import type {
   SendResult,
   SessionSummary,
   SessionView,
+  SkillDetail,
+  SkillInfo,
   ThinkingEffort,
   Trajectory
 } from '@shared/types'
 import { IPC } from '@shared/ipc'
 import { context } from './context'
+import { skillsDelete, skillsList, skillsRead, skillsWrite } from './skills-manager'
 import { logger } from './logger'
 import { getDataDir, paths } from './paths'
 import { canReuseCredentials, listModels } from './models'
-import { resolveBearer, startLogin } from './oauth'
+import { resolveBearer, startLogin, type LoginHandle } from './oauth'
 import { pluginHost } from './plugins'
-import { isProjectTrusted, setProjectTrust } from './trust'
+import { clearProjectTrust, isProjectTrusted, projectTrustDecision, setProjectTrust } from './trust'
 import { mcpHost } from './mcp'
 import { describeFailure } from './agent/errors'
 import { assertSessionId } from './agent/session'
 import { answerAsk, bindAskCloseDelivery, bindAskDelivery } from './agent/tools/ask'
 import { answerMcpElicit, bindElicitCloseDelivery, bindElicitDelivery } from './mcp-elicit'
-import { createSchedule, listSchedules, removeSchedule, updateSchedule, type ScheduleTask } from './scheduler'
+import { createSchedule, listSchedules, removeSchedule, removeSchedulesBySession, updateSchedule, type ScheduleTask } from './scheduler'
 import { searchSessions, type SessionSearchHit } from './session-search'
 import {
   attachmentLimit,
@@ -103,6 +106,35 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     })
   }
 
+  /**
+   * serialization scope（声明式并发，借鉴 Codex app-server 的方法表）：
+   * 同一 key 的请求按到达顺序串行，其它通道并发不受影响。
+   * key 函数从请求参数提取（如会话 id）；'global' 用于跨会话的可变操作。
+   * 注意：handler 之间没有互相等待的通道，不会成环。
+   */
+  const chains = new Map<string, Promise<unknown>>()
+  const serial =
+    (
+      keyOf: (...args: any[]) => string,
+      listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown
+    ): ((event: IpcMainInvokeEvent, ...args: any[]) => Promise<unknown>) =>
+    (event, ...args) => {
+      const key = keyOf(...args)
+      const prev = chains.get(key) ?? Promise.resolve()
+      const next = prev.then(() => listener(event, ...args))
+      // 记录的是吞掉错误的链尾（下一次请求从它接着排）；finally 里按同一引用清理
+      const recorded = next.catch(() => {})
+      chains.set(key, recorded)
+      void recorded.then(() => {
+        if (chains.get(key) === recorded) chains.delete(key)
+      })
+      return next
+    }
+  const sessionScoped = (listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown) =>
+    serial((...args) => `s:${String(args[0] ?? '')}`, listener)
+  const globalScoped = (listener: (event: IpcMainInvokeEvent, ...args: any[]) => unknown) =>
+    serial(() => 'global', listener)
+
   trustedHandle(IPC.bootstrap, (): Bootstrap => {
     const synced = ctx.syncProjects()
     return {
@@ -117,11 +149,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   })
 
-  trustedHandle(IPC.configSave, (_e, raw: unknown) => {
+  trustedHandle(IPC.configSave, globalScoped((_e, raw: unknown) => {
     const patch = validatePatch(raw)
     ctx.config.patch(patch)
     return ctx.config.toPublic()
-  })
+  }))
 
   trustedHandle(IPC.logsOpen, async () => {
     const dir = paths.logs()
@@ -199,7 +231,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   trustedHandle(IPC.projectList, (): ProjectInfo[] => ctx.syncProjects().projects)
 
-  trustedHandle(IPC.projectCreate, (_e, rawCwd: string): { project: ProjectInfo; projects: ProjectInfo[] } => {
+  trustedHandle(IPC.projectCreate, globalScoped((_e, rawCwd: string): { project: ProjectInfo; projects: ProjectInfo[] } => {
     const cwd = String(rawCwd ?? '').trim()
     if (!cwd) throw new Error('请选择项目目录')
     const abs = resolve(cwd)
@@ -214,17 +246,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     ctx.config.setLastCwd(abs)
     logger.info('project.created', { id: project.id, cwd: abs })
     return { project, projects: ctx.projects.list() }
-  })
+  }))
 
-  trustedHandle(IPC.projectRename, (_e, rawId: string, rawName: string): ProjectInfo[] => {
+  trustedHandle(IPC.projectRename, globalScoped((_e, rawId: string, rawName: string): ProjectInfo[] => {
     return ctx.projects.rename(String(rawId ?? ''), String(rawName ?? ''))
-  })
+  }))
 
-  trustedHandle(IPC.projectToggle, (_e, rawId: string, collapsed: boolean): ProjectInfo[] => {
+  trustedHandle(IPC.projectToggle, globalScoped((_e, rawId: string, collapsed: boolean): ProjectInfo[] => {
     return ctx.projects.toggle(String(rawId ?? ''), Boolean(collapsed))
-  })
+  }))
 
-  trustedHandle(IPC.projectDelete, (_e, rawId: string): ProjectInfo[] => {
+  trustedHandle(IPC.projectDelete, globalScoped((_e, rawId: string): ProjectInfo[] => {
     const id = String(rawId ?? '')
     const synced = ctx.syncProjects()
     const used = synced.sessions.filter((session) => session.projectId === id)
@@ -232,7 +264,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     const projects = ctx.projects.remove(id)
     logger.info('project.deleted', { id })
     return projects
-  })
+  }))
 
   trustedHandle(IPC.projectReveal, async (_e, rawId: string): Promise<string> => {
     const project = ctx.projects.get(String(rawId ?? ''))
@@ -338,24 +370,31 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     ctx.sessions.remove(id)
     removeSessionAttachments(id)
     termHost.kill(id)
+    // 挂在该会话上的定时任务一并下线，避免到点静默失败并被被动禁用
+    removeSchedulesBySession(id)
     if (ctx.config.load().lastSessionId === id) ctx.config.setLastSession(ctx.sessions.list()[0]?.id)
     logger.info('session.deleted', { id })
     return ctx.sessions.list()
   })
 
-  trustedHandle(IPC.sessionFork, (_e, id: string, messageId: string): SessionView => {
+  trustedHandle(IPC.sessionFork, sessionScoped((_e, id: string, messageId: string): SessionView => {
     if (ctx.runner.isRunning(id)) throw new Error('运行中无法切换分支，请先停止')
     return ctx.sessions.fork(id, messageId)
-  })
+  }))
 
   trustedHandle(IPC.sessionClone, (_e, id: string): SessionView => {
     if (ctx.runner.isRunning(id)) throw new Error('运行中无法克隆会话，请先停止')
     return ctx.sessions.clone(id)
   })
 
-  trustedHandle(IPC.sessionSwitch, async (_e, id: string, entryId: string, direction: -1 | 1): Promise<SessionView> => {
-    return ctx.runner.switchBranchWithSummary(id, entryId, direction === -1 ? -1 : 1)
-  })
+  trustedHandle(
+    IPC.sessionSwitch,
+    sessionScoped(
+      async (_e, id: string, entryId: string, direction: -1 | 1): Promise<SessionView> => {
+        return ctx.runner.switchBranchWithSummary(id, entryId, direction === -1 ? -1 : 1)
+      }
+    )
+  )
 
   trustedHandle(IPC.sessionLabel, (_e, id: string, messageId: string, label?: string): SessionView => {
     ctx.sessions.setLabel(id, messageId, label)
@@ -369,20 +408,70 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return true
   })
 
+  // 当前项目的信任状态：explicit 是 trust.json 里的显式决定（undefined = 尚未决定），
+  // effective 是按全局策略折算后的生效值——UI 的信任 chip 用它着色
+  trustedHandle(IPC.sessionTrustState, (_e, rawId: string) => {
+    const id = assertSessionId(rawId)
+    const cwd = ctx.sessions.meta(id).cwd
+    if (!cwd) return { hasDir: false as const }
+    const decision = projectTrustDecision(cwd)
+    const policy = ctx.config.load().projectTrust ?? 'ask'
+    return {
+      hasDir: true as const,
+      cwd,
+      explicit: decision,
+      effective: isProjectTrusted(cwd, policy)
+    }
+  })
+
+  trustedHandle(IPC.projectTrustClear, (_e, rawId: string): boolean => {
+    const cwd = ctx.sessions.meta(assertSessionId(rawId)).cwd
+    if (!cwd) throw new Error('会话目录尚未确定')
+    clearProjectTrust(cwd)
+    return true
+  })
+
   const mcpStatus = async (id: string): Promise<McpServerStatus[]> => {
     const cwd = ctx.sessions.meta(id).cwd
     const policy = ctx.config.load().projectTrust ?? 'ask'
-    await mcpHost.reload(cwd, cwd ? isProjectTrusted(cwd, policy) : false)
+    await mcpHost.reload(cwd, cwd ? isProjectTrusted(cwd, policy) : false, id)
     return mcpHost.status()
   }
-  trustedHandle(IPC.mcpStatus, (_e, id: string) => mcpStatus(id))
-  trustedHandle(IPC.mcpReload, (_e, id: string) => mcpStatus(id))
+  trustedHandle(IPC.mcpStatus, globalScoped((_e, id: string) => mcpStatus(id)))
+  trustedHandle(IPC.mcpReload, globalScoped((_e, id: string) => mcpStatus(id)))
+  // 技能管理（与 agent 的 skills 工具读写同一批文件，格式互相兼容）
+  trustedHandle(IPC.skillsList, (): SkillInfo[] => skillsList())
+  trustedHandle(IPC.skillsRead, (_e, rawId: string): SkillDetail => skillsRead(String(rawId ?? '')))
+  trustedHandle(
+    IPC.skillsWrite,
+    globalScoped((_e, rawId: string, description: string, body: string): SkillInfo[] =>
+      skillsWrite(String(rawId ?? ''), String(description ?? ''), String(body ?? ''))
+    )
+  )
+  trustedHandle(IPC.skillsDelete, globalScoped((_e, rawId: string): SkillInfo[] => skillsDelete(String(rawId ?? ''))))
+  // 显式授权：等待该 server 的授权会话完成（授权是用户动作，不在连接路径里阻塞）
+  trustedHandle(IPC.mcpAuthorize, async (_e, rawId: string, rawName: string): Promise<boolean> => {
+    const id = assertSessionId(rawId)
+    const name = String(rawName ?? '')
+    const ok = await mcpHost.authorizeByName(name)
+    if (ok) await mcpStatus(id)
+    return ok
+  })
 
   trustedHandle(
     IPC.chatSend,
-    (_e, id: string, text: string, attachments?: unknown, mode?: 'steer' | 'followUp'): SendResult => {
-      return ctx.runner.send(id, String(text ?? ''), attachments, mode)
-    }
+    sessionScoped(
+      (
+        _e,
+        id: string,
+        text: string,
+        attachments?: unknown,
+        mode?: 'steer' | 'followUp',
+        opts?: { expectedRunId?: string; clientId?: string }
+      ): SendResult => {
+        return ctx.runner.send(id, String(text ?? ''), attachments, mode, opts)
+      }
+    )
   )
 
   trustedHandle(IPC.chatTakeQueue, (_e, id: string): { id: string; text: string }[] => {
@@ -395,10 +484,13 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   })
 
   /** 重试上一步：回退一格重新生成，不新增 user 消息 */
-  trustedHandle(IPC.chatRetry, (_e, id: string): SessionView => {
-    ctx.runner.retry(id)
-    return ctx.sessions.view(id)
-  })
+  trustedHandle(
+    IPC.chatRetry,
+    sessionScoped((_e, id: string): SessionView => {
+      ctx.runner.retry(id)
+      return ctx.sessions.view(id)
+    })
+  )
 
   // ask 工具：渲染层把用户选择回填给等待中的提问（未知的 callId 忽略）
   trustedHandle(IPC.askAnswer, (_e, callId: string, choice: number, text: string): boolean =>
@@ -535,11 +627,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   )
 
   /** 上下文压缩：当前分支 → 摘要新分支（耗时模型调用，渲染层自行展示等待态） */
-  trustedHandle(IPC.sessionCompact, async (_e, rawId: string): Promise<SessionView> => {
+  trustedHandle(IPC.sessionCompact, sessionScoped(async (_e, rawId: string): Promise<SessionView> => {
     const id = assertSessionId(rawId)
     await ctx.runner.compact(id)
     return ctx.sessions.view(id)
-  })
+  }))
 
   // ask 工具：提问事件投递到窗口（渲染层弹卡片）
   bindAskDelivery((payload) => {
@@ -676,10 +768,12 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
    * OpenAI OAuth 登录：起本地回调服务 → 打开浏览器授权 → token 加密存进档案。
    * 全程最多 5 分钟；端口被占用（已有一次登录在进行）直接报错。
    */
+  const pendingLogins = new Map<string, LoginHandle>()
   trustedHandle(IPC.oauthLogin, async (_e, rawId: string): Promise<{ connected: true; account?: string }> => {
     const profileId = String(rawId ?? '')
     if (!ctx.config.profileById(profileId)) throw new Error(`档案不存在：${profileId}`)
     const login = startLogin({ open: (url) => void shell.openExternal(url) })
+    pendingLogins.set(profileId, login)
     try {
       const tokens = await login.promise
       ctx.config.setOAuth(profileId, tokens)
@@ -687,11 +781,16 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
       return { connected: true, account: tokens.account }
     } catch (err) {
       throw new Error(`OpenAI 登录失败：${(err as Error).message}`)
+    } finally {
+      pendingLogins.delete(profileId)
     }
   })
 
   trustedHandle(IPC.oauthLogout, (_e, rawId: string): void => {
     const profileId = String(rawId ?? '')
+    // 先取消进行中的登录：否则浏览器授权完成后会把刚删掉的凭据写回来（注销-复活竞态）
+    pendingLogins.get(profileId)?.cancel('用户已注销')
+    pendingLogins.delete(profileId)
     ctx.config.clearOAuth(profileId)
     logger.info('oauth.disconnected', { profile: profileId })
   })

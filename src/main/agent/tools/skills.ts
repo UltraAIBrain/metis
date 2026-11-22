@@ -13,7 +13,8 @@ import { asString, ToolError } from './util'
 const MAX_SKILLS = 100
 const MAX_BODY_CHARS = 12_000
 const MAX_DESC_CHARS = 160
-const ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/
+/** 技能 id 规则（管理 UI 与 agent 工具共用）：小写字母/数字开头，2–40 位 */
+export const SKILL_ID_RE = /^[a-z0-9][a-z0-9-]{1,39}$/
 
 interface Skill {
   id: string
@@ -47,7 +48,7 @@ export function loadSkills(): Skill[] {
   if (!existsSync(root)) return []
   const out: Skill[] = []
   for (const name of readdirSync(root)) {
-    if (!ID_RE.test(name)) continue
+    if (!SKILL_ID_RE.test(name)) continue
     const file = skillFile(name)
     if (!existsSync(file)) continue
     try {
@@ -108,7 +109,7 @@ export const skillsTool: AgentTool = {
 
     if (action === 'read') {
       if (!id) throw new ToolError('action=read 需要 id')
-      if (!ID_RE.test(id)) throw new ToolError('技能 id 只能是小写字母/数字/连字符（2–40 字符）')
+      if (!SKILL_ID_RE.test(id)) throw new ToolError('技能 id 只能是小写字母/数字/连字符（2–40 字符）')
       const file = skillFile(id)
       if (!existsSync(file)) throw new ToolError(`没有这个技能：${id}（先 list 查看）`)
       const s = parseSkill(id, readFileSync(file, 'utf8'), Date.now())
@@ -117,7 +118,7 @@ export const skillsTool: AgentTool = {
 
     if (action === 'write') {
       if (!id) throw new ToolError('action=write 需要 id')
-      if (!ID_RE.test(id)) throw new ToolError('技能 id 只能是小写字母/数字/连字符（2–40 字符）')
+      if (!SKILL_ID_RE.test(id)) throw new ToolError('技能 id 只能是小写字母/数字/连字符（2–40 字符）')
       const description = asString(input, 'description', { fallback: '' }).trim().slice(0, MAX_DESC_CHARS)
       const body = asString(input, 'content', { required: true }).trim()
       if (!description) throw new ToolError('write 需要 description（一句话说明适用场景）')

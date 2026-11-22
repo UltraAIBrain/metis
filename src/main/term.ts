@@ -28,7 +28,9 @@ interface TermProc {
   outTail: Buffer
   errTail: Buffer
   /** 输出侧的 GBK 连续态：一旦某个 chunk 判定为 GBK，后续同源 chunk 也按 GBK 解（中英混排不来回跳） */
-  gbkMode: boolean
+  /** stdout/stderr 各自的 GBK 回退标志：一段 GBK 不应永久污染另一条流的 UTF-8 解码 */
+  gbkOut: boolean
+  gbkErr: boolean
 }
 
 const SHELL_KINDS: Exclude<TermShellKind, 'auto'>[] = ['powershell', 'pwsh', 'cmd', 'bash']
@@ -153,14 +155,18 @@ class TermHost {
     }
     if (!body.length) return ''
     let text: string
-    if (proc.gbkMode) {
+    // GBK 判定按流分离：stderr 出现 GBK（PSReadline 警告、老版原生工具）时
+    // 不能污染 stdout 的 UTF-8 解码——两者编码常常真的不同
+    const gbkMode = isErr ? proc.gbkErr : proc.gbkOut
+    if (gbkMode) {
       text = gbkDecoder.decode(body)
     } else {
       try {
         text = utf8Strict.decode(body)
       } catch {
         text = gbkDecoder.decode(body)
-        proc.gbkMode = true
+        if (isErr) proc.gbkErr = true
+        else proc.gbkOut = true
       }
     }
     // 解不出来的字符直接丢弃，不渲染成乱码方块
@@ -195,7 +201,8 @@ class TermHost {
       shellKind,
       outTail: Buffer.alloc(0),
       errTail: Buffer.alloc(0),
-      gbkMode: false
+      gbkOut: false,
+      gbkErr: false
     }
 
     // 启动程序字面量分派：Windows 用固定系统 shell 名（pwsh 走 PATH 解析，WindowsApps 别名在
@@ -216,6 +223,11 @@ class TermHost {
     }
 
     proc.child = child
+    // shell 退出后仍可能有在途写入（批量粘贴多行命令时尤其容易）：
+    // stdin 上没有监听者时 EPIPE / write-after-end 会变成未捕获异常击穿主进程。
+    child.stdin?.on('error', () => {
+      /* 进程已退出，写入失败属预期；alive 标志由 exit/error 事件负责翻转 */
+    })
     // spawn 同步抛错时不能留下 alive:true 但 child 为空的记录，否则后续 spawn 永远复用坏状态。
     this.procs.set(sessionId, proc)
 

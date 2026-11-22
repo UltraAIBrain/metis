@@ -40,11 +40,18 @@ export const editTool: AgentTool = {
     }
 
     const before = readFileSync(abs, 'utf8')
+    // Windows 文件多为 CRLF，而 read 展示的行不含 \r——模型按展示内容拼的 old_string 会失配。
+    // 统一在 \n 视图上做匹配与替换，写回时还原文件原有的换行风格。
+    const hadCrlf = before.includes('\r\n')
+    const beforeView = before.replace(/\r\n/g, '\n')
+    const oldView = oldStr.replace(/\r\n/g, '\n')
+    const newView = newStr.replace(/\r\n/g, '\n')
+
     const occurrences: number[] = []
-    let idx = before.indexOf(oldStr)
+    let idx = beforeView.indexOf(oldView)
     while (idx !== -1 && occurrences.length < 50) {
       occurrences.push(idx)
-      idx = before.indexOf(oldStr, idx + oldStr.length)
+      idx = beforeView.indexOf(oldView, idx + oldView.length)
     }
 
     if (occurrences.length === 0) {
@@ -60,7 +67,10 @@ export const editTool: AgentTool = {
       }
     }
 
-    const after = replaceAll ? before.split(oldStr).join(newStr) : before.replace(oldStr, newStr)
+    // 不用 String.prototype.replace：new_string 里的 $& / $` / $' 会被当成替换模式展开，静默写坏文件。
+    // 走到这里已保证 occurrences === 1 或 replaceAll，split/join 两条路径语义一致。
+    const afterView = beforeView.split(oldView).join(newView)
+    const after = hadCrlf ? afterView.replace(/\n/g, '\r\n') : afterView
     atomicWriteFile(abs, after)
 
     const diff = diffText(before, after, rel)

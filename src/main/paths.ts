@@ -60,7 +60,6 @@ export function migrateLegacyData(legacyRoot: string): number {
   const target = getDataDir()
   if (!legacyRoot || resolve(legacyRoot) === target) return 0
   if (!existsSync(legacyRoot)) return 0
-  if (existsSync(paths.config())) return 0 // 新目录已有配置，不覆盖
 
   const items = [
     'config.json',
@@ -83,6 +82,9 @@ export function migrateLegacyData(legacyRoot: string): number {
   for (const item of items) {
     const src = join(legacyRoot, item)
     if (!existsSync(src)) continue
+    // 逐项「已存在即跳过」：config 存在只代表它迁过了，sessions/logs 照常补搬；
+    // 部分迁移（上次中途失败）不再卡死，也不会用旧数据覆盖新目录里的现状
+    if (existsSync(join(target, item))) continue
     try {
       cpSync(src, join(target, item), { recursive: true })
       moved++

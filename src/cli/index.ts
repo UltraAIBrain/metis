@@ -2540,6 +2540,9 @@ function runRpc(): void {
   const done = (): void => {
     rl.close()
     headlessSink = null
+    // 先中止运行中的任务再退：否则 detached 的 bash 子进程成孤儿，
+    // 且收尾事件在 headlessSink 置空后会以纯文本污染本应一行一个 JSON 的 stdout
+    runner.abortAll()
     exitSoon(0)
   }
   rl.on('line', (line) => {
@@ -2648,7 +2651,8 @@ async function main(): Promise<void> {
   pluginHost.reload()
   runner = new AgentRunner(sessions, config, logger, (e) => {
     if (headlessSink) headlessSink(e)
-    else renderEvent(e)
+    else if (!quitting) renderEvent(e)
+    // quitting 之后（RPC shutdown / 退出中）不再往 stdout 写非 JSONL 文本
   })
 
   // 选定起始会话：--session 指定 > 上次使用的 > 最新的 > 新建
@@ -2738,6 +2742,9 @@ async function main(): Promise<void> {
       disableKeyMask()
       loginPanelOpen = false
       loginPanelReserved = false
+      // 登录态是带着 suspendHistory() 进去的：这里清场必须把历史还回去，
+      // 否则 suspendHistory 因残留标记永久早退，↑↓ 会把历史行拉进命令面板
+      restoreHistory()
       rlRef?.setPrompt(PROMPT)
       clearEditorLine()
       replPrompt()

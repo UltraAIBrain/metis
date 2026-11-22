@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { atomicWriteFile } from './atomic-write'
+import { withFileLock } from './file-lock'
 
 import type {
   ConfigPatch,
@@ -66,6 +67,8 @@ export interface StoredConfig {
   projectTrust?: ProjectTrustPolicy
   /** MCP sampling 授权策略；默认逐次询问 */
   mcpSampling?: McpSamplingPolicy
+  /** 敏感文件（.env/密钥/凭据类）读取策略；默认拒绝 */
+  sensitiveFiles?: 'block' | 'allow'
   lastSessionId?: string
   window?: { width: number; height: number; x?: number; y?: number; maximized?: boolean }
 }
@@ -152,7 +155,8 @@ export class ConfigStore {
       thinking: 'high',
       autoCompact: true,
       projectTrust: 'ask',
-      mcpSampling: 'ask'
+      mcpSampling: 'ask',
+      sensitiveFiles: 'block'
     }
   }
 
@@ -248,6 +252,7 @@ export class ConfigStore {
         raw.mcpSampling === 'always' || raw.mcpSampling === 'never' || raw.mcpSampling === 'ask'
           ? raw.mcpSampling
           : d.mcpSampling,
+      sensitiveFiles: raw.sensitiveFiles === 'allow' ? 'allow' : 'block',
       lastSessionId: typeof raw.lastSessionId === 'string' ? raw.lastSessionId : undefined,
       window: raw.window
     }
@@ -257,7 +262,10 @@ export class ConfigStore {
     const cfg = this.load()
     try {
       mkdirSync(dirname(this.file), { recursive: true })
-      atomicWriteFile(this.file, JSON.stringify(cfg, null, 2))
+      // 跨进程互斥：桌面端与 CLI 共用数据目录，config.json 的整写不能交错
+      withFileLock(`${this.file}.lock`, () => {
+        atomicWriteFile(this.file, JSON.stringify(cfg, null, 2))
+      })
       this.existedAtLoad = true
     } catch (err) {
       // 写失败时丢弃内存缓存：cache 里的 cfg 已被就地修改，保留会让内存与磁盘持续不一致
@@ -265,6 +273,15 @@ export class ConfigStore {
       logger.error('config.write_failed', err)
       throw new Error('配置保存失败，请检查磁盘权限')
     }
+  }
+
+  /**
+   * 写路径专用读：先丢缓存再从磁盘读。
+   * 另一进程（CLI↔桌面）刚写入的配置（如轮换后的 refreshToken）不至于被本进程的旧缓存整写覆盖。
+   */
+  loadFresh(): StoredConfig {
+    this.cache = null
+    return this.load()
   }
 
   activeProfile(): StoredProfile {
@@ -277,7 +294,7 @@ export class ConfigStore {
   }
 
   patch(p: ConfigPatch): StoredConfig {
-    const cfg = this.load()
+    const cfg = this.loadFresh()
 
     if (p.temperature !== undefined) {
       const value = Number(p.temperature)
@@ -293,6 +310,7 @@ export class ConfigStore {
     if (p.mcpSampling === 'ask' || p.mcpSampling === 'always' || p.mcpSampling === 'never') {
       cfg.mcpSampling = p.mcpSampling
     }
+    if (p.sensitiveFiles === 'block' || p.sensitiveFiles === 'allow') cfg.sensitiveFiles = p.sensitiveFiles
     if (p.maxTokens !== undefined) {
       const value = Number(p.maxTokens)
       if (!Number.isFinite(value)) throw new Error('输出上限必须是有限数值')
@@ -426,6 +444,7 @@ export class ConfigStore {
 
   /** 存 OAuth 凭据（整体加密成一个 JSON 串；access/refresh token 都不出主进程明文） */
   setOAuth(profileId: string, tokens: { accessToken: string; refreshToken: string; expiresAt?: number; account?: string }): void {
+    this.loadFresh()
     const profile = this.profileById(profileId)
     if (!profile) throw new Error(`档案不存在：${profileId}`)
     profile.oauth = this.box.encrypt(JSON.stringify(tokens))
@@ -433,6 +452,7 @@ export class ConfigStore {
   }
 
   clearOAuth(profileId: string): void {
+    this.loadFresh()
     const profile = this.profileById(profileId)
     if (!profile) return
     delete profile.oauth
@@ -500,6 +520,7 @@ export class ConfigStore {
       autoCompact: cfg.autoCompact !== false,
       projectTrust: cfg.projectTrust ?? 'ask',
       mcpSampling: cfg.mcpSampling ?? 'ask',
+      sensitiveFiles: cfg.sensitiveFiles ?? 'block',
       lastSessionId: cfg.lastSessionId
     }
   }

@@ -1,7 +1,7 @@
 import type { Block, Message, StopReason, ToolSpec, Usage } from '@shared/types'
 import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
-import { ensureOk, request, safeJsonParse, sseData } from './sse'
+import { ensureOk, parseToolArgs, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
 import { isRenderable, isUnsupportedParamError, supportsEffort, textOf } from './types'
 
@@ -130,12 +130,18 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
         })
 
       let res = await post(body)
-      // 兼容层不认某参数时按报错逐个剔除重试（reasoning_effort 优先，其次 tool_choice），最多两轮
-      const droppable: string[] = wantsEffort ? ['reasoning_effort', 'tool_choice'] : ['tool_choice']
+      // 兼容层不认某参数时按报错剔除重试，最多两轮。先按报错里的字段名精确剔除
+      // （否则 400 由 stream_options 引起时会把 reasoning_effort/tool_choice 白删两轮），
+      // 报错里没有字段名再按固定顺序；stream_options（include_usage）是兼容网关的常见雷区。
+      const droppable: string[] = wantsEffort
+        ? ['reasoning_effort', 'tool_choice', 'stream_options']
+        : ['tool_choice', 'stream_options']
       for (let guard = 0; guard < 2 && !res.ok && res.status === 400; guard++) {
         const text = await res.text()
         if (!isUnsupportedParamError(text)) throw classifyHttp(res.status, text)
-        const param = droppable.find((p) => p in body)
+        const named = text.match(/(?:unknown field|unrecognized|unsupported|invalid)[^'"]*['"](\w+)['"]/)?.[1]
+        const candidates = named && droppable.includes(named) ? [named, ...droppable.filter((p) => p !== named)] : droppable
+        const param = candidates.find((p) => p in body)
         if (!param) throw classifyHttp(res.status, text)
         delete body[param]
         droppable.splice(droppable.indexOf(param), 1)
@@ -163,8 +169,17 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
         const error = json.error as { message?: string; type?: string } | undefined
         if (error) throw new AgentFailure('bad_response', `模型服务错误：${error.message ?? JSON.stringify(error)}`)
 
-        const rawUsage = json.usage as { prompt_tokens?: number; completion_tokens?: number } | null | undefined
-        if (rawUsage) usage = { input: rawUsage.prompt_tokens ?? 0, output: rawUsage.completion_tokens ?? 0 }
+        const rawUsage = json.usage as {
+          prompt_tokens?: number
+          completion_tokens?: number
+          prompt_tokens_details?: { cached_tokens?: number }
+        } | null | undefined
+        if (rawUsage)
+          usage = {
+            input: rawUsage.prompt_tokens ?? 0,
+            output: rawUsage.completion_tokens ?? 0,
+            cachedInput: rawUsage.prompt_tokens_details?.cached_tokens
+          }
 
         const choices = json.choices as
           | {
@@ -213,7 +228,7 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
           type: 'tool_use',
           id: call.id || `call_${index}_${Date.now().toString(36)}`,
           name: call.name,
-          input: safeJsonParse(call.args)
+          input: parseToolArgs(call.args, finish === 'length')
         })
       }
 

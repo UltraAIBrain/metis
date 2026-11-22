@@ -20,6 +20,7 @@ interface SseOptions {
  */
 export async function* sseData(res: Response, opts: SseOptions = {}): AsyncGenerator<string> {
   if (!res.body) throw new AgentFailure('bad_response', '模型服务返回了空响应体')
+  const startedAt = Date.now()
   const reader = res.body.getReader()
   const decoder = new TextDecoder('utf-8')
   const idleMs = opts.idleMs ?? IDLE_TIMEOUT_MS
@@ -84,9 +85,25 @@ export async function* sseData(res: Response, opts: SseOptions = {}): AsyncGener
     } catch {
       /* 已关闭 */
     }
-    throw err
+    if (err instanceof AgentFailure) throw err
+    // 用户主动中止保持原样——重试层会先检查 signal.aborted，不把中止当网络错误
+    if (opts.signal?.aborted || (err as Error)?.name === 'AbortError') throw err
+    // body 中段的 socket 断开（代理/网关掐长连接）也走统一分类：
+    // 否则裸 TypeError: terminated 既不重试（即使一个 token 都没推）也不可读
+    throw networkFailure(err, res.url || '', Date.now() - startedAt)
   } finally {
-    reader.releaseLock()
+    // 正常结束（[DONE]/done）也要取消：服务器发完仍保持 chunked 连接时，
+    // 不 cancel 会滞留连接；cancel 会同时释放锁，releaseLock 兜底容错
+    try {
+      await reader.cancel()
+    } catch {
+      /* 已关闭 */
+    }
+    try {
+      reader.releaseLock()
+    } catch {
+      /* cancel 已释放 */
+    }
   }
 }
 
@@ -95,7 +112,11 @@ export async function ensureOk(res: Response): Promise<void> {
   if (res.ok) return
   let body = ''
   try {
-    body = await res.text()
+    // 读错误响应体也要有界：服务器返回错误状态后挂起不发体时，不能永久等
+    body = await Promise.race([
+      res.text(),
+      new Promise<string>((_, reject) => setTimeout(() => reject(new Error('读取错误响应体超时')), 10_000))
+    ])
   } catch {
     /* 忽略读取失败 */
   }
@@ -150,4 +171,21 @@ export function safeJsonParse(text: string): Record<string, unknown> {
     'bad_response',
     `模型返回了无法解析的工具参数（${text.slice(0, 200) || '空'}），已取消本次工具调用`
   )
+}
+
+/**
+ * 工具参数解析（截断感知）：输出因长度上限截断时参数 JSON 可能只写了一半，
+ * 此时硬失败会丢弃整个流（含已流出的正文与其他完整调用），runner 的
+ * "maxTokens+toolUse → 补可重发错误结果" 兜底反而变成死代码。截断时解析失败
+ * 返回空对象，让兜底路径接管；非截断的破损参数仍然硬失败。
+ */
+export function parseToolArgs(text: string, truncated: boolean): Record<string, unknown> {
+  if (!truncated) return safeJsonParse(text)
+  try {
+    const v = JSON.parse(text) as unknown
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, unknown>
+  } catch {
+    /* 截断产生的残缺 JSON：交给 runner 的 maxTokens 兜底 */
+  }
+  return {}
 }

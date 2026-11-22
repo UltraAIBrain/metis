@@ -27,6 +27,8 @@ export interface McpElicitField {
   /** 枚举候选值（来自 enum）；为空表示自由输入 */
   options?: string[]
   required?: boolean
+  /** schema 声明的值类型；UI 输入是字符串，回填时按它转换（server 按原类型校验） */
+  valueType?: 'string' | 'number' | 'boolean'
 }
 
 /** MCP server 在设置页的状态快照 */
@@ -50,6 +52,8 @@ export type ThinkingEffort = 'low' | 'high' | 'max'
 export interface Usage {
   input: number
   output: number
+  /** 命中缓存的输入 token（0.1x 计价）：OpenAI prompt_tokens_details.cached_tokens / Anthropic cache_read */
+  cachedInput?: number
 }
 
 /** 助手输出中的内容块：文本或工具调用。 */
@@ -231,6 +235,18 @@ export interface ModelOption {
   metaSource?: 'api' | 'catalog'
 }
 
+/** 技能条目（设置 → 技能 的列表行）：~/.metis/skills/<id>/SKILL.md */
+export interface SkillInfo {
+  id: string
+  description: string
+  /** 正文字符数（不含 frontmatter） */
+  chars: number
+  updatedAt: number
+}
+
+/** 技能全文（读取/编辑用） */
+export type SkillDetail = SkillInfo & { body: string }
+
 /** 一个提供商档案：同一家厂商的 baseUrl + key + 模型缓存绑定在一起 */
 export interface PublicProfile {
   id: string
@@ -261,6 +277,8 @@ export interface PublicConfig {
   autoCompact: boolean
   projectTrust: ProjectTrustPolicy
   mcpSampling: McpSamplingPolicy
+  /** 敏感文件（.env/密钥/凭据类）读取策略：block（默认）| allow */
+  sensitiveFiles: 'block' | 'allow'
   lastSessionId?: string
 }
 
@@ -286,6 +304,7 @@ export interface ConfigPatch {
   autoCompact?: boolean
   projectTrust?: ProjectTrustPolicy
   mcpSampling?: McpSamplingPolicy
+  sensitiveFiles?: 'block' | 'allow'
 }
 
 export interface ModelListRequest {
@@ -429,9 +448,21 @@ export interface Bootstrap {
   running: string[]
 }
 
-export interface SendResult {
+/**
+ * 发送结果分型（对齐 Codex 的 StartOrSteer 语义）：
+ * started = 空闲时新开 run；steered = 注入运行中 run 的下一步；
+ * followUpQueued = 排队待任务结束后提交；declined = 拒绝——
+ * **declined 既不落盘也不入队**，调用方自己决定重试还是提示。
+ */
+export type SendOutcome =
+  | { type: 'started'; runId: string; message: Message }
+  | { type: 'steered'; runId: string; pending: number }
+  | { type: 'followUpQueued'; queuedId: string; pending: number }
+  | { type: 'declined'; reason: 'expected-run-mismatch' }
+
+export type SendResult = SendOutcome & {
+  /** 兼容字段：steered / followUpQueued 为 true，started / declined 为 false */
   queued: boolean
-  message?: Message
 }
 
 /** 渲染层通过文件选择框拿到的附件（只有字节与元数据，尚未暂存） */

@@ -320,6 +320,7 @@ class PluginHost {
         const patch = afterTool({ tool, input, result: current })
         if (!patch) continue
         current = {
+          ...current,
           content: typeof patch.content === 'string' ? patch.content : current.content,
           isError: typeof patch.isError === 'boolean' ? patch.isError : current.isError,
           meta: patch.meta ?? current.meta

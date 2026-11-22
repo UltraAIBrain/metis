@@ -10,6 +10,7 @@ import { repomindTool } from './repomind'
 import { skillsTool } from './skills'
 import { fetchTool } from './fetch'
 import { askTool } from './ask'
+import { scheduleTool } from './schedule'
 import { ToolError } from './util'
 import { pluginHost } from '../../plugins'
 import { mcpHost } from '../../mcp'
@@ -30,7 +31,8 @@ export const BUILTIN_TOOLS: AgentTool[] = [
   skillsTool,
   repomindTool,
   fetchTool,
-  askTool
+  askTool,
+  scheduleTool
 ]
 
 /** task 只给主循环用：子智能体不能再派生子智能体，防止无限递归 */
@@ -38,9 +40,10 @@ const SUB_EXCLUDE = new Set(['task'])
 
 const MEMORY_TOOL = 'memory'
 const SKILLS_TOOL = 'skills'
+const SCHEDULE_TOOL = 'schedule'
 
-/** 记忆与技能会持久化数据，不提供给只读子智能体。 */
-const CURATED_TOOLS = [MEMORY_TOOL, SKILLS_TOOL]
+/** 会写持久化数据的工具，不提供给只读子智能体（定时任务还会凭空触发未来的 run）。 */
+const CURATED_TOOLS = [MEMORY_TOOL, SKILLS_TOOL, SCHEDULE_TOOL]
 
 /** shell 能任意写文件，不能作为 explore/plan 的只读工具。 */
 const SUB_TYPE_EXCLUDE: Record<string, Set<string>> = {

@@ -1,7 +1,7 @@
 import type { Block, Message, StopReason, ToolSpec, Usage } from '@shared/types'
 import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
-import { ensureOk, request, safeJsonParse, sseData } from './sse'
+import { ensureOk, parseToolArgs, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
 import { isRenderable, isUnsupportedParamError, supportsEffort, textOf } from './types'
 
@@ -106,12 +106,14 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
         })
 
       let res = await post(body)
-      // 参数不认识时按 openai 适配器同款策略降级（reasoning 优先，其次 tool_choice）
+      // 参数不认识时按 openai 适配器同款策略降级：先按报错字段名精确剔除，再按固定顺序
       const droppable: string[] = wantsEffort ? ['reasoning', 'tool_choice'] : ['tool_choice']
       for (let guard = 0; guard < 2 && !res.ok && res.status === 400; guard++) {
         const text = await res.text()
         if (!isUnsupportedParamError(text)) throw classifyHttp(res.status, text)
-        const param = droppable.find((p) => p in body)
+        const named = text.match(/(?:unknown field|unrecognized|unsupported|invalid)[^'"]*['"](\w+)['"]/)?.[1]
+        const candidates = named && droppable.includes(named) ? [named, ...droppable.filter((p) => p !== named)] : droppable
+        const param = candidates.find((p) => p in body)
         if (!param) throw classifyHttp(res.status, text)
         delete body[param]
         droppable.splice(droppable.indexOf(param), 1)
@@ -201,7 +203,12 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
       if (text) blocks.push({ type: 'text', text })
       for (const acc of calls.values()) {
         if (!acc.name) continue
-        blocks.push({ type: 'tool_use', id: acc.callId, name: acc.name, input: safeJsonParse(acc.args) })
+        blocks.push({
+          type: 'tool_use',
+          id: acc.callId,
+          name: acc.name,
+          input: parseToolArgs(acc.args, finish === 'incomplete' && incompleteReason.includes('max_output'))
+        })
       }
 
       const hasTools = blocks.some((b) => b.type === 'tool_use')

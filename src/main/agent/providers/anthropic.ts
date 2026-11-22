@@ -1,7 +1,7 @@
 import type { Block, Message, StopReason, Usage } from '@shared/types'
 import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
-import { ensureOk, request, safeJsonParse, sseData } from './sse'
+import { ensureOk, parseToolArgs, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
 import { isRenderable, isUnsupportedParamError, supportsAnthropicEffort, textOf } from './types'
 
@@ -150,8 +150,15 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
 
         switch (evt.type) {
           case 'message_start': {
-            const u = (evt.message as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined)?.usage
-            if (u) usage = { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0 }
+            const u = (evt.message as {
+              usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number }
+            } | undefined)?.usage
+            if (u)
+              usage = {
+                input: u.input_tokens ?? 0,
+                output: u.output_tokens ?? 0,
+                cachedInput: u.cache_read_input_tokens
+              }
             break
           }
           case 'content_block_start': {
@@ -221,7 +228,7 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
           type: 'tool_use',
           id: call.id || `toolu_${index}_${Date.now().toString(36)}`,
           name: call.name,
-          input: call.json ? safeJsonParse(call.json) : call.input ?? {}
+          input: call.json ? parseToolArgs(call.json, stop === 'max_tokens') : call.input ?? {}
         })
       }
 

@@ -24,10 +24,12 @@ export interface McpElicitRequest {
 
 export interface McpElicitAnswer {
   action: 'accept' | 'decline'
-  content?: Record<string, string>
+  content?: Record<string, string | number | boolean>
 }
 
 interface PendingElicit {
+  sessionId: string
+  fields: McpElicitField[]
   resolve: (answer: McpElicitAnswer) => void
   reject: (err: Error) => void
 }
@@ -46,6 +48,20 @@ export function bindElicitCloseDelivery(fn: typeof deliverClosed): void {
   deliverClosed = fn
 }
 
+/** UI 输入是字符串；按 schema 声明的类型转换，server 侧按原类型校验。 */
+function coerceValue(field: McpElicitField | undefined, raw: string): string | number | boolean {
+  if (field?.valueType === 'number') {
+    const n = Number(raw)
+    return Number.isFinite(n) ? n : raw
+  }
+  if (field?.valueType === 'boolean') {
+    const lower = raw.trim().toLowerCase()
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true
+    if (lower === 'false' || lower === '0' || lower === 'no') return false
+  }
+  return raw
+}
+
 /** 渲染层回填整个表单；action=decline 表示用户拒绝填写 */
 export function answerMcpElicit(
   callId: string,
@@ -56,10 +72,30 @@ export function answerMcpElicit(
   if (!p) return false
   if (action === 'accept' && content) {
     // 空字符串字段视为「留空跳过」，不进 content——两个 UI 都会上送全量字段，剔除统一在这里做
-    const filled = Object.fromEntries(Object.entries(content).filter(([, value]) => value.trim() !== ''))
+    const filled = Object.fromEntries(
+      Object.entries(content)
+        .filter(([, value]) => value.trim() !== '')
+        .map(([name, value]) => [name, coerceValue(p.fields.find((f) => f.name === name), value)])
+    )
     p.resolve({ action, content: filled })
   } else p.resolve({ action: 'decline' })
   return true
+}
+
+/**
+ * run 结束 / 会话删除时统一切掉该会话的未决表单（对齐 ask 的 abort 语义）：
+ * 表单由某次工具调用期间到达，run 已结束时再等用户答复只会挂到超时。
+ * 注意不要先 delete 再 reject：reject 内部的 cleanup 以「条目还在」为准，
+ * 预先删除会让底层 promise 永远不被兑现。
+ */
+export function cancelElicitsForSession(sessionId: string, reason: string): number {
+  let n = 0
+  for (const p of [...pending.values()]) {
+    if (p.sessionId !== sessionId) continue
+    p.reject(new Error(reason))
+    n++
+  }
+  return n
 }
 
 /** 从 MCP requestedSchema 解析出表单字段（截断保护在转换层做，UI 不再关心 schema） */
@@ -67,7 +103,10 @@ export function fieldsFromSchema(
   schema: unknown
 ): McpElicitField[] {
   const s = schema as
-    | { properties?: Record<string, { enum?: unknown[]; description?: unknown }>; required?: unknown }
+    | {
+        properties?: Record<string, { enum?: unknown[]; description?: unknown; type?: unknown }>
+        required?: unknown
+      }
     | undefined
   const properties = s?.properties ?? {}
   const requiredList = Array.isArray(s?.required) ? s.required : []
@@ -78,7 +117,13 @@ export function fieldsFromSchema(
       name,
       description: typeof field.description === 'string' ? field.description.slice(0, 300) : undefined,
       options: Array.isArray(field.enum) ? field.enum.map((value) => String(value)).slice(0, MAX_OPTIONS) : undefined,
-      required: requiredSet.has(name)
+      required: requiredSet.has(name),
+      valueType:
+        field.type === 'number' || field.type === 'integer'
+          ? 'number'
+          : field.type === 'boolean'
+            ? 'boolean'
+            : 'string'
     }))
 }
 
@@ -102,6 +147,8 @@ export function elicit(req: Omit<McpElicitRequest, 'callId'>): Promise<McpElicit
       return true
     }
     pending.set(callId, {
+      sessionId: req.sessionId,
+      fields: req.fields,
       resolve: (answer) => {
         if (cleanup()) resolve(answer)
       },

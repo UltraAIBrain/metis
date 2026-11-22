@@ -12,6 +12,7 @@ const TIMEOUT_MS = 10 * 60_000
 const MAX_OPTIONS = 4
 
 interface PendingAsk {
+  options: string[]
   resolve: (answer: string) => void
   reject: (err: Error) => void
 }
@@ -24,8 +25,12 @@ export function answerAsk(callId: string, choice: number, text: string): boolean
   const p = pending.get(callId)
   if (!p) return false
   const trimmed = text.trim()
-  if (choice >= 0) p.resolve(`用户选择了：${trimmed}`)
-  else p.resolve(trimmed ? `用户补充输入：${trimmed}` : '用户没有给出有效回答。')
+  // choice 越界视为无效回答（多窗口/旧卡片仍可能投递）：不能把不存在的选项说成"用户选择了"
+  if (choice >= 0 && choice < p.options.length) {
+    p.resolve(`用户选择了：${p.options[choice]}${trimmed ? `（补充：${trimmed}）` : ''}`)
+  } else {
+    p.resolve(trimmed ? `用户补充输入：${trimmed}` : '用户没有给出有效回答。')
+  }
   return true
 }
 
@@ -100,6 +105,7 @@ export const askTool: AgentTool = {
         pending.get(callId)?.reject(new ToolError('用户中止了任务，提问已取消'))
       }
       pending.set(callId, {
+        options,
         resolve: (answer) => {
           if (cleanup()) resolve(answer)
         },

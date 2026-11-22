@@ -13,7 +13,9 @@ export interface FileLockOptions {
 }
 
 export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOptions = {}): T {
-  const timeoutMs = opts.timeoutMs ?? 5_000
+  // 主线程同步自旋：等太久会冻结 Electron 的全部 IPC/渲染事件。
+  // 1500ms 覆盖正常的毫秒级读改写；超时错误提示另一端可能正在写。
+  const timeoutMs = opts.timeoutMs ?? 1_500
   const staleMs = opts.staleMs ?? 30_000
   mkdirSync(dirname(lockPath), { recursive: true })
   const started = Date.now()
@@ -27,14 +29,23 @@ export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOpt
       try {
         const st = statSync(lockPath)
         if (Date.now() - st.mtimeMs > staleMs) {
-          rmSync(lockPath, { recursive: true, force: true })
-          continue
+          // 双重确认：等待 50ms 后再查一次 mtime——避免两个等待者都看到旧锁、
+          // 后到者把先到者刚建的新锁删掉（双持锁）
+          const mtimeMs = st.mtimeMs
+          Atomics.wait(SLEEP, 0, 0, 50)
+          const re = statSync(lockPath)
+          if (re.mtimeMs === mtimeMs) {
+            rmSync(lockPath, { recursive: true, force: true })
+            continue
+          }
         }
       } catch (statErr) {
         if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') continue
         throw statErr
       }
-      if (Date.now() - started > timeoutMs) throw new Error(`等待文件锁超时：${lockPath}`)
+      if (Date.now() - started > timeoutMs) {
+        throw new Error(`等待文件锁超时：${lockPath}（另一端（桌面/CLI）可能正在写同一文件）`)
+      }
       Atomics.wait(SLEEP, 0, 0, 20)
     }
   }

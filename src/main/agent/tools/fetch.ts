@@ -1,3 +1,4 @@
+import { lookup } from 'node:dns'
 import type { AgentTool, ToolContext, ToolResult } from './types'
 import { asString, ToolError } from './util'
 
@@ -10,6 +11,49 @@ import { asString, ToolError } from './util'
 const TIMEOUT_MS = 20_000
 const MAX_BODY_BYTES = 400_000
 const MAX_OUT_CHARS = 30_000
+const MAX_REDIRECTS = 5
+
+/** IPv4/IPv6 私网、回环、链路本地、保留段的判定——fetch 只面向公网文档。 */
+function isPrivateIp(ip: string): boolean {
+  if (ip.includes(':')) {
+    const lower = ip.toLowerCase()
+    if (lower === '::1' || lower === '::') return true
+    if (lower.startsWith('::ffff:')) return isPrivateIp(lower.slice(7))
+    // fc00::/7（唯一本地）、fe80::/10（链路本地）
+    const [h1] = lower.split(':')
+    const first = Number.parseInt(h1, 16)
+    if ((first & 0xfe00) === 0xfc00) return true
+    if ((first & 0xffc0) === 0xfe80) return true
+    return false
+  }
+  const parts = ip.split('.').map((n) => Number.parseInt(n, 10))
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return true
+  const [a, b] = parts as [number, number]
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 169 && b === 254) return true // 云 metadata 服务在 169.254.169.254
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true // CGNAT
+  return false
+}
+
+/** DNS 解析目标主机并拒绝私网地址；DNS 失败按拒绝处理（fail-closed）。 */
+async function assertPublicHost(hostname: string): Promise<void> {
+  let addresses: { address: string }[]
+  try {
+    addresses = await new Promise<{ address: string }[]>((resolve, reject) => {
+      lookup(hostname, { all: true }, (err, list) => (err ? reject(err) : resolve(list)))
+    })
+  } catch {
+    throw new ToolError(`无法解析主机：${hostname}（DNS 查询失败按拒绝处理）`)
+  }
+  if (!addresses.length) throw new ToolError(`主机没有任何解析结果：${hostname}`)
+  for (const { address } of addresses) {
+    if (isPrivateIp(address)) {
+      throw new ToolError(`拒绝访问内网地址：${hostname} → ${address}（fetch 只允许公网目标）`)
+    }
+  }
+}
 
 const ENTITIES: Record<string, string> = {
   '&amp;': '&',
@@ -41,7 +85,7 @@ function decodeEntities(s: string): string {
 }
 
 /** HTML → 文本：去 script/style/head 噪音，标签换空格，压缩空行；顺带取 <title> */
-function htmlToText(html: string): { title: string; text: string } {
+export function htmlToText(html: string): { title: string; text: string } {
   const title = (html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '').trim()
   const stripped = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
@@ -91,19 +135,35 @@ export const fetchTool: AgentTool = {
       ctx.signal.aborted ? `请求已中止：${url}` : `请求超时（${TIMEOUT_MS / 1000}s）：${url}`
     const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(TIMEOUT_MS)])
 
-    let res: Response
+    // 手动跟随重定向：每一跳都重新做 DNS/私网判定（重定向是 SSRF 绕过私网校验的经典通道）
+    let res: Response | undefined
     try {
-      res = await fetch(parsed.toString(), {
-        method: 'GET',
-        redirect: 'follow',
-        signal,
-        headers: { 'user-agent': 'Mozilla/5.0 (compatible; MetisAgent/1.0)' }
-      })
+      let target = parsed.toString()
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        const hopUrl = new URL(target)
+        await assertPublicHost(hopUrl.hostname)
+        const current = await fetch(target, {
+          method: 'GET',
+          redirect: 'manual',
+          signal,
+          headers: { 'user-agent': 'Mozilla/5.0 (compatible; MetisAgent/1.0)' }
+        })
+        const location = current.headers.get('location')
+        if (hop < MAX_REDIRECTS && current.status >= 300 && current.status < 400 && location) {
+          target = new URL(location, target).toString()
+          continue
+        }
+        res = current
+        break
+      }
+      if (!res) throw new ToolError(`重定向次数超过 ${MAX_REDIRECTS}，已中止。`)
     } catch (err) {
+      if (err instanceof ToolError) throw err
       const name = (err as Error).name
       if (name === 'TimeoutError' || name === 'AbortError') throw new ToolError(abortMessage())
       throw new ToolError(`请求失败：${(err as Error).message}`)
     }
+    parsed = new URL(res.url || parsed.toString())
 
     if (!res.ok) {
       let snippet = ''

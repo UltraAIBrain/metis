@@ -6,7 +6,7 @@ import { AgentRunner } from './agent/runner'
 import { ProjectStore } from './projects'
 import { logger } from './logger'
 import { mcpHost } from './mcp'
-import { elicit, fieldsFromSchema } from './mcp-elicit'
+import { cancelElicitsForSession, elicit, fieldsFromSchema } from './mcp-elicit'
 import { askTool } from './agent/tools/ask'
 import { paths } from './paths'
 
@@ -42,14 +42,22 @@ export class AppContext {
     this.config = new ConfigStore(createSecretBox(), paths.config())
     this.sessions = new SessionStore(paths.sessions())
     this.projects = new ProjectStore(paths.projectsFile())
-    this.runner = new AgentRunner(this.sessions, this.config, logger, (event) => this.emit(event))
+    this.runner = new AgentRunner(this.sessions, this.config, logger, (event) => {
+      // run 结束时统一切掉该会话未决的 MCP 表单（对齐 ask 的 abort 语义，
+      // 与渲染层 run_end 清 elicitQueue 同步），server 侧收到 cancel 而不是干等超时
+      if (event.type === 'run_end') {
+        cancelElicitsForSession(event.sessionId, 'MCP elicitation 已随本轮任务结束取消')
+      }
+      this.emit(event)
+    })
     // 用户级 MCP 启动时加载；项目级 MCP 在会话目录确定且信任后再加载。
     void mcpHost.reload(undefined, false)
-    mcpHost.setSamplingHandler(async (server, params) => {
+    mcpHost.setSamplingHandler(async (server, params, ownerSessionId) => {
       const policy = this.config.load().mcpSampling ?? 'ask'
       if (policy === 'never') throw new Error('MCP sampling 已在设置中禁用')
       if (policy === 'ask') {
-        const sessionId = this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
+        // 优先用发起连接的会话；多会话并行时不再猜 runningIds[0]
+        const sessionId = ownerSessionId ?? this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
         const cwd = sessionId ? this.sessions.meta(sessionId).cwd : process.cwd()
         // 完整列出全部消息（不截断条数），单条文本截 500 字符，授权前看到完整上下文
         const messages = Array.isArray(params.messages) ? params.messages : []
@@ -89,8 +97,8 @@ export class AppContext {
       }
       return this.runner.sampleFromMcp(server, params)
     })
-    mcpHost.setElicitationHandler(async (server, params) => {
-      const sessionId = this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
+    mcpHost.setElicitationHandler(async (server, params, ownerSessionId) => {
+      const sessionId = ownerSessionId ?? this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
       const message =
         typeof params.message === 'string' ? params.message.slice(0, 500) : 'MCP server 请求补充输入'
       const fields = fieldsFromSchema(params.requestedSchema)

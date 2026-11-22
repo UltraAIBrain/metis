@@ -14,6 +14,8 @@ export interface ToolContext {
   sessionId?: string
   /** 本次工具调用在父会话里的 id（runner 构造 ctx 时注入；插件工具的 ctx 没有） */
   callId?: string
+  /** 敏感文件（.env / 密钥 / 凭据类）的读取策略：block（默认，拒绝并说明）| allow */
+  sensitiveFiles?: 'block' | 'allow'
   /**
    * 派生一个子智能体执行独立子任务（只有 runner 构造的 ctx 会提供）。
    * 子智能体有独立的消息历史，完成后以文本汇报作为工具结果返回。

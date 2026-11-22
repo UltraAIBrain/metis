@@ -232,3 +232,15 @@ export function removeSchedule(id: string): void {
   store.tasks = store.tasks.filter((t) => t.id !== id)
   save(store)
 }
+
+/** 删除会话时清掉挂在该会话上的任务：否则到点 fire() 只会静默失败并被动禁用。 */
+export function removeSchedulesBySession(sessionId: string): number {
+  const store = load()
+  const kept = store.tasks.filter((t) => t.sessionId !== sessionId)
+  if (kept.length === store.tasks.length) return 0
+  const removed = store.tasks.length - kept.length
+  store.tasks = kept
+  save(store)
+  logger.info('schedule.removed_by_session', { sessionId, removed })
+  return removed
+}

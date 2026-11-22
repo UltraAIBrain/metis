@@ -63,10 +63,12 @@ const SERVER_BUDGET_MS = 60_000
 const MAX_RETRY_AFTER_MS = 60_000
 
 function backoff(failure: AgentFailure | null, attempt: number): { delay: number; budget: number } {
-  // 服务端明确给了 Retry-After 就照办，别自作聪明按自己的节奏撞墙
+  // 服务端明确给了 Retry-After 就照办，别自作聪明按自己的节奏撞墙。
+  // 但 0/过期日期解析出的 0ms 会让 5 次尝试瞬间打完（加深限流），保底 500ms + 抖动。
   if (failure?.retryAfterMs != null) {
+    const raw = Math.min(Math.max(failure.retryAfterMs, 0), MAX_RETRY_AFTER_MS)
     return {
-      delay: Math.min(Math.max(failure.retryAfterMs, 0), MAX_RETRY_AFTER_MS),
+      delay: Math.round(Math.max(raw, 500) * (0.8 + Math.random() * 0.4)),
       budget: SERVER_BUDGET_MS
     }
   }

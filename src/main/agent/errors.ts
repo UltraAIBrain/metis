@@ -11,11 +11,19 @@ export class AgentFailure extends Error {
   readonly code?: string
   /** 服务端要求的等待时长（Retry-After），仅限流/服务端错误会带 */
   readonly retryAfterMs?: number
+  /** 机器可读的结构化载荷（如 declined 的原因、被剔除的参数名），供 UI/CLI 按类型分发 */
+  readonly data?: Record<string, unknown>
 
   constructor(
     kind: ErrorKind,
     message: string,
-    opts: { status?: number; retryable?: boolean; code?: string; retryAfterMs?: number } = {}
+    opts: {
+      status?: number
+      retryable?: boolean
+      code?: string
+      retryAfterMs?: number
+      data?: Record<string, unknown>
+    } = {}
   ) {
     super(message)
     this.name = 'AgentFailure'
@@ -24,6 +32,7 @@ export class AgentFailure extends Error {
     this.retryable = opts.retryable ?? (kind === 'rate_limit' || kind === 'network' || kind === 'server')
     this.code = opts.code
     this.retryAfterMs = opts.retryAfterMs
+    this.data = opts.data
   }
 
   toAgentError(): AgentError {
@@ -200,6 +209,8 @@ export function classifyHttp(status: number, body: string, retryAfterMs?: number
   const snippet = detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`
   if (status === 401 || status === 403) return new AgentFailure('auth', snippet, { status })
   if (status === 429) return new AgentFailure('rate_limit', snippet, { status, retryAfterMs })
+  // 408 是服务端声明的请求超时：瞬态，按可重试的服务端错误处理（原先是默认分支的 bad_response）
+  if (status === 408) return new AgentFailure('server', snippet, { status, retryAfterMs })
   if (status === 400 || status === 413 || status === 422) {
     const contextish = /context|too long|maximum|token limit|exceed/i.test(detail)
     return new AgentFailure(contextish ? 'context' : 'bad_response', snippet, { status })

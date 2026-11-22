@@ -25,7 +25,9 @@ function save(file: TrustFile): void {
 }
 
 function canonical(dir: string): string {
-  return resolve(dir)
+  // 与 projects.ts 的 pathKey 同规则：Windows 路径大小写不敏感，不归一会导致同目录两个信任键
+  const abs = resolve(dir)
+  return process.platform === 'win32' ? abs.toLowerCase() : abs
 }
 
 /** 只检测 Metis 会加载的、可能影响模型或执行的项目级资源。 */

@@ -19,6 +19,8 @@ import type {
   SessionSearchHit,
   SessionSummary,
   SessionView,
+  SkillDetail,
+  SkillInfo,
   TermEvent,
   TermShellKind,
   ThinkingEffort,
@@ -68,6 +70,14 @@ const api = {
     ipcRenderer.invoke(IPC.sessionLabel, id, messageId, label),
   setProjectTrust: (id: string, trusted: boolean): Promise<boolean> =>
     ipcRenderer.invoke(IPC.sessionTrust, id, trusted),
+  projectTrustState: (
+    id: string
+  ): Promise<
+    | { hasDir: false }
+    | { hasDir: true; cwd: string; explicit: boolean | undefined; effective: boolean }
+  > => ipcRenderer.invoke(IPC.sessionTrustState, id),
+  clearProjectTrust: (id: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.projectTrustClear, id),
   setSessionModel: (id: string, profileId: string, model: string): Promise<SessionView> =>
     ipcRenderer.invoke(IPC.sessionModel, id, profileId, model),
 
@@ -76,8 +86,13 @@ const api = {
   /** 轨迹数据（面板内检查器，不弹保存框） */
   trajectoryData: (id: string): Promise<Trajectory> => ipcRenderer.invoke(IPC.sessionTrajectoryData, id),
 
-  send: (id: string, text: string, attachments?: Attachment[], mode?: 'steer' | 'followUp'): Promise<SendResult> =>
-    ipcRenderer.invoke(IPC.chatSend, id, text, attachments, mode),
+  send: (
+    id: string,
+    text: string,
+    attachments?: Attachment[],
+    mode?: 'steer' | 'followUp',
+    opts?: { expectedRunId?: string; clientId?: string }
+  ): Promise<SendResult> => ipcRenderer.invoke(IPC.chatSend, id, text, attachments, mode, opts),
   takeQueue: (id: string): Promise<{ id: string; text: string }[]> =>
     ipcRenderer.invoke(IPC.chatTakeQueue, id),
   abort: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.chatAbort, id),
@@ -140,6 +155,15 @@ const api = {
   reloadPlugins: (): Promise<PluginInfo[]> => ipcRenderer.invoke(IPC.pluginsReload),
   mcpStatus: (id: string): Promise<McpServerStatus[]> => ipcRenderer.invoke(IPC.mcpStatus, id),
   reloadMcp: (id: string): Promise<McpServerStatus[]> => ipcRenderer.invoke(IPC.mcpReload, id),
+  authorizeMcp: (id: string, name: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.mcpAuthorize, id, name),
+
+  /** 技能管理（设置 → 技能） */
+  listSkills: (): Promise<SkillInfo[]> => ipcRenderer.invoke(IPC.skillsList),
+  readSkill: (id: string): Promise<SkillDetail> => ipcRenderer.invoke(IPC.skillsRead, id),
+  writeSkill: (id: string, description: string, body: string): Promise<SkillInfo[]> =>
+    ipcRenderer.invoke(IPC.skillsWrite, id, description, body),
+  deleteSkill: (id: string): Promise<SkillInfo[]> => ipcRenderer.invoke(IPC.skillsDelete, id),
 
   /** 定时任务：列表 / 新建 / 更新（含启停）/ 删除 */
   listSchedules: (): Promise<ScheduleTask[]> => ipcRenderer.invoke(IPC.scheduleList),

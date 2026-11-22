@@ -30,9 +30,10 @@ function clip(text: string, max = 1600): string {
   return `${text.slice(0, max)}\n…（截断，全文见 JSON 导出）`
 }
 
-/** 内容里出现 ``` 时用更长的围栏，避免破坏 Markdown 结构 */
+/** 围栏长度按 CommonMark 规则取「正文最长反引号串 + 1」：任何内容都不会破坏结构 */
 function fenced(text: string): string {
-  const fence = text.includes('```') ? '````' : '```'
+  const longest = text.match(/`{2,}/g)?.reduce((max, run) => Math.max(max, run.length), 2) ?? 2
+  const fence = '`'.repeat(Math.max(3, longest + 1))
   return `${fence}\n${clip(text)}\n${fence}`
 }
 

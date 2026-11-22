@@ -12,7 +12,7 @@ import type {
   ToolMessage,
   ToolUseBlock
 } from '@shared/types'
-import { appendFileSync, existsSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import type { ConfigStore } from '../config'
 import type { Logger } from '../logger'
 import { lookupModel } from '../../shared/model-catalog'
@@ -29,7 +29,6 @@ import { pluginHost } from '../plugins'
 import { ensureProjectDir } from '../projects'
 import { hasProjectResources, isProjectTrusted } from '../trust'
 import { mcpHost } from '../mcp'
-import { paths } from '../paths'
 import { validAttachmentsFor } from '../attachments'
 import { assess, callKey, resultDigest, type Outcome } from './stuck-guard'
 import { assessBudget, type BudgetState } from './budget-guard'
@@ -78,9 +77,12 @@ export interface QueuedMessage {
   text: string
   attachments?: Attachment[]
   createdAt: number
+  /** 入队时所属的 run；只有产生它的 run 结束时才会自动接续（防止陈旧队列被无关 run 静默执行） */
+  runId?: string
 }
 
 interface ActiveRun {
+  id: string
   sessionId: string
   abort: AbortController
   /** 当前任务内的 steering：下一步开始前注入 */
@@ -105,6 +107,8 @@ export class AgentRunner {
   private active = new Map<string, ActiveRun>()
   /** follow-up：当前任务正常结束后再提交；中止/出错时保留，等待手动继续 */
   private followUps = new Map<string, QueuedMessage[]>()
+  /** clientId → 首次发送结果：幂等重放（每个会话最多记 50 条，FIFO 淘汰） */
+  private sendReceipts = new Map<string, Map<string, SendResult>>()
   /** 正在压缩的会话（用于给出比"任务运行中"更准确的提示） */
   private compacting = new Set<string>()
 
@@ -127,18 +131,51 @@ export class AgentRunner {
     sessionId: string,
     raw: string,
     rawAttachments?: unknown,
-    mode: 'steer' | 'followUp' = 'steer'
+    mode: 'steer' | 'followUp' = 'steer',
+    opts?: { expectedRunId?: string; clientId?: string }
   ): SendResult {
     const text = raw.trim()
     if (!text && !(rawAttachments as unknown[] | undefined)?.length) throw new Error('消息不能为空')
     if (!this.sessions.exists(sessionId)) throw new Error('会话不存在或已被删除')
 
-    const running = this.active.get(sessionId)
-    if (running) {
-      if (mode === 'followUp') {
-        this.enqueueFollowUp(sessionId, text, rawAttachments)
-        return { queued: true }
+    // clientId 幂等：同一逻辑消息的重复投递（IPC 重发/重连）返回首次结果，绝不二次落盘
+    if (opts?.clientId) {
+      const seen = this.sendReceipts.get(sessionId)?.get(opts.clientId)
+      if (seen) return seen
+    }
+    const remember = (result: SendResult): SendResult => {
+      if (opts?.clientId) {
+        let byClient = this.sendReceipts.get(sessionId)
+        if (!byClient) {
+          byClient = new Map()
+          this.sendReceipts.set(sessionId, byClient)
+        }
+        if (byClient.size >= 50) byClient.delete(byClient.keys().next().value as string)
+        byClient.set(opts.clientId, result)
       }
+      return result
+    }
+
+    const running = this.active.get(sessionId)
+    if (running && mode === 'followUp') {
+      const item = this.enqueueFollowUp(sessionId, text, rawAttachments)
+      return remember({
+        type: 'followUpQueued',
+        queuedId: item.id,
+        pending: this.followUpCount(sessionId),
+        queued: true
+      })
+    }
+    if (
+      running &&
+      opts?.expectedRunId &&
+      opts.expectedRunId !== running.id
+    ) {
+      // 乐观并发失败：客户端以为的活跃 run 已不是当前 run。不落盘、不入队——
+      // 静默排进新 run 会把消息注入到调用方没见过的上下文里。
+      return remember({ type: 'declined', reason: 'expected-run-mismatch', queued: false })
+    }
+    if (running) {
       // 排队中的消息同样可能带附件：把暂存校验放在入队前，出错时直接拒绝而不是烂在队列里
       const attachments = validAttachmentsFor(sessionId, rawAttachments)
       running.queue.push(JSON.stringify({ text, attachments }))
@@ -150,7 +187,7 @@ export class AgentRunner {
         mode: 'steer'
       })
       this.log.info('run.steering', { sessionId, pending: running.queue.length, attachments: attachments?.length ?? 0 })
-      return { queued: true }
+      return remember({ type: 'steered', runId: running.id, pending: running.queue.length, queued: true })
     }
 
     const attachments = validAttachmentsFor(sessionId, rawAttachments)
@@ -158,10 +195,10 @@ export class AgentRunner {
     this.sessions.append(sessionId, message)
     this.emit({ type: 'message_added', sessionId, message })
 
-    const run: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    const run: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
     this.active.set(sessionId, run)
     void this.loop(run)
-    return { queued: false, message }
+    return remember({ type: 'started', runId: run.id, message, queued: false })
   }
 
   /** 加入 follow-up 队列；运行中不会打断当前任务，空闲时也不会自动开跑。 */
@@ -170,7 +207,13 @@ export class AgentRunner {
     if (!text && !(rawAttachments as unknown[] | undefined)?.length) throw new Error('消息不能为空')
     if (!this.sessions.exists(sessionId)) throw new Error('会话不存在或已被删除')
     const attachments = validAttachmentsFor(sessionId, rawAttachments)
-    const item: QueuedMessage = { id: newId('q'), text, attachments, createdAt: Date.now() }
+    const item: QueuedMessage = {
+      id: newId('q'),
+      text,
+      attachments,
+      createdAt: Date.now(),
+      runId: this.active.get(sessionId)?.id
+    }
     const queue = this.followUps.get(sessionId) ?? []
     queue.push(item)
     this.followUps.set(sessionId, queue)
@@ -225,7 +268,7 @@ export class AgentRunner {
       this.sessions.append(sessionId, message)
       this.emit({ type: 'message_added', sessionId, message })
     }
-    const run: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    const run: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
     this.active.set(sessionId, run)
     void this.loop(run)
     return true
@@ -348,7 +391,7 @@ export class AgentRunner {
     if (history.length < 2) throw new AgentFailure('config', '会话内容太少，无需压缩。')
 
     // 租约必须在第一个 await 之前登记：前面全是同步校验，窗口期不留缝
-    const lease: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    const lease: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
     this.active.set(sessionId, lease)
     this.compacting.add(sessionId)
     this.emit({ type: 'run_start', sessionId, at: Date.now() })
@@ -398,6 +441,7 @@ export class AgentRunner {
       // （压缩失败是压缩的事，用户的输入不该跟着丢）
       if (!aborted && leftover.length) {
         const next: ActiveRun = {
+          id: newId('r'),
           sessionId,
           abort: new AbortController(),
           queue: leftover,
@@ -457,7 +501,21 @@ export class AgentRunner {
         for (const message of recent) this.sessions.append(sessionId, this.cloneForBranch(message))
       } catch (err) {
         // 分支只写了一半时把 leaf 指回旧分支，避免用户看到残缺上下文。
-        if (oldLeaf) this.sessions.setLeaf(sessionId, oldLeaf)
+        // 回切本身失败（同一磁盘故障）不能吞掉原始错误；并如实告知可能残留半条分支。
+        try {
+          if (oldLeaf) this.sessions.setLeaf(sessionId, oldLeaf)
+        } catch (leafErr) {
+          this.log.error('session.auto_compact_rollback_failed', {
+            sessionId,
+            message: (leafErr as Error).message
+          })
+          this.emit({
+            type: 'notice',
+            sessionId,
+            level: 'warn',
+            text: '自动压缩写分支失败，且回退原分支也失败了；当前上下文可能不完整，请检查最近的会话记录。'
+          })
+        }
         throw err
       }
       this.log.info('session.auto_compacted', {
@@ -577,12 +635,19 @@ export class AgentRunner {
     const abandoned = index >= 0 ? before.messages.slice(index) : []
     if (!abandoned.length) return this.sessions.switchBranch(sessionId, entryId, direction)
 
-    const lease: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    // 无兄弟分支时 switchBranch 是 no-op：先探测再决定，别白付一次摘要模型调用
+    const probe = this.sessions.switchBranch(sessionId, entryId, direction)
+    if (probe.leafId === before.leafId) return probe
+
+    const lease: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
     this.active.set(sessionId, lease)
     this.compacting.add(sessionId)
+    // 摘要是一次完整的模型往返：发 run_start/run_end，UI 才显示运行中、Esc 才可达
+    this.emit({ type: 'run_start', sessionId, at: Date.now() })
+    let status: 'done' | 'error' | 'aborted' = 'done'
     try {
       const { text } = await this.summarizeHistory(sessionId, abandoned, lease.abort.signal, 'branch')
-      this.sessions.switchBranch(sessionId, entryId, direction)
+      this.sessions.setLeaf(sessionId, probe.leafId)
       const note: Message = {
         role: 'user',
         id: newId('u'),
@@ -593,16 +658,34 @@ export class AgentRunner {
       this.emit({ type: 'message_added', sessionId, message: note })
       this.log.info('session.branch_summary', { sessionId, entryId, direction, abandoned: abandoned.length })
       return this.sessions.view(sessionId)
+    } catch (err) {
+      status = lease.abort.signal.aborted ? 'aborted' : 'error'
+      // probe 已经把 leaf 切过去了；摘要失败时切回原分支，保持「失败 = 原分支不动」的语义
+      if (before.leafId) {
+        try {
+          this.sessions.setLeaf(sessionId, before.leafId)
+        } catch {
+          /* 回切失败保留原错误 */
+        }
+      }
+      throw err
     } finally {
       this.compacting.delete(sessionId)
       this.active.delete(sessionId)
-      if (lease.queue.length) this.startNextSteering(sessionId, lease.queue)
+      this.emit({
+        type: 'run_end',
+        sessionId,
+        status,
+        error: status === 'error' ? { kind: 'server', message: '分支摘要失败', retryable: false } : undefined
+      })
+      // 被中止后不自动续跑排队消息（对齐 compact 的语义）：用户按了 Esc 就是想停下来
+      if (!lease.abort.signal.aborted && lease.queue.length) this.startNextSteering(sessionId, lease.queue)
     }
   }
 
   private startNextSteering(sessionId: string, queue: string[]): void {
     if (this.active.has(sessionId) || !queue.length) return
-    const run: ActiveRun = { sessionId, abort: new AbortController(), queue, startedAt: Date.now() }
+    const run: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue, startedAt: Date.now() }
     this.active.set(sessionId, run)
     void this.loop(run)
   }
@@ -629,7 +712,7 @@ export class AgentRunner {
     if (!leaf.parentId) throw new Error('这一步没有可回退的上文，无法重试。')
 
     this.sessions.setLeaf(sessionId, leaf.parentId)
-    const run: ActiveRun = { sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
+    const run: ActiveRun = { id: newId('r'), sessionId, abort: new AbortController(), queue: [], startedAt: Date.now() }
     this.active.set(sessionId, run)
     this.log.info('run.retry', { sessionId, droppedMessage: leafId })
     void this.loop(run)
@@ -735,18 +818,27 @@ export class AgentRunner {
       }
       const provider = createProvider(providerId, profile.baseUrl, bearer, (event, data) => this.log.info(event, data))
       // 项目级 MCP 只有在目录确定且信任后才加载；用户级 MCP 由启动路径加载。
-      await mcpHost.reload(cwd, projectTrusted)
+      await mcpHost.reload(cwd, projectTrusted, sessionId)
 
       for (;;) {
         // 运行中被追加的用户消息，在这里注入为新的 user turn（队列元素是 {text, attachments} 的 JSON）
         while (run.queue.length) {
           const raw = JSON.parse(run.queue.shift() as string) as { text: string; attachments?: unknown }
+          // 入队时已校验过附件；暂存文件在校验与注入之间被删（清理/杀毒）只丢附件不杀整个 run
+          let attachments: Attachment[] | undefined
+          let text = raw.text
+          try {
+            attachments = validAttachmentsFor(sessionId, raw.attachments)
+          } catch (err) {
+            text = `${raw.text}\n\n（排队期间附件暂存文件丢失，本次未附带：${(err as Error).message}）`
+            this.log.warn('run.steering_attachments_lost', { sessionId, message: (err as Error).message })
+          }
           const injected: Message = {
             role: 'user',
             id: newId('u'),
             ts: Date.now(),
-            text: raw.text,
-            attachments: validAttachmentsFor(sessionId, raw.attachments)
+            text,
+            attachments
           }
           this.sessions.append(sessionId, injected)
           this.emit({ type: 'message_added', sessionId, message: injected })
@@ -945,7 +1037,7 @@ export class AgentRunner {
                   result: resultText,
                   messages: clipped
                 }
-                appendFileSync(paths.subagents(sessionId), `${JSON.stringify(record)}\n`, 'utf8')
+                this.sessions.appendSubagentLine(sessionId, JSON.stringify(record))
               } catch (err) {
                 this.log.warn('tool.subtask_persist_failed', { sessionId, taskCallId, err: String(err) })
               }
@@ -1068,6 +1160,7 @@ export class AgentRunner {
                   allowedTools,
                   sessionId,
                   callId: call.id,
+                  sensitiveFiles: cfg.sensitiveFiles,
                   log: (event, data) => this.log.info(event, data)
                   // 刻意不传 spawnSubAgent：子智能体不能再派生
                 })
@@ -1127,6 +1220,7 @@ export class AgentRunner {
               workspace: cwd,
               shell: cfg.shell,
               signal: run.abort.signal,
+              sensitiveFiles: cfg.sensitiveFiles,
               log: (event, data) => this.log.info(event, data),
               progress: (text) =>
                 this.emit({ type: 'tool_update', sessionId, callId: call.id, name: call.name, text }),
@@ -1235,7 +1329,11 @@ export class AgentRunner {
         // 没有工具调用：steering 为空时先接 follow-up，再判断自动压缩，最后结束本轮。
         if (run.queue.length === 0) {
           const queue = this.followUps.get(sessionId)
-          const next = queue?.shift()
+          // 只自动接续属于本次 run 的 follow-up。中止/出错后遗留的陈旧队列
+          // 不能被几小时后的无关 run 静默执行——它们留给用户取回（chat:take-queue）
+          // 或手动提交（startNextFollowUp），投递是显式动作而不是副作用。
+          const head = queue?.[0]
+          const next = head && head.runId === run.id ? queue!.shift() : undefined
           if (next) {
             if (!queue?.length) this.followUps.delete(sessionId)
             this.emit({ type: 'follow_up_started', sessionId, text: next.text, queuedId: next.id, manual: false })
@@ -1304,6 +1402,7 @@ export class AgentRunner {
 
       if (leftover.length && !run.abort.signal.aborted) {
         const next: ActiveRun = {
+          id: newId('r'),
           sessionId,
           abort: new AbortController(),
           queue: leftover,

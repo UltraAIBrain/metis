@@ -9,6 +9,7 @@ import { initPaths, migrateLegacyData } from './paths'
 import { buildMenu } from './menu'
 import { registerIpc } from './ipc'
 import { termHost } from './term'
+import { mcpHost } from './mcp'
 import { bindScheduler, startScheduler, stopScheduler } from './scheduler'
 import { createTrayImage } from './tray-icon'
 
@@ -275,6 +276,7 @@ if (!app.requestSingleInstanceLock()) {
     quitting = true
     context().runner.abortAll()
     termHost.killAll()
+    mcpHost.closeAll()
     stopScheduler()
     tray?.destroy()
     tray = null

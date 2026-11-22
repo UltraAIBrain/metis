@@ -23,6 +23,10 @@ export const IPC = {
   sessionSwitch: 'session:switch',
   sessionLabel: 'session:label',
   sessionTrust: 'session:trust',
+  /** 查询当前会话项目的信任状态（explicit 决定 + 全局策略下的生效值） */
+  sessionTrustState: 'session:trust-state',
+  /** 清除项目的显式信任决定（回落全局策略） */
+  projectTrustClear: 'project:trust-clear',
   sessionModel: 'session:model',
   sessionThinking: 'session:thinking',
   sessionPin: 'session:pin',
@@ -73,6 +77,12 @@ export const IPC = {
   pluginsOpenDir: 'plugins:open-dir',
   mcpStatus: 'mcp:status',
   mcpReload: 'mcp:reload',
+  mcpAuthorize: 'mcp:authorize',
+  /** 技能管理（设置 → 技能）：列表 / 读取 / 保存 / 删除 */
+  skillsList: 'skills:list',
+  skillsRead: 'skills:read',
+  skillsWrite: 'skills:write',
+  skillsDelete: 'skills:delete',
   /** 定时任务：到点把 prompt 注入指定会话 */
   scheduleList: 'schedule:list',
   scheduleCreate: 'schedule:create',

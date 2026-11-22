@@ -1,8 +1,11 @@
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   readdirSync,
   rmSync,
   statSync,
@@ -20,7 +23,14 @@ export interface SessionEntry {
   id: string
   parentId: string | null
   ts: number
+  /**
+   * 会话内单调序号（= 追加时的 entryCount+1）。旧格式行没有此字段，读取时按行序补——
+   * 有了它，fork/clone 将来可以只引用父文件的 (序号, 字节偏移) 而不必拷贝历史。
+   */
+  ord?: number
   message: Message
+  /** harness 侧车元数据（模型不可见）：压缩标记等；与模型可见内容分层（借鉴 Codex envelope） */
+  meta?: { compaction?: { windowId?: string; keptCount?: number; previousLeafId?: string } }
 }
 
 export interface SessionMeta {
@@ -118,6 +128,39 @@ export class SessionStore {
 
   private withLock<T>(id: string, fn: () => T): T {
     return withFileLock(this.lockFile(id), fn)
+  }
+
+  /**
+   * 追加前自愈：上次进程崩溃可能留下半行（最后一字节不是换行）。
+   * 不处理的话新条目会拼在残行后面，两行同时损坏。
+   */
+  private ensureNewlineTerminated(file: string): void {
+    try {
+      const st = statSync(file)
+      if (st.size === 0) return
+      const fd = openSync(file, 'r')
+      try {
+        const buf = Buffer.alloc(1)
+        readSync(fd, buf, 0, 1, st.size - 1)
+        if (buf[0] !== 0x0a) appendFileSync(file, '\n', 'utf8')
+      } finally {
+        closeSync(fd)
+      }
+    } catch {
+      /* 文件刚被并发删除等边缘情况：交给 append 本身的错误路径 */
+    }
+  }
+
+  /**
+   * 子任务过程文件的追加：与主历史共用同一把会话锁——
+   * 桌面端与 CLI 并发跑同一会话的子任务时，行不会交错损坏。
+   */
+  appendSubagentLine(sessionId: string, line: string): void {
+    this.withLock(sessionId, () => {
+      const file = subagentsFile(sessionId)
+      this.ensureNewlineTerminated(file)
+      appendFileSync(file, `${line.endsWith('\n') ? line : `${line}\n`}`, 'utf8')
+    })
   }
 
   /** 绕过进程内缓存读取最新 meta；所有读改写事务必须在文件锁内调用。 */
@@ -279,12 +322,19 @@ export class SessionStore {
     if (cached && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.entries
     const raw = readFileSync(file, 'utf8')
     const out: SessionEntry[] = []
+    // 行号即序号基线：每个物理行（含空行/损坏行）都占一个 ord，保证追加序号与行位置一致
+    let lineNo = 0
     for (const line of raw.split('\n')) {
+      lineNo++
       const trimmed = line.trim()
       if (!trimmed) continue
       try {
         const entry = JSON.parse(trimmed) as SessionEntry
-        if (entry?.type === 'message' && entry.message) out.push(entry)
+        if (entry?.type === 'message' && entry.message) {
+          // 旧格式行没有 ord：按物理行号补齐，读旧数据与读新数据同构
+          if (typeof entry.ord !== 'number') entry.ord = lineNo
+          out.push(entry)
+        }
       } catch {
         /* 单行损坏不影响其余历史 */
       }
@@ -301,9 +351,11 @@ export class SessionStore {
         id: message.id,
         parentId: meta.leafId,
         ts: message.ts,
+        ord: (meta.entryCount ?? 0) + 1,
         message
       }
       const file = this.jsonl(sessionId)
+      this.ensureNewlineTerminated(file)
       const before = this.statOf(file)
       const cachedBefore = this.entriesCache.get(sessionId)
       try {
@@ -359,9 +411,11 @@ export class SessionStore {
         id: message.id,
         parentId: null,
         ts: message.ts,
+        ord: (meta.entryCount ?? 0) + 1,
         message
       }
       const file = this.jsonl(sessionId)
+      this.ensureNewlineTerminated(file)
       const before = this.statOf(file)
       const cachedBefore = this.entriesCache.get(sessionId)
       try {

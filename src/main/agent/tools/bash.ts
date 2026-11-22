@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ShellKind } from '@shared/types'
 import type { AgentTool, ToolResult } from './types'
+import { addAllowlistEntry, readAllowlist, scanCommand } from './command-guard'
+import { askTool } from './ask'
 import { asOptionalNumber, asString, ToolError } from './util'
 
 const MAX_OUTPUT_BYTES = 200_000
@@ -39,7 +41,12 @@ function planFor(kind: ShellKind, command: string): ShellPlan {
     const preamble = [
       "$ErrorActionPreference='Continue'",
       '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8',
-      '$OutputEncoding=[System.Text.Encoding]::UTF8'
+      '$OutputEncoding=[System.Text.Encoding]::UTF8',
+      // PS 5.1 的 Set-Content/Out-File 默认 ANSI（中文系统是 GBK）：模型写含中文的文件
+      // 会整文件乱码。会话级默认改 utf8，写出的文件 node 读回来才是有效文本。
+      "$PSDefaultParameterValues['Out-File:Encoding']='utf8'",
+      "$PSDefaultParameterValues['Set-Content:Encoding']='utf8'",
+      "$PSDefaultParameterValues['Add-Content:Encoding']='utf8'"
     ].join('\n')
     const script = `${preamble}\n${command}\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE } else { exit 0 }`
     return {
@@ -100,7 +107,7 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-export const bashTool: AgentTool = {
+export const bashTool: AgentTool & { lastDenied?: string } = {
   spec: {
     name: 'bash',
     description:
@@ -122,6 +129,31 @@ export const bashTool: AgentTool = {
     const command = asString(input, 'command', { required: true })
     const timeoutSec = Math.min(MAX_TIMEOUT_SEC, Math.max(1, Math.floor(asOptionalNumber(input, 'timeout') ?? DEFAULT_TIMEOUT_SEC)))
     if (ctx.signal.aborted) return { content: '已中止', isError: true }
+
+    // 前置静态筛查（判定与强制分离）：危险模式先经用户确认，allowlist 只收非红线首 token
+    const scan = scanCommand(command)
+    if (scan.dangerous) {
+      const head = scan.firstTokens.find((t) => t) ?? ''
+      const remembered = !scan.opaque && head && readAllowlist(ctx.workspace).has(head)
+      if (!remembered) {
+        const answer = await askTool.run(
+          {
+            question:
+              `命令命中危险模式（${scan.dangerous}）：\n${command}\n\n` +
+              (scan.opaque ? '命令含重定向/替换等结构，无法部分信任，只能整条确认。\n' : '') +
+              '允许执行吗？',
+            options: ['允许执行', '允许并记住', '拒绝']
+          },
+          ctx
+        )
+        const choice = answer.content
+        if (!choice.includes('允许')) {
+          this.lastDenied = command
+          return { content: `用户拒绝了这条命令，未执行：${command}`, isError: true }
+        }
+        if (choice.includes('记住') && head) addAllowlistEntry(ctx.workspace, head)
+      }
+    }
 
     const plan = planFor(ctx.shell, command)
     const started = Date.now()
