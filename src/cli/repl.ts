@@ -167,6 +167,8 @@ let nextSubmitFollowUp = false
 let bangAbort: AbortController | null = null
 /** 已决定退出：此后的 prompt 都跳过，免得"再见"后面再冒出一个 › */
 let quitting = false
+/** stdin 已关闭（Ctrl+D / 管道结束）：任务收尾后按本轮状态退出，不再画提示符 */
+let stdinClosed = false
 interface CliAsk {
   sessionId: string
   callId: string
@@ -275,7 +277,18 @@ function copyToClipboard(text: string): boolean {
       return false
     }
   }
-  if (process.platform === 'win32') return run('clip', [])
+  // Windows 的 clip 按控制台代码页解码 stdin：CP936 下中文会变成乱码。
+  // 改用 PowerShell 显式按 UTF-8 读 stdin 再写剪贴板；调用失败才回退 clip。
+  if (process.platform === 'win32') {
+    return (
+      run('powershell', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())'
+      ]) || run('clip', [])
+    )
+  }
   if (process.platform === 'darwin') return run('pbcopy', [])
   return run('xclip', ['-selection', 'clipboard'])
 }
@@ -580,13 +593,14 @@ function renderEvent(e: AgentEvent): void {
       }
       toolStartedAt.set(e.callId, Date.now())
       const input = (e.input ?? {}) as Record<string, unknown>
+      // 所有字段都来自模型输出（不可信）：路径同样要过 short()，否则 ANSI / 换行能直接打进终端
       const arg = typeof input.command === 'string' ? short(input.command)
-        : typeof input.path === 'string' ? String(input.path)
-        : e.name === 'task' && typeof input.label === 'string' ? `子任务「${input.label}」${typeof input.prompt === 'string' ? ` · ${short(input.prompt, 60)}` : ''}`
+        : typeof input.path === 'string' ? short(String(input.path))
+        : e.name === 'task' && typeof input.label === 'string' ? `子任务「${short(input.label, 40)}」${typeof input.prompt === 'string' ? ` · ${short(input.prompt, 60)}` : ''}`
         : e.name === 'ask' && typeof input.question === 'string' ? `「${short(input.question, 40)}」`
         : ''
       // 工具活动用左侧圆点和名称，参数压暗，避免连续工具步骤盖过正文。
-      write(`  ${c.cyan('⏺')} ${c.bold(e.name)}${arg ? ` ${c.dim(arg)}` : ''}\n`)
+      write(`  ${c.cyan('⏺')} ${c.bold(short(e.name, 32))}${arg ? ` ${c.dim(arg)}` : ''}\n`)
       break
     }
     case 'tool_update':
@@ -598,7 +612,7 @@ function renderEvent(e: AgentEvent): void {
       const ms = started ? Date.now() - started : 0
       const mark = e.message.isError ? c.red('✗') : c.green('✓')
       const extra = metaLine(e.message)
-      write(`    ${mark} ${e.message.name}${extra ? c.dim(` · ${extra}`) : ''}${c.dim(` · ${(ms / 1000).toFixed(1)}s`)}\n`)
+      write(`    ${mark} ${short(e.message.name, 32)}${extra ? c.dim(` · ${extra}`) : ''}${c.dim(` · ${(ms / 1000).toFixed(1)}s`)}\n`)
       break
     }
     case 'assistant_end': {
@@ -634,7 +648,7 @@ function renderEvent(e: AgentEvent): void {
       break
     case 'subagent_tool':
       // 子任务进度：否则长任务只有一个 spinner，像卡死
-      if (e.phase === 'start') write(`    ${c.dim(`↳ [${e.label}] ${e.name}…`)}\n`)
+      if (e.phase === 'start') write(`    ${c.dim(`↳ [${short(e.label, 40)}] ${short(e.name, 32)}…`)}\n`)
       break
     case 'notice':
       write(`  ${c.yellow('! ' + terminalSafe(e.text.replace(/\n/g, ' ')))}\n`)
@@ -652,6 +666,11 @@ function renderEvent(e: AgentEvent): void {
         write(
           `  ${c.yellow('⏸')} 待提交队列已暂停（${paused} 条）· /queue run 继续 · /queue clear 清空\n`
         )
+      }
+      // 输入流已关闭（Ctrl+D）：任务收尾后按本轮状态退出，别让失败也返回 0
+      if (stdinClosed) {
+        if (runningIds.size === 0 && !queueStarted) exitSoon(e.status === 'done' ? 0 : 1)
+        break
       }
       // 压缩自己也会发 run_end，但提示符由命令队列收尾负责（见 compacting 注释）
       if (runningIds.size === 0 && !compacting && !quitting && !queueStarted) replPrompt()
@@ -892,7 +911,7 @@ function promptWidthForMode(mode: 'login' | 'key' | 'ask' | 'normal'): number {
 }
 
 function replPrompt(): void {
-  if (!isTTY || quitting) return
+  if (!isTTY || quitting || stdinClosed) return
   closeSlashMenu()
   const mode = currentPromptMode()
   // 后台会话结束、ask 队列恢复、命令队列收尾都可能尝试重画；没有变化时不重复输出。
@@ -1638,7 +1657,7 @@ function reloadPromptTemplates(announce = false): number {
     promptTemplates.map((template) => ({
       name: templateCommandName(template),
       usage: templateUsage(template),
-      desc: `${template.description}（模板）`
+      desc: `${short(template.description, 60)}（模板）`
     }))
   )
   if (announce) {
@@ -2053,6 +2072,19 @@ async function handleCommand(line: string): Promise<boolean> {
       if (isRunning()) write(`  ${c.yellow('注意：上一个任务仍在后台运行，Ctrl+C 可中止。')}\n`)
       // 与启动默认一致：不带目录就在当前 shell 目录开会话，不再懒建临时项目目录
       const dir = arg ? resolve(arg) : resolve(process.cwd())
+      if (arg) {
+        // /new 指定的目录必须真实存在：建出指向空目录的会话，要到第一次运行才报错
+        let isDir = false
+        try {
+          isDir = statSync(dir).isDirectory()
+        } catch {
+          isDir = false
+        }
+        if (!isDir) {
+          write(`${c.red('目录不存在：' + dir)}\n`)
+          return true
+        }
+      }
       const meta = sessions.create(dir, { profileId: config.load().activeProfileId, model: config.load().model })
       sessionId = meta.id
       config.setLastSession(meta.id)
@@ -2313,8 +2345,8 @@ async function handleCommand(line: string): Promise<boolean> {
       }
       write(`${c.bold(`提示模板（${promptTemplates.length} 个）`)}\n`)
       for (const item of promptTemplates) {
-        const hint = item.argumentHint ? c.dim(` ${item.argumentHint}`) : ''
-        write(`  ${c.cyan(templateCommandName(item))}${hint}  ${item.description} ${c.dim(`· ${item.scope}`)}\n`)
+        const hint = item.argumentHint ? c.dim(` ${short(item.argumentHint, 30)}`) : ''
+        write(`  ${c.cyan(templateCommandName(item))}${hint}  ${short(item.description, 60)} ${c.dim(`· ${item.scope}`)}\n`)
       }
       write(c.dim('重载：/prompts reload 或 /reload\n'))
       for (const warning of promptTemplateWarnings) write(`  ${c.yellow('!')} ${terminalSafe(warning)}\n`)
@@ -2681,9 +2713,13 @@ async function pickSession(pool: SessionSummary[]): Promise<SessionSummary | nul
 /** 交互式 REPL / 无头模式 / RPC 的统一入口；--help 与 --version 由入口层先行处理。 */
 export async function run(args: string[] = process.argv.slice(2)): Promise<void> {
   installHardExitPaths()
+  // 取参数值：缺值或后面紧跟另一个 flag 时视为没给——
+  // 否则 `metis --home --print x` 会在当前目录建一个名为 `--print` 的数据目录
   const get = (flag: string): string | undefined => {
     const i = args.indexOf(flag)
-    return i >= 0 ? args[i + 1] : undefined
+    if (i < 0) return undefined
+    const value = args[i + 1]
+    return value && !value.startsWith('-') ? value : undefined
   }
   // 认不出的启动参数直接点名，避免拼错时被静默忽略
   const KNOWN_FLAGS = new Set([
@@ -2716,10 +2752,24 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     write(`${c.yellow(`忽略未知参数：${a}（--help 查看用法）`)}\n`)
   }
   const printIndex = args.indexOf('--print')
+  // 带值的参数缺值时报错退出：静默回落到默认值会让用户以为参数生效了
+  for (const flag of ['--session', '--dir', '--home']) {
+    if (args.includes(flag) && !get(flag)) {
+      process.stderr.write(`用法错误：${flag} 需要一个值（--help 查看用法）\n`)
+      process.exitCode = 2
+      return
+    }
+  }
   const nextAfterPrint = printIndex >= 0 ? args[printIndex + 1] : undefined
   const inlinePrint = nextAfterPrint && !nextAfterPrint.startsWith('--') ? nextAfterPrint : undefined
   const jsonMode = args.includes('--json')
   const rpcMode = args.includes('--rpc')
+  // --rpc 本身就是 JSONL 协议：和 --print / --json 同时给时不能静默挑一条路走
+  if (rpcMode && (printIndex >= 0 || jsonMode)) {
+    process.stderr.write('用法错误：--rpc 不能与 --print / --json 同时使用\n')
+    process.exitCode = 2
+    return
+  }
   const printMode = printIndex >= 0 || jsonMode
   let headlessPrompt = inlinePrint
   if (printMode && headlessPrompt === undefined && !process.stdin.isTTY) {
@@ -3100,7 +3150,8 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     // /quit 已经决定退出：管道输入关闭会紧跟着触发 close，别再打一遍"再见"
     if (quitting) return
     if (isRunning()) {
-      // Ctrl+D / 输入流关闭：任务还在跑，提示后等它自然结束（事件循环排空后进程自行退出）
+      // Ctrl+D / 输入流关闭：任务还在跑，记下状态等它收尾后按结果退出（run_end 里处理）
+      stdinClosed = true
       write(c.dim('\n（输入流已关闭；任务仍在运行，结束后自动退出）\n'))
       return
     }

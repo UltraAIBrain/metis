@@ -2506,6 +2506,19 @@ async function main(): Promise<void> {
     helpOut.includes('Alt+Enter') && helpOut.includes('斜杠命令'),
     helpOut.slice(0, 400)
   )
+  // 参数契约：缺值 / 互斥组合必须明确报错退出 2，不能把下一个 flag 当值静默回落
+  const badHome = spawnSync(process.execPath, [cliEntry, '--home', '--print', 'x'], { encoding: 'utf8', timeout: 10_000 })
+  check(
+    'CLI --home 缺值时报用法错误',
+    badHome.status === 2 && `${badHome.stderr ?? ''}`.includes('--home 需要一个值'),
+    `${badHome.status} ${badHome.stderr ?? ''}`
+  )
+  const badMode = spawnSync(process.execPath, [cliEntry, '--json', '--rpc'], { encoding: 'utf8', timeout: 10_000 })
+  check(
+    'CLI --json 与 --rpc 互斥时报用法错误',
+    badMode.status === 2 && `${badMode.stderr ?? ''}`.includes('不能与'),
+    `${badMode.status} ${badMode.stderr ?? ''}`
+  )
 
   // 运行中输入 = 插话：第二条消息应在下一轮注入，而不是进待提交队列
   const steerHome = join(home, 'cli-steer-home')
