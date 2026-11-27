@@ -41,8 +41,10 @@ export const paths = {
   userProfile: () => join(getDataDir(), 'USER.md'),
   /** 用户自定义人格/口吻（存在即注入 system prompt） */
   soul: () => join(getDataDir(), 'SOUL.md'),
-  /** 项目级资源信任决定 */
+  /** 项目级资源审批模式 */
   trust: () => join(getDataDir(), 'trust.json'),
+  /** bash 危险命令的「允许并记住」白名单，按项目目录分组（不放工作目录里：那里模型写得进去） */
+  allowlist: () => join(getDataDir(), 'allowlist.json'),
   /** 技能目录（模型通过 skills 工具自建自改，agentskills.io 风格的 SKILL.md） */
   skills: () => join(getDataDir(), 'skills'),
   /** 记忆图谱与全息元数据所在目录（与 MEMORY.md 同级） */

@@ -332,7 +332,7 @@
   color: var(--muted);
 }
 
-/* 项目信任 chip：与目录 chip 同形，颜色表达信任状态 */
+/* 项目审批模式 chip：与目录 chip 同形；完全访问用警示色 */
 .trust-wrap {
   position: relative;
   display: inline-flex;
@@ -362,46 +362,98 @@
   border-color: color-mix(in srgb, var(--ok) 30%, var(--border));
 }
 
-.trust-chip.off {
-  color: var(--err);
-  border-color: color-mix(in srgb, var(--err) 30%, var(--border));
+.trust-chip.full {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, var(--border));
 }
 
-.trust-menu {
+.trust-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* 审批模式卡片：标题 + 三档选项 + 清除 */
+.trust-card {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
-  min-width: 230px;
-  padding: 4px;
+  width: 292px;
+  padding: 6px;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--bg);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
   z-index: 30;
 }
 
-.trust-menu button {
+.trust-card-head {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
+  padding: 6px 8px 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.trust-card-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.trust-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   width: 100%;
-  padding: 7px 9px;
+  padding: 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--text);
-  font-size: 12.5px;
   text-align: left;
   cursor: pointer;
 }
 
-.trust-menu button:hover {
+.trust-option:hover,
+.trust-option.active {
   background: var(--panel-soft);
 }
 
-.trust-menu-hint {
+.trust-option-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.trust-option.active .trust-option-icon {
+  color: var(--text);
+}
+
+.trust-option.warn .trust-option-icon,
+.trust-option.warn .trust-option-label {
+  color: var(--warn);
+}
+
+.trust-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.trust-option-label {
+  font-size: 12.5px;
+}
+
+.trust-option-hint {
   font-size: 11px;
   color: var(--muted);
+}
+
+.trust-check {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--ok);
 }
 
 .composer-box .model-chip:hover,

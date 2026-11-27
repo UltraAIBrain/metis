@@ -2,7 +2,7 @@ import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:
 import { createInterface } from 'node:readline'
 import type { AgentTool, ToolResult } from './types'
 import { asOptionalNumber, asString, relPath, resolveInside } from './util'
-import { isSensitiveFileName } from './command-guard'
+import { isSensitiveFileName, sensitiveFileDenied } from './command-guard'
 
 const DEFAULT_LIMIT = 2000
 const MAX_LIMIT = 5000
@@ -32,11 +32,7 @@ export const readTool: AgentTool = {
     // deny-read 红线（借鉴 Codex「deny-read 是唯一不能升级获得的东西」）：
     // .env / 密钥 / 凭据类文件默认拒绝读取，防止模型把凭据带进上下文
     if ((ctx.sensitiveFiles ?? 'block') === 'block' && isSensitiveFileName(rel)) {
-      return {
-        content: `Error: 已按敏感文件策略拒绝读取：${rel}（.env / 密钥 / 凭据类文件）。` +
-          '如确需读取，可在 设置 → 运行 调整敏感文件策略。',
-        isError: true
-      }
+      return sensitiveFileDenied(rel, '读取')
     }
 
     let stat

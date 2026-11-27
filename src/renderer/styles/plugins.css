@@ -168,10 +168,6 @@
 }
 
 
-.dialog-foot.hidden {
-  display: none;
-}
-
 .new-row {
   display: flex;
   gap: 6px;

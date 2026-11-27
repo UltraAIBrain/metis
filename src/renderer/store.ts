@@ -12,6 +12,7 @@ import type {
   ModelOption,
   PickedFile,
   PluginInfo,
+  ProjectApprovalMode,
   ProjectInfo,
   PublicConfig,
   PublicProfile,
@@ -88,6 +89,8 @@ export interface State {
   askQueue: PendingQuestion[]
   /** MCP 反向请求队列（elicitation 一次性表单），按到达顺序展示队首 */
   elicitQueue: PendingElicit[]
+  /** 项目级资源确认计数：变化时审批 chip 重新读取状态 */
+  approvalRevision: number
 }
 
 /** 草稿会话 id：新建后未发消息时存在，不写磁盘、不进侧栏 */
@@ -133,7 +136,6 @@ const EMPTY_CONFIG: PublicConfig = {
   shell: 'auto',
   thinking: 'high',
   autoCompact: true,
-  projectTrust: 'ask',
   mcpSampling: 'ask',
   sensitiveFiles: 'block'
 }
@@ -161,7 +163,8 @@ class Store {
     panelOpen: localStorage.getItem('pi.panelOpen') === '1',
     panelFull: false,
     askQueue: [],
-    elicitQueue: []
+    elicitQueue: [],
+    approvalRevision: 0
   }
 
   private listeners = new Set<() => void>()
@@ -569,31 +572,31 @@ class Store {
     }
   }
 
-  async setProjectTrust(trusted: boolean): Promise<void> {
-    const id = this.currentId
+  async setProjectApproval(id: string, mode: ProjectApprovalMode): Promise<void> {
     if (!id || isDraftId(id)) return
     try {
-      await window.pi.setProjectTrust(id, trusted)
-      this.notify('info', trusted ? '已信任当前项目，下一次运行加载 AGENTS.md / .metis 资源。' : '已取消当前项目信任。')
+      await window.pi.setProjectApproval(id, mode)
+      const label = mode === 'manual' ? '手动审批' : mode === 'auto' ? '自动审批' : '完全访问'
+      this.notify('info', `当前项目审批模式：${label}（对后续工具调用生效）。`)
     } catch (err) {
-      this.notify('error', `项目信任设置失败：${cleanIpcError(err)}`)
+      this.notify('error', `设置审批模式失败：${cleanIpcError(err)}`)
     }
   }
 
-  /** 查询当前项目的信任状态（explicit 决定 + 全局策略下的生效值）。 */
-  async trustState(
+  /** 查询当前项目绑定的审批模式与项目资源情况（未保存过时为默认值）。 */
+  async approvalState(
     id: string
-  ): Promise<{ hasDir: false } | { hasDir: true; cwd: string; explicit: boolean | undefined; effective: boolean }> {
-    return window.pi.projectTrustState(id)
-  }
-
-  /** 清除项目的显式信任决定：回落全局策略（设置 → 运行）。 */
-  async clearProjectTrust(id: string): Promise<void> {
-    try {
-      await window.pi.clearProjectTrust(id)
-    } catch (err) {
-      this.notify('error', `清除项目信任失败：${cleanIpcError(err)}`)
-    }
+  ): Promise<
+    | { hasDir: false }
+    | {
+        hasDir: true
+        cwd: string
+        mode: ProjectApprovalMode
+        hasResources: boolean
+        confirmed: boolean
+      }
+  > {
+    return window.pi.projectApprovalState(id)
   }
 
   /** 把当前会话的 follow-up 队列取回编辑器。 */
@@ -987,6 +990,16 @@ class Store {
     }
   }
 
+  /** HTML 文件预览地址（本地回环静态服务器）；失败返回 null，调用方回退源码文本 */
+  async previewUrl(id: string, rel: string): Promise<string | null> {
+    if (isDraftId(id)) return null
+    try {
+      return await window.pi.previewUrl(id, rel)
+    } catch {
+      return null
+    }
+  }
+
   /** 上下文压缩：成功返回新视图；失败抛错由调用方提示 */
   async compactSession(id: string): Promise<void> {
     if (isDraftId(id)) throw new Error('草稿会话不能压缩')
@@ -1153,13 +1166,35 @@ class Store {
         const live = s.live[e.sessionId]
         this.appendMessage(e.sessionId, e.message)
         if (live) {
-          this.set({
-            live: { ...s.live, [e.sessionId]: { ...live, tools: live.tools.filter((t) => t.callId !== e.message.toolCallId) } }
-          })
+          const tools = live.tools.filter((tool) => tool.callId !== e.message.toolCallId)
+          const nextLive = { ...s.live }
+          // 这一轮的工具都结束了、也没有流式文本：撤掉实时气泡，避免下一步开始前闪一个空气泡
+          if (!tools.length && !live.text && !live.thinking) delete nextLive[e.sessionId]
+          else {
+            nextLive[e.sessionId] = {
+              ...live,
+              tools,
+              subTools: live.subTools.filter((st) => tools.some((tool) => tool.callId === st.taskCallId))
+            }
+          }
+          this.set({ live: nextLive })
         }
         break
       }
       case 'assistant_end': {
+        const live = s.live[e.sessionId]
+        // 模型发起了工具调用：实时气泡留着显示工具行与进度。
+        // runner 是先落盘助手消息（assistant_end）、再逐个执行工具（tool_start）的，这里不能清状态。
+        if (e.message.blocks.some((b) => b.type === 'tool_use')) {
+          this.appendMessage(e.sessionId, e.message)
+          this.set({
+            live: {
+              ...s.live,
+              [e.sessionId]: { messageId: e.message.id, text: '', thinking: '', tools: live?.tools ?? [], subTools: live?.subTools ?? [] }
+            }
+          })
+          break
+        }
         const nextLive = { ...s.live }
         delete nextLive[e.sessionId]
         this.appendMessage(e.sessionId, e.message)
@@ -1191,6 +1226,10 @@ class Store {
           this.bumpSessionRevision(e.sessionId)
           this.set({ session: { ...s.session, cwd: e.cwd } })
         }
+        break
+      }
+      case 'project_confirmed': {
+        this.set({ approvalRevision: s.approvalRevision + 1 })
         break
       }
       case 'notice': {

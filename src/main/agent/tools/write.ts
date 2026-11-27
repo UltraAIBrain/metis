@@ -3,6 +3,7 @@ import { dirname } from 'node:path'
 import { atomicWriteFile } from '../../atomic-write'
 import type { AgentTool, ToolResult } from './types'
 import { asString, formatBytes, relPath, resolveInside } from './util'
+import { isSensitiveFileName, sensitiveFileDenied } from './command-guard'
 
 export const writeTool: AgentTool = {
   spec: {
@@ -25,13 +26,17 @@ export const writeTool: AgentTool = {
     const raw = asString(input, 'path', { required: true })
     const content = asString(input, 'content', { fallback: '' })
     const abs = resolveInside(ctx.workspace, raw)
+    const rel = relPath(ctx.workspace, abs)
+    // 与 read 同一策略：否则模型可以静默覆盖 .env / 密钥文件
+    if ((ctx.sensitiveFiles ?? 'block') === 'block' && isSensitiveFileName(rel)) {
+      return sensitiveFileDenied(rel, '写入')
+    }
 
     const existed = existsSync(abs)
     mkdirSync(dirname(abs), { recursive: true })
     const bytes = Buffer.byteLength(content, 'utf8')
     atomicWriteFile(abs, content)
 
-    const rel = relPath(ctx.workspace, abs)
     ctx.log('tool.write', { path: abs, bytes, existed })
     return {
       content: existed

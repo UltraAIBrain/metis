@@ -27,7 +27,14 @@ import { resolveBearer } from '../oauth'
 import { consumeNudge, noteRunEnd } from './memory-store'
 import { pluginHost } from '../plugins'
 import { ensureProjectDir } from '../projects'
-import { hasProjectResources, isProjectTrusted } from '../trust'
+import { askTool } from './tools/ask'
+import {
+  describeProjectResources,
+  getProjectApproval,
+  projectResourcesAllowed,
+  hasProjectResources,
+  setProjectApproval
+} from '../project-approval'
 import { mcpHost } from '../mcp'
 import { validAttachmentsFor } from '../attachments'
 import { assess, callKey, resultDigest, type Outcome } from './stuck-guard'
@@ -157,6 +164,16 @@ export class AgentRunner {
     }
 
     const running = this.active.get(sessionId)
+    if (
+      running &&
+      opts?.expectedRunId &&
+      opts.expectedRunId !== running.id
+    ) {
+      // 乐观并发失败：客户端以为的活跃 run 已不是当前 run。不落盘、不入队——
+      // 静默排进新 run 会把消息注入到调用方没见过的上下文里。
+      // followUp 同样是"入队"：陈旧客户端不能把消息塞给它没见过的 run。
+      return remember({ type: 'declined', reason: 'expected-run-mismatch', queued: false })
+    }
     if (running && mode === 'followUp') {
       const item = this.enqueueFollowUp(sessionId, text, rawAttachments)
       return remember({
@@ -165,15 +182,6 @@ export class AgentRunner {
         pending: this.followUpCount(sessionId),
         queued: true
       })
-    }
-    if (
-      running &&
-      opts?.expectedRunId &&
-      opts.expectedRunId !== running.id
-    ) {
-      // 乐观并发失败：客户端以为的活跃 run 已不是当前 run。不落盘、不入队——
-      // 静默排进新 run 会把消息注入到调用方没见过的上下文里。
-      return remember({ type: 'declined', reason: 'expected-run-mismatch', queued: false })
     }
     if (running) {
       // 排队中的消息同样可能带附件：把暂存校验放在入队前，出错时直接拒绝而不是烂在队列里
@@ -550,11 +558,15 @@ export class AgentRunner {
   /** MCP sampling：server 反向请求客户端用当前模型生成一段文本。 */
   async sampleFromMcp(
     server: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    sessionId?: string
   ): Promise<{ role: 'assistant'; content: { type: 'text'; text: string }; model: string }> {
     const cfg = this.config.load()
-    const profile = this.config.activeProfile()
-    const model = cfg.model
+    // 归属会话决定用哪个档案/模型：多会话并行时不能拿全局默认冒充"当前模型"
+    const meta = sessionId && this.sessions.exists(sessionId) ? this.sessions.meta(sessionId) : undefined
+    const pinned = meta?.profileId ? this.config.profileById(meta.profileId) : undefined
+    const profile = pinned ?? this.config.activeProfile()
+    const model = meta?.model?.trim() || cfg.model
     if (!model) throw new AgentFailure('config', '尚未选择模型，无法响应 MCP sampling。')
     const bearer = await resolveBearer(this.config, profile)
     if (!bearer && !isLocalHost(profile.baseUrl)) {
@@ -594,7 +606,8 @@ export class AgentRunner {
       )
     }
     if (!messages.length) throw new AgentFailure('config', 'MCP sampling 没有可用的文本消息。')
-    const sessionId = this.runningIds()[0]
+    // 通知投递到发起连接的会话；surface 不清时用可中止的独立 signal，绝不猜别的会话
+    const active = sessionId ? this.active.get(sessionId) : undefined
     if (sessionId) {
       this.emit({ type: 'notice', sessionId, level: 'info', text: `MCP server「${server}」请求采样，已用当前模型响应。` })
     }
@@ -609,7 +622,7 @@ export class AgentRunner {
         temperature: 0.2,
         thinking: 'low',
         maxTokens,
-        signal: new AbortController().signal,
+        signal: active?.abort.signal ?? new AbortController().signal,
         onTextDelta: () => {}
       },
       (event, data) => this.log.info(event, data)
@@ -737,6 +750,61 @@ export class AgentRunner {
     })
   }
 
+  /**
+   * 项目级资源的首次确认：ask 卡片 → 保存审批模式。
+   * 拒绝、中止、或没有提问通道（--print / --rpc 等无头模式）都按「本次不加载」处理。
+   */
+  private async confirmProjectResources(sessionId: string, cwd: string, signal: AbortSignal): Promise<boolean> {
+    const resources = describeProjectResources(cwd)
+    this.log.info('project.resources_confirm', { sessionId, cwd, resources })
+    try {
+      const answer = await askTool.run(
+        {
+          question:
+            `这个项目带有项目级配置：\n${resources.map((item) => `- ${item}`).join('\n')}\n` +
+            '只在你确认这个目录的来源可信时加载。',
+          options: ['加载，并用手动审批', '加载，并用完全访问', '本次不加载']
+        },
+        {
+          workspace: cwd,
+          shell: this.config.load().shell,
+          signal,
+          log: (event, data) => this.log.info(event, data),
+          sessionId,
+          callId: `project-confirm-${newId('c')}`
+        }
+      )
+      const picked = answer.structured as { choice?: number } | undefined
+      if (picked?.choice !== 0 && picked?.choice !== 1) {
+        // 选「本次不加载」是明确决定，不用再提示；按 Esc 关掉卡片则要说明这次运行少了什么
+        if (picked?.choice === -1) {
+          this.emit({
+            type: 'notice',
+            sessionId,
+            level: 'info',
+            text: '已关闭项目级资源的确认，本次不加载 AGENTS.md 与项目 MCP，命令按手动审批执行。'
+          })
+        }
+        return false
+      }
+      setProjectApproval(cwd, picked.choice === 0 ? 'manual' : 'full')
+      this.emit({ type: 'project_confirmed', sessionId, cwd })
+      return true
+    } catch (err) {
+      // 没有提问通道（无头模式）或用户按了 Esc：都不加载，并说明怎么打开
+      if (!signal.aborted) {
+        this.emit({
+          type: 'notice',
+          sessionId,
+          level: 'warn',
+          text: '本项目带有项目级资源（AGENTS.md / .metis），但尚未确认来源，本次未加载。交互式运行一次并确认，或在输入框下方选择审批模式。'
+        })
+      }
+      this.log.warn('project.resources_skipped', { sessionId, message: (err as Error).message })
+      return false
+    }
+  }
+
   private async loop(run: ActiveRun): Promise<void> {
     const { sessionId } = run
     const cfg = this.config.load()
@@ -781,8 +849,6 @@ export class AgentRunner {
     let lastUsageInput = 0
     /** 同一次 run 最多自动压缩一次，避免压缩后仍按旧 usage 反复触发 */
     let autoCompacted = false
-    const projectTrusted = isProjectTrusted(cwd, cfg.projectTrust ?? 'ask')
-    let trustNoticeShown = false
     this.emit({ type: 'run_start', sessionId, at: Date.now() })
     this.log.info('run.start', {
       sessionId,
@@ -817,7 +883,14 @@ export class AgentRunner {
         )
       }
       const provider = createProvider(providerId, profile.baseUrl, bearer, (event, data) => this.log.info(event, data))
-      // 项目级 MCP 只有在目录确定且信任后才加载；用户级 MCP 由启动路径加载。
+      // 项目级资源（AGENTS.md / 项目 MCP / 提示模板）首次使用前确认一次：仓库里的 .metis/mcp.json
+      // 会启动进程、AGENTS.md 会改写指令，不能在没有任何同意的情况下自动加载。
+      // 确认即保存审批模式，之后不再询问；用户级 MCP 不在此列，始终由启动路径加载。
+      const hasResources = hasProjectResources(cwd)
+      let projectTrusted = projectResourcesAllowed(cwd)
+      if (!projectTrusted && hasResources) {
+        projectTrusted = await this.confirmProjectResources(sessionId, cwd, run.abort.signal)
+      }
       await mcpHost.reload(cwd, projectTrusted, sessionId)
 
       for (;;) {
@@ -853,21 +926,16 @@ export class AgentRunner {
         }
         steps++
 
+        // 审批模式每步重读：运行中切换对后续工具调用立即生效（一次小文件读取，可忽略）。
+        // 本次没有加载项目资源的项目按手动审批兜底：来源还没确认过，不该默认完全访问
+        const approvalMode = projectTrusted || !hasResources ? getProjectApproval(cwd) : 'manual'
+
         // 每步重建系统提示词：memory append / AGENTS.md / 技能变更在本次 run 内的后续步骤立即可见。
         // 成本只是每步读几个小文件，远小于把它缓存整个 run 的陈旧性代价。
         // userQuery = 当前最后一条用户消息：超限后的记忆按它检索注入；nudge 在 run 开始时消费一次。
         const lastUser = [...historyForQuery(sessionId)].reverse().find((m) => m.role === 'user') as
           | { text?: string }
           | undefined
-        if (!projectTrusted && !trustNoticeShown && hasProjectResources(cwd)) {
-          trustNoticeShown = true
-          this.emit({
-            type: 'notice',
-            sessionId,
-            level: 'warn',
-            text: '当前目录包含项目级资源，但尚未信任；本次不加载 AGENTS.md 和项目提示模板。可在 CLI 使用 /trust allow，或在设置中调整项目信任策略。'
-          })
-        }
         const system = buildSystemPrompt(cwd, pluginHost.instructions(), {
           userQuery: lastUser?.text ?? '',
           nudge,
@@ -1128,6 +1196,23 @@ export class AgentRunner {
                 return stat(true, text || '（子任务完成，但没有文本汇报）')
               }
 
+              // 与主循环同一防线：输出被长度截断时工具参数可能只写了一半，补可重发的错误结果而不执行
+              if (result.stopReason === 'maxTokens') {
+                for (const call of calls) {
+                  history.push({
+                    role: 'tool',
+                    id: newId('t'),
+                    ts: Date.now(),
+                    toolCallId: call.id,
+                    name: call.name,
+                    input: call.input,
+                    content: '本次调用被跳过：模型输出达到长度上限，工具参数可能不完整。请重新发起一次完整调用。',
+                    isError: true
+                  })
+                }
+                continue
+              }
+
               for (const call of calls) {
                 if (run.abort.signal.aborted) {
                   // 中止后剩余的 tool_use 也要有结果，否则落盘的子历史存在未配对调用，无法直接重放
@@ -1160,6 +1245,7 @@ export class AgentRunner {
                   allowedTools,
                   sessionId,
                   callId: call.id,
+                  approvalMode,
                   sensitiveFiles: cfg.sensitiveFiles,
                   log: (event, data) => this.log.info(event, data)
                   // 刻意不传 spawnSubAgent：子智能体不能再派生
@@ -1220,6 +1306,7 @@ export class AgentRunner {
               workspace: cwd,
               shell: cfg.shell,
               signal: run.abort.signal,
+              approvalMode,
               sensitiveFiles: cfg.sensitiveFiles,
               log: (event, data) => this.log.info(event, data),
               progress: (text) =>
@@ -1373,17 +1460,20 @@ export class AgentRunner {
       this.emit({ type: 'notice', sessionId, level: 'error', text })
       this.log.error('run.failed', failure)
     } finally {
-      // 中止瞬间队列里可能还有用户已发过的消息：不能静默丢弃（UI 已提示"已排队"），
-      // 把它们注入落盘为正式消息，用户下次发消息时模型就能看到。
+      // 中止或出错时队列里可能还有用户已发过的消息：不能静默丢弃（UI 已提示"已排队"），
+      // 把它们落盘为正式消息，用户下次发消息时模型就能看到。
       const leftover = run.queue.splice(0)
-      if (run.abort.signal.aborted) {
+      const interrupted = run.abort.signal.aborted || status === 'error'
+      if (interrupted) {
         this.persistQueued(sessionId, leftover)
         if (leftover.length) {
           this.emit({
             type: 'notice',
             sessionId,
             level: 'warn',
-            text: `已中止。排队中的 ${leftover.length} 条消息已保留在会话里，继续发送即可处理。`
+            text: run.abort.signal.aborted
+              ? `已中止。排队中的 ${leftover.length} 条消息已保留在会话里，继续发送即可处理。`
+              : `本轮出错了。排队中的 ${leftover.length} 条消息已保留在会话里，请重新发送以继续。`
           })
         }
       }
@@ -1400,7 +1490,9 @@ export class AgentRunner {
         leftover: leftover.length
       })
 
-      if (leftover.length && !run.abort.signal.aborted) {
+      // 只有正常收尾才把竞态残留交给下一个 run。错误（尤其是目录/模型/凭据等
+      // 早于队列注入的失败）若重跑，会带着同一批队列再次失败，形成 error 循环。
+      if (leftover.length && !interrupted) {
         const next: ActiveRun = {
           id: newId('r'),
           sessionId,

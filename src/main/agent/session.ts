@@ -81,6 +81,8 @@ function deriveTitle(messages: Message[]): string {
 interface StatSnapshot {
   mtimeMs: number
   size: number
+  /** 原子写（tmp + rename）会换 inode：同毫秒等长改写时仅靠 mtime + size 会漏判 */
+  ino: number
 }
 
 interface EntriesCache {
@@ -111,7 +113,7 @@ export class SessionStore {
 
   private statOf(file: string): StatSnapshot {
     const st = statSync(file)
-    return { mtimeMs: st.mtimeMs, size: st.size }
+    return { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino }
   }
 
   private jsonl(id: string): string {
@@ -304,7 +306,7 @@ export class SessionStore {
     const file = this.metaFile(id)
     const st = this.statOf(file)
     const cached = this.metaCache.get(id)
-    if (cached && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.meta
+    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.meta
     const meta = JSON.parse(readFileSync(file, 'utf8')) as SessionMeta
     if (meta.id !== id) throw new Error('会话元数据 ID 不一致')
     this.metaCache.set(id, { stat: st, meta })
@@ -319,7 +321,7 @@ export class SessionStore {
     }
     const st = this.statOf(file)
     const cached = this.entriesCache.get(id)
-    if (cached && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.entries
+    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.entries
     const raw = readFileSync(file, 'utf8')
     const out: SessionEntry[] = []
     // 行号即序号基线：每个物理行（含空行/损坏行）都占一个 ord，保证追加序号与行位置一致

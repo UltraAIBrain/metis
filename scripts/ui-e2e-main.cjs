@@ -28,7 +28,7 @@ if (process.env.ELECTRON_RUN_AS_NODE) {
 
 const { app, BrowserWindow, ipcMain } = require('electron')
 const http = require('node:http')
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } = require('node:fs')
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
@@ -373,6 +373,38 @@ function startMock() {
           },
           { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
         ])
+        return
+      }
+
+      // 慢工具：用来断言「工具执行期间」界面能看到实时工具行（900ms 的 bash）
+      if (lastUser.includes('SLOW-TOOL')) {
+        if (!turnToolCalled) {
+          sse(res, [
+            {
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_ui_slow',
+                        type: 'function',
+                        function: { name: 'bash', arguments: JSON.stringify({ command: 'node -e "setTimeout(()=>{},900)"' }) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+          ])
+        } else {
+          sse(res, [
+            { choices: [{ index: 0, delta: { content: '慢命令完成。' } }] },
+            { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 800, completion_tokens: 10 } }
+          ])
+        }
         return
       }
 
@@ -1110,15 +1142,50 @@ async function run() {
     10000
   )
 
+  /* 14. 工具执行期间有实时反馈：实时工具行在工具结束前可见，结束后消失 */
+  await type('.composer textarea', 'SLOW-TOOL 跑一个慢命令')
+  await click('.btn-send')
+  await wait(() => has('.msg-user', 'SLOW-TOOL'), '慢工具用户消息上屏')
+  await wait(() => has('.tool-running', 'bash'), '工具执行期间显示实时工具行')
+  const liveState = await ev(`(() => {
+    const bubble = document.querySelector('.msg.streaming')
+    return {
+      tag: bubble?.querySelector('.tag')?.textContent ?? '',
+      rows: document.querySelectorAll('.tool-running').length
+    }
+  })()`)
+  check(liveState.tag === '执行中' && liveState.rows >= 1, '实时气泡显示「执行中」与工具行', JSON.stringify(liveState))
+  await wait(() => has('.tool-card', 'bash'), '慢工具卡片出现')
+  await wait(() => has('.msg-assistant', '慢命令完成'), '慢工具回合收尾')
+  check((await count('.tool-running')) === 0, '工具结束后实时行消失')
+
   /* 全程渲染层零报错 */
   check(rendererErrors.length === 0, '全程渲染层无报错', JSON.stringify(rendererErrors.slice(0, 3)))
   if (evalRetries) console.log(`  · evaluate 竞态重试 ${evalRetries} 次（renderer 忙时的正常现象）`)
 }
 
+// 全局看门狗：任何一步卡住（等待选择器 / 模型服务 / 面板加载）都以失败退出，verify 不能永远挂着
+const GLOBAL_TIMEOUT_MS = 240_000
+const watchdog = setTimeout(() => {
+  console.error(`\nUI E2E 超时：${GLOBAL_TIMEOUT_MS / 1000}s 内没有结束，按失败处理`)
+  console.error(`数据目录（可复看会话）：${home}`)
+  app.exit(1)
+}, GLOBAL_TIMEOUT_MS)
+watchdog.unref?.()
+
 app.whenReady().then(async () => {
   try {
     await run()
-    console.log(`\nUI E2E passed · ${passed} 项 · 数据目录 ${home}`)
+    clearTimeout(watchdog)
+    // 通过就清掉本次的临时目录；仍被占用的部分留给下一次 smoke 的残留清理
+    let cleaned = false
+    try {
+      rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      cleaned = true
+    } catch {
+      /* 留到下次 */
+    }
+    console.log(`\nUI E2E passed · ${passed} 项 · ${cleaned ? '临时目录已清理' : `数据目录 ${home}`}`)
   } catch (err) {
     console.error(`\nUI E2E failed: ${err.message}`)
     try {

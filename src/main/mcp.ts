@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -8,6 +8,7 @@ import type { AgentTool } from './agent/tools/types'
 import type { McpServerStatus, ToolSpec } from '@shared/types'
 import { getDataDir } from './paths'
 import { logger } from './logger'
+import { atomicWriteFile } from './atomic-write'
 
 interface StoredOAuthToken {
   accessToken: string
@@ -31,10 +32,12 @@ function secretBox(): {
       if (safeStorage.isEncryptionAvailable()) {
         return {
           encrypt: (value) => `enc:${safeStorage.encryptString(value).toString('base64')}`,
-          decrypt: (value) =>
-            value.startsWith('enc:')
-              ? safeStorage.decryptString(Buffer.from(value.slice(4), 'base64'))
-              : value
+          decrypt: (value) => {
+            if (value.startsWith('enc:')) return safeStorage.decryptString(Buffer.from(value.slice(4), 'base64'))
+            // 终端版（没有 safeStorage）写入的 plain: 值要能读：原样返回会变成一个无效的 Bearer
+            if (value.startsWith('plain:')) return Buffer.from(value.slice(6), 'base64').toString('utf8')
+            return ''
+          }
         }
       }
     }
@@ -43,49 +46,68 @@ function secretBox(): {
   }
   return {
     encrypt: (value) => `plain:${Buffer.from(value, 'utf8').toString('base64')}`,
-    decrypt: (value) =>
-      value.startsWith('plain:') ? Buffer.from(value.slice(6), 'base64').toString('utf8') : value
+    // 桌面端用 safeStorage 加的密在这里解不开：按「没有 token」处理（重新授权），不能把密文当 token 用
+    decrypt: (value) => (value.startsWith('plain:') ? Buffer.from(value.slice(6), 'base64').toString('utf8') : '')
   }
 }
 
 function readTokens(): Record<string, StoredOAuthToken> {
+  const out: Record<string, StoredOAuthToken> = {}
   try {
     const raw = JSON.parse(readFileSync(tokenFile(), 'utf8')) as Record<
       string,
       { accessToken?: string; refreshToken?: string; expiresAt?: number; tokenEndpoint?: string }
     >
     const box = secretBox()
-    const out: Record<string, StoredOAuthToken> = {}
     for (const [url, token] of Object.entries(raw)) {
       if (!token?.accessToken) continue
-      out[url] = {
-        accessToken: box.decrypt(token.accessToken),
-        refreshToken: token.refreshToken ? box.decrypt(token.refreshToken) : undefined,
-        expiresAt: token.expiresAt,
-        tokenEndpoint: token.tokenEndpoint
+      try {
+        const accessToken = box.decrypt(token.accessToken)
+        // 解不开的条目只跳过它自己：整体当作空会让下一次保存清掉其它 server 的 token
+        if (!accessToken) continue
+        out[url] = {
+          accessToken,
+          refreshToken: token.refreshToken ? box.decrypt(token.refreshToken) : undefined,
+          expiresAt: token.expiresAt,
+          tokenEndpoint: token.tokenEndpoint
+        }
+      } catch {
+        /* 这一条解密失败，不影响其余 */
       }
     }
-    return out
   } catch {
-    return {}
+    /* 文件缺失或损坏按空处理 */
   }
+  return out
+}
+
+/**
+ * 只替换 url 自己的条目，其余原样保留：另一端（桌面 / 终端版）用别的方式加密的条目这里解不开，
+ * 按解密结果重建整个文件会把它们从磁盘上抹掉。
+ */
+export function withStoredToken(raw: unknown, url: string, entry: StoredOAuthToken): Record<string, StoredOAuthToken> {
+  const out: Record<string, StoredOAuthToken> = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) Object.assign(out, raw)
+  out[url] = entry
+  return out
 }
 
 function saveToken(url: string, token: StoredOAuthToken): void {
-  const all = readTokens()
-  all[url] = token
   try {
     const box = secretBox()
-    const sealed: Record<string, StoredOAuthToken> = {}
-    for (const [key, value] of Object.entries(all)) {
-      sealed[key] = {
-        accessToken: box.encrypt(value.accessToken),
-        refreshToken: value.refreshToken ? box.encrypt(value.refreshToken) : undefined,
-        expiresAt: value.expiresAt,
-        tokenEndpoint: value.tokenEndpoint
-      }
+    let raw: unknown = null
+    try {
+      raw = JSON.parse(readFileSync(tokenFile(), 'utf8'))
+    } catch {
+      /* 文件缺失或损坏：从空开始 */
     }
-    writeFileSync(tokenFile(), JSON.stringify(sealed, null, 2))
+    const next = withStoredToken(raw, url, {
+      accessToken: box.encrypt(token.accessToken),
+      refreshToken: token.refreshToken ? box.encrypt(token.refreshToken) : undefined,
+      expiresAt: token.expiresAt,
+      tokenEndpoint: token.tokenEndpoint
+    })
+    atomicWriteFile(tokenFile(), JSON.stringify(next, null, 2))
   } catch (err) {
     logger.warn('mcp.oauth_token_save_failed', { message: (err as Error).message })
   }
@@ -218,11 +240,40 @@ function windowsCmdHint(command: string): string | null {
     : null
 }
 
+/**
+ * 终止 stdio server 的整棵进程树。npx / uvx 这类包装器把真正的 server 作为孙进程拉起，
+ * 只 kill 包装器等于每次重载、退出都留下一个孤儿。
+ */
+function killTree(child: ChildProcessWithoutNullStreams | undefined): void {
+  if (!child?.pid) return
+  if (process.platform === 'win32') {
+    const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
+    killer.once('error', () => {
+      try {
+        child.kill()
+      } catch {
+        /* 已退出 */
+      }
+    })
+    return
+  }
+  // server 以独立进程组启动：负 pid 才会连同包装器拉起的子进程一起终止
+  try {
+    process.kill(-child.pid, 'SIGKILL')
+  } catch {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      /* 已退出 */
+    }
+  }
+}
+
 /** 401 且无法自动恢复时抛出：不阻塞请求路径，UI 拿 authUrl 引导用户显式授权。 */
 class McpAuthRequiredError extends Error {
   readonly authUrl: string
   constructor(serverName: string, authUrl: string) {
-    super(`MCP server「${serverName}」需要 OAuth 授权：请在设置 → 插件的 MCP 区块完成授权`)
+    super(`MCP server「${serverName}」需要 OAuth 授权：请在设置 → MCP 完成授权`)
     this.authUrl = authUrl
   }
 }
@@ -327,7 +378,9 @@ class McpHost {
         cwd,
         env: childEnv(config),
         stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true
+        windowsHide: true,
+        // 独立进程组：closeAll 时才能整棵树一起终止（见 killTree）
+        detached: process.platform !== 'win32'
       })
       const pending = new Map<number, Pending>()
       const conn: Connection = { name, child, pending, nextId: 0, tools: [], resources: [], prompts: [] }
@@ -388,11 +441,7 @@ class McpHost {
         if (settled) return
         settled = true
         // 握手失败也要杀掉子进程：此连接不会进入 connections，closeAll 够不到它
-        try {
-          child.kill()
-        } catch {
-          /* 已退出 */
-        }
+        killTree(child)
         failAll(err)
         reject(err)
       }
@@ -1191,7 +1240,7 @@ class McpHost {
     for (const conn of this.connections.values()) {
       try {
         conn.http?.streamAbort?.abort()
-        conn.child?.kill()
+        killTree(conn.child)
       } catch {
         /* 已退出 */
       }

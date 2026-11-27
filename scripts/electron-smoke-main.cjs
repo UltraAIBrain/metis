@@ -10,7 +10,7 @@ if (process.env.ELECTRON_RUN_AS_NODE) {
 }
 
 const { app, BrowserWindow, ipcMain } = require('electron')
-const { mkdtempSync, writeFileSync, mkdirSync } = require('node:fs')
+const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = require('node:fs')
 const { createServer } = require('node:http')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
@@ -399,6 +399,43 @@ async function rendererRegressions(win) {
   emit({ type: 'ask_closed', sessionId: 's_otherfixture', callId: 'q-four' })
   await waitFor(() => evaluate("!document.querySelector('.ask-dialog')"), 'last question removed')
 
+  // 提问卡片：焦点必须在选项上（留在输入框里 Enter 会发送、Esc 会中止任务）；Esc 只按「没有回答」回填
+  let escChoice = null
+  let abortedByEsc = false
+  replace('ask:answer', (_event, _callId, choice) => {
+    escChoice = choice
+    return true
+  })
+  replace('chat:abort', () => {
+    abortedByEsc = true
+    return true
+  })
+  emit({ type: 'ask_question', sessionId: 's_mdfixture', callId: 'q-esc', question: 'Esc 测试', options: ['甲', '乙'] })
+  await visible('.ask-question', 'Esc 测试')
+  await delay(80)
+  check(
+    await evaluate("document.activeElement?.classList.contains('ask-option') === true"),
+    'ask dialog focused the first option'
+  )
+  // 「其他…」输入框里按 Esc 只是收起输入框：之后焦点必须回到按钮上，
+  // 掉到 body 的话卡片就收不到后续按键（再按 Esc 关不掉、Tab 也圈不住）
+  await click('.ask-other-btn')
+  await delay(80)
+  check(await evaluate("document.activeElement === document.querySelector('.ask-other-row input')"), 'free-text input took focus')
+  await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+  await delay(80)
+  check(
+    await evaluate("document.activeElement === document.querySelector('.ask-other-btn')"),
+    'collapsing the free-text input returns focus to the other button'
+  )
+  check(escChoice === null, `Escape inside the input should only collapse it, got answer ${escChoice}`)
+  await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+  await delay(100)
+  check(escChoice === -1, `Escape on the ask card should answer -1, got ${escChoice}`)
+  check(!abortedByEsc, 'Escape on the ask card must not abort the run')
+  emit({ type: 'ask_closed', sessionId: 's_mdfixture', callId: 'q-esc' })
+  await waitFor(() => evaluate("!document.querySelector('.ask-dialog')"), 'esc question removed')
+
   // Resolve file B before A and ensure the selected file retains B's diff.
   const diffs = new Map()
   let releaseDirectory
@@ -612,7 +649,17 @@ async function run() {
   check(rendererErrors.length === 0, `renderer errors: ${rendererErrors.join(' | ')}`)
 
   finished = true
-  console.log(`Electron smoke passed · window + sandbox + preload + IPC isolation + context menu + markdown · ${home}`)
+  // 通过就清掉本次的临时目录；user-data 仍被占用时删不全，剩下的留给下一次 smoke 的残留清理
+  let cleaned = false
+  try {
+    rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+    cleaned = true
+  } catch {
+    /* 留到下次 */
+  }
+  console.log(
+    `Electron smoke passed · window + sandbox + preload + IPC isolation + context menu + markdown · ${cleaned ? '临时目录已清理' : home}`
+  )
   app.quit()
 }
 

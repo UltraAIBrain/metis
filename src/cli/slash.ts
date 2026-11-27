@@ -24,7 +24,7 @@ export const COMMANDS: SlashCommand[] = [
   { name: '/memory', usage: '/memory', desc: '显示记忆文件位置' },
   { name: '/tools', usage: '/tools', desc: '列出可用工具' },
   { name: '/prompts', usage: '/prompts [reload]', desc: '查看或重载 Markdown 提示模板' },
-  { name: '/trust', usage: '/trust [allow|deny|reset]', desc: '管理当前目录的项目资源信任' },
+  { name: '/trust', usage: '/trust [manual|auto|full|reset]', desc: '设置当前项目的审批模式' },
   { name: '/branch', usage: '/branch [id prev|next]', desc: '查看或切换兄弟分支（自动总结被放弃路径）' },
   { name: '/clone', usage: '/clone', desc: '把当前会话克隆为独立会话' },
   { name: '/label', usage: '/label [名称]', desc: '给当前消息加标签或书签' },

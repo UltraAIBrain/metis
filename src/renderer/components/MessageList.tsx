@@ -25,7 +25,7 @@ function LiveBubble({ live }: { live: LiveState }): JSX.Element {
       <div className="msg-head">
         <span className="avatar">M</span>
         <span className="msg-author">{AGENT_NAME}</span>
-        <span className="tag">生成中</span>
+        <span className="tag">{!live.text && live.tools.length ? '执行中' : '生成中'}</span>
         <span className="typing">
           <i />
           <i />

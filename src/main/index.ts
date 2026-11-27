@@ -12,6 +12,7 @@ import { termHost } from './term'
 import { mcpHost } from './mcp'
 import { bindScheduler, startScheduler, stopScheduler } from './scheduler'
 import { createTrayImage } from './tray-icon'
+import { closePreviewServer } from './preview-server'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -277,6 +278,7 @@ if (!app.requestSingleInstanceLock()) {
     context().runner.abortAll()
     termHost.killAll()
     mcpHost.closeAll()
+    closePreviewServer()
     stopScheduler()
     tray?.destroy()
     tray = null

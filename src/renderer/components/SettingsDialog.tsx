@@ -49,7 +49,6 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
     shell: config.shell,
     thinking: config.thinking,
     autoCompact: config.autoCompact !== false,
-    projectTrust: config.projectTrust ?? 'ask',
     mcpSampling: config.mcpSampling ?? 'ask',
     sensitiveFiles: config.sensitiveFiles ?? 'block'
   })
@@ -136,7 +135,6 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
       shell: runtime.shell as ShellKind,
       thinking: runtime.thinking,
       autoCompact: runtime.autoCompact,
-      projectTrust: runtime.projectTrust,
       mcpSampling: runtime.mcpSampling,
       sensitiveFiles: runtime.sensitiveFiles
     })
@@ -175,23 +173,34 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
           </div>
         </div>
 
-        {/* 插件/技能与自动化页的操作即时生效，没有"未保存"状态 */}
-        <div className={`dialog-foot ${tab === 'plugins' || tab === 'skills' || tab === 'schedules' ? 'hidden' : ''}`}>
-          <span className="foot-note" role="status">
-            {validationError ||
-              (!api.model.trim()
-                ? '还没有选择模型，选完才能保存'
-                : api.needsKey
-                  ? '当前提供商未配置 Key，保存后仍无法发起请求'
-                  : '')}
-          </span>
-          <button className="btn-ghost" type="button" onClick={requestClose}>
-            取消
-          </button>
-          <button className="btn-primary" type="button" disabled={!canSave} onClick={() => void save()}>
-            {saving ? '保存中…' : '保存'}
-          </button>
-        </div>
+        {/* 底部栏所有页签常驻，高度一致：即时生效页签给提示 + 关闭；避免切换页签时对话框高度跳变 */}
+        {tab === 'plugins' || tab === 'skills' || tab === 'schedules' ? (
+          <div className="dialog-foot">
+            <span className="foot-note" role="status">
+              此页签的修改即时生效，无需保存
+            </span>
+            <button className="btn-ghost" type="button" onClick={requestClose}>
+              关闭
+            </button>
+          </div>
+        ) : (
+          <div className="dialog-foot">
+            <span className="foot-note" role="status">
+              {validationError ||
+                (!api.model.trim()
+                  ? '还没有选择模型，选完才能保存'
+                  : api.needsKey
+                    ? '当前提供商未配置 Key，保存后仍无法发起请求'
+                    : '')}
+            </span>
+            <button className="btn-ghost" type="button" onClick={requestClose}>
+              取消
+            </button>
+            <button className="btn-primary" type="button" disabled={!canSave} onClick={() => void save()}>
+              {saving ? '保存中…' : '保存'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )

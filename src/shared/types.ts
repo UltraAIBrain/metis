@@ -14,8 +14,12 @@ export type StopReason = 'stop' | 'toolUse' | 'maxTokens' | 'aborted' | 'error'
 
 export type ShellKind = 'auto' | 'powershell' | 'cmd' | 'bash'
 
-/** 项目级资源（AGENTS.md / .metis）的信任策略 */
-export type ProjectTrustPolicy = 'ask' | 'always' | 'never'
+/**
+ * 项目级审批模式（每个项目独立保存）：
+ * manual = 危险操作逐条确认；auto = 可判定的危险操作直接放行、红线仍确认；
+ * full = 不经审批直接执行。
+ */
+export type ProjectApprovalMode = 'manual' | 'auto' | 'full'
 
 /** MCP server 请求客户端采样时的授权策略 */
 export type McpSamplingPolicy = 'ask' | 'always' | 'never'
@@ -275,7 +279,6 @@ export interface PublicConfig {
   thinking: ThinkingEffort
   /** 上下文接近窗口上限时是否自动压缩（保留最近消息） */
   autoCompact: boolean
-  projectTrust: ProjectTrustPolicy
   mcpSampling: McpSamplingPolicy
   /** 敏感文件（.env/密钥/凭据类）读取策略：block（默认）| allow */
   sensitiveFiles: 'block' | 'allow'
@@ -302,7 +305,6 @@ export interface ConfigPatch {
   shell?: ShellKind
   thinking?: ThinkingEffort
   autoCompact?: boolean
-  projectTrust?: ProjectTrustPolicy
   mcpSampling?: McpSamplingPolicy
   sensitiveFiles?: 'block' | 'allow'
 }
@@ -420,6 +422,8 @@ export type AgentEvent =
   | { type: 'mcp_elicit_closed'; sessionId: string; callId: string }
   /** 会话第一次真正开始运行时，自动创建了项目目录 */
   | { type: 'session_cwd'; sessionId: string; cwd: string }
+  /** 项目级资源首次确认完成（审批模式已保存）：界面据此刷新审批状态与项目提示模板 */
+  | { type: 'project_confirmed'; sessionId: string; cwd: string }
   /** 上下文压缩完成：当前分支已切到摘要新分支，原分支完整保留 */
   | { type: 'session_compacted'; sessionId: string }
   | { type: 'notice'; sessionId: string; level: 'info' | 'warn' | 'error'; text: string }

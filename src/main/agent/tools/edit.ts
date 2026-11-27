@@ -3,6 +3,7 @@ import { atomicWriteFile } from '../../atomic-write'
 import type { AgentTool, ToolResult } from './types'
 import { asOptionalBool, asString, relPath, resolveInside, ToolError } from './util'
 import { diffText } from '../diff'
+import { isSensitiveFileName, sensitiveFileDenied } from './command-guard'
 
 const MAX_RESULT_CHARS = 6000
 
@@ -32,6 +33,10 @@ export const editTool: AgentTool = {
     const replaceAll = asOptionalBool(input, 'replace_all') ?? false
     const abs = resolveInside(ctx.workspace, raw)
     const rel = relPath(ctx.workspace, abs)
+    // 与 read 同一策略：diff 回显（上下文行 + 被删行）会把文件内容带进上下文
+    if ((ctx.sensitiveFiles ?? 'block') === 'block' && isSensitiveFileName(rel)) {
+      return sensitiveFileDenied(rel, '修改')
+    }
 
     if (!oldStr) throw new ToolError('old_string 不能为空；如需整文件重写请用 write')
     if (oldStr === newStr) throw new ToolError('old_string 与 new_string 相同，无需修改')

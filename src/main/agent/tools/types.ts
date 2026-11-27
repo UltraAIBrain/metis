@@ -1,4 +1,4 @@
-import type { ShellKind, SubagentType, ToolMeta, ToolSpec } from '@shared/types'
+import type { ProjectApprovalMode, ShellKind, SubagentType, ToolMeta, ToolSpec } from '@shared/types'
 
 export interface ToolContext {
   /** 当前会话（项目）的工作目录：所有相对路径以此为根，越界会被拒绝 */
@@ -16,6 +16,8 @@ export interface ToolContext {
   callId?: string
   /** 敏感文件（.env / 密钥 / 凭据类）的读取策略：block（默认，拒绝并说明）| allow */
   sensitiveFiles?: 'block' | 'allow'
+  /** 当前项目的审批模式；未提供时按 manual 兜底（危险操作仍逐条确认） */
+  approvalMode?: ProjectApprovalMode
   /**
    * 派生一个子智能体执行独立子任务（只有 runner 构造的 ctx 会提供）。
    * 子智能体有独立的消息历史，完成后以文本汇报作为工具结果返回。

@@ -1,4 +1,4 @@
-import type { McpSamplingPolicy, ProjectTrustPolicy, ShellKind, ThinkingEffort } from '@shared/types'
+import type { McpSamplingPolicy, ShellKind, ThinkingEffort } from '@shared/types'
 
 export interface RuntimeValues {
   temperature: string
@@ -6,7 +6,6 @@ export interface RuntimeValues {
   shell: ShellKind
   thinking: ThinkingEffort
   autoCompact: boolean
-  projectTrust: ProjectTrustPolicy
   mcpSampling: McpSamplingPolicy
   sensitiveFiles: 'block' | 'allow'
 }
@@ -96,31 +95,6 @@ export function RuntimeTab({
         </div>
         <p className="field-hint">
           仅在一轮正常收尾、队列为空且上下文剩余不足 10% 时触发；原分支完整保留。
-        </p>
-      </div>
-
-      <div className="field">
-        <label>项目资源信任</label>
-        <div className="choice-row">
-          {([
-            ['ask', '询问', '无人确认时拒绝加载'],
-            ['always', '总是信任', '自动加载 AGENTS.md 和 .metis/prompts'],
-            ['never', '从不信任', '只加载用户级资源']
-          ] as const).map(([value, label, hint]) => (
-            <button
-              key={value}
-              type="button"
-              className={`choice ${values.projectTrust === value ? 'active' : ''}`}
-              onClick={() => onChange({ projectTrust: value })}
-            >
-              <span className="choice-label">{label}</span>
-              <span className="choice-hint">{hint}</span>
-            </button>
-          ))}
-        </div>
-        <p className="field-hint">
-          项目级 AGENTS.md、.metis/prompts 和项目技能可能影响模型；单个项目的信任/取消在会话工具条的
-          信任 chip 里操作，CLI 可用 /trust allow|deny 按目录决定。
         </p>
       </div>
 

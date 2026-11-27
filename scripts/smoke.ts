@@ -6,7 +6,7 @@
  *   npm run smoke
  */
 import { createServer } from 'node:http'
-import { mkdtempSync, mkdirSync, readFileSync, existsSync, readdirSync, rmSync, writeFileSync, appendFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentEvent, AssistantMessage, Message, ToolMessage } from '../src/shared/types'
@@ -26,6 +26,48 @@ function check(name: string, ok: boolean, detail = ''): void {
     console.log(`  ✗ ${name}${detail ? ` — ${detail}` : ''}`)
   }
 }
+
+/** 各测试入口在系统临时目录里留下的目录名前缀 */
+const TEST_TMP_PREFIXES = ['pidesktop-smoke-', 'pidesktop-electron-smoke-', 'metis-ui-', 'pidesktop-agent-regressions-']
+
+function removeTestDir(dir: string): boolean {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 清掉历次测试残留的临时目录（超过 1 天的）。测试退出时不一定删得掉自己的目录
+ * （Electron 的 user-data 还被占用），所以由下一次 smoke 来扫——没人扫就永远留在临时目录里。
+ */
+function sweepStaleTestDirs(current: string): void {
+  const cutoff = Date.now() - 24 * 3600_000
+  const root = tmpdir()
+  let removed = 0
+  let names: string[]
+  try {
+    names = readdirSync(root)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (!TEST_TMP_PREFIXES.some((prefix) => name.startsWith(prefix))) continue
+    const full = join(root, name)
+    if (full === current) continue
+    try {
+      if (statSync(full).mtimeMs >= cutoff) continue
+      if (removeTestDir(full)) removed++
+    } catch {
+      /* 还被占用就留到下次 */
+    }
+  }
+  if (removed) console.log(`已清理 ${removed} 个历次遗留的测试临时目录`)
+}
+
+sweepStaleTestDirs(home)
 
 /** 造一个 store（不压缩）模式的 zip，用于验证解包逻辑，不依赖任何第三方库 */
 function makeZip(files: { name: string; content: string }[]): Buffer {
@@ -170,6 +212,8 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
         let memRewriteMark = false
         let exploreMark = false
         let truncatedMark = false
+        let subTruncParentMark = false
+        let subTruncChildMark = false
         let subReadOnly = false
         /** 历史里是否已经调过 memory 工具（rewrite 只做一次，否则就是无限循环） */
         let memoryCalled = false
@@ -200,6 +244,8 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           memRewriteMark = lastUserText.includes('MEMORY-REWRITE-SMOKE')
           exploreMark = lastUserText.includes('EXPLORE-SUBTASK-SMOKE')
           truncatedMark = lastUserText.includes('TRUNCATED-TOOL-SMOKE')
+          subTruncParentMark = lastUserText.includes('SUBTRUNC-SMOKE')
+          subTruncChildMark = lastUserText.includes('SUBTRUNC-CHILD')
           memoryCalled = (parsed.messages ?? []).some(
             (m: { tool_calls?: { function?: { name?: string } }[] }) =>
               Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc.function?.name === 'memory')
@@ -230,6 +276,15 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           }
         } catch {
           /* ignore */
+        }
+
+        // 回归 [53]：延迟后返回不可重试错误，给"运行中入队、队列尚未消费"留出窗口
+        if (model0 === 'mock-error-delayed') {
+          setTimeout(() => {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'injected delayed failure' } }))
+          }, 600)
+          return
         }
 
         // 网络抖动模拟：mock-flaky 的前两次连接直接掐断（客户端会看到 ECONNRESET / 对端关闭），
@@ -443,6 +498,78 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
             send({ choices: [{ index: 0, delta: { content: '截断的工具调用已跳过，重新收尾。' } }] })
             send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
             send({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 10 } })
+          }
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // 首次确认测试用：只回文本，不触发默认的工具序列
+        if (model0 === 'mock-confirm-run') {
+          send({ choices: [{ index: 0, delta: { content: '已完成。' } }] })
+          send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+          send({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 4 } })
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // [57] 子智能体截断：子任务第一轮的 write 调用 finish_reason=length（参数可能残缺），不得执行
+        if (subTruncChildMark || subTruncParentMark) {
+          if (subTruncChildMark) {
+            if (assistantTurns === 0) {
+              send({ choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] })
+              send({
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: 'call_subtrunc_write',
+                          type: 'function',
+                          function: {
+                            name: 'write',
+                            arguments: JSON.stringify({ path: 'sub-truncated.txt', content: 'SHOULD-NOT-EXIST' })
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              })
+              send({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }] })
+            } else {
+              send({ choices: [{ index: 0, delta: { content: '子任务收尾。' } }] })
+              send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+            }
+          } else if (assistantTurns === 0) {
+            send({ choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] })
+            send({
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_subtrunc',
+                        type: 'function',
+                        function: {
+                          name: 'task',
+                          arguments: JSON.stringify({ prompt: 'SUBTRUNC-CHILD：写一个文件。', label: '截断子任务' })
+                        }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+          } else {
+            send({ choices: [{ index: 0, delta: { content: '父任务收尾。' } }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
           }
           res.write('data: [DONE]\n\n')
           res.end()
@@ -3344,18 +3471,33 @@ async function main(): Promise<void> {
     config.saveModels('deepseek', savedModels)
   }
 
-  console.log('\n[40] 项目资源信任')
+  console.log('\n[40] 项目审批模式与项目资源')
   {
-    const { clearProjectTrust, hasProjectResources, isProjectTrusted, setProjectTrust } = await import('../src/main/trust')
+    const { clearProjectApproval, getProjectApproval, hasProjectResources, setProjectApproval } =
+      await import('../src/main/project-approval')
+    const { paths } = await import('../src/main/paths')
     const { buildSystemPrompt } = await import('../src/main/agent/prompt')
     const trustDir = join(workspace, 'trust-project')
     mkdirSync(trustDir, { recursive: true })
     writeFileSync(join(trustDir, 'AGENTS.md'), 'TRUST-PROJECT-INSTRUCTIONS', 'utf8')
     writeFileSync(join(trustDir, '.env'), 'not-a-resource', 'utf8')
-    check('检测项目级资源', hasProjectResources(trustDir))
-    check('ask 且无决定时默认拒绝', !isProjectTrusted(trustDir, 'ask'))
-    setProjectTrust(trustDir, true)
-    check('目录允许后信任生效', isProjectTrusted(trustDir, 'ask'))
+    mkdirSync(join(trustDir, '.metis'), { recursive: true })
+    writeFileSync(join(trustDir, '.metis', 'mcp.json'), '{"mcpServers":{}}', 'utf8')
+    check('检测项目级资源（含项目 MCP）', hasProjectResources(trustDir))
+
+    // v1 迁移：true（曾信任项目资源）→ manual；false 丢弃，按默认值（完全访问）处理
+    const legacyKey = process.platform === 'win32' ? trustDir.toLowerCase() : trustDir
+    writeFileSync(
+      paths.trust(),
+      JSON.stringify({ version: 1, decisions: { [legacyKey]: true, [join(workspace, 'legacy-deny')]: false } })
+    )
+    check('v1 的信任决定迁移为手动审批', getProjectApproval(trustDir) === 'manual')
+    check('v1 的拒绝决定不迁移，回落到默认完全访问', getProjectApproval(join(workspace, 'legacy-deny')) === 'full')
+
+    clearProjectApproval(trustDir)
+    check('没有保存过模式时默认完全访问', getProjectApproval(trustDir) === 'full')
+    setProjectApproval(trustDir, 'auto')
+    check('保存后读取到项目自己的模式', getProjectApproval(trustDir) === 'auto')
     check(
       '未信任时不加载 AGENTS.md',
       !buildSystemPrompt(trustDir, '', { projectTrusted: false }).includes('TRUST-PROJECT-INSTRUCTIONS')
@@ -3364,8 +3506,12 @@ async function main(): Promise<void> {
       '信任后加载 AGENTS.md',
       buildSystemPrompt(trustDir, '', { projectTrusted: true }).includes('TRUST-PROJECT-INSTRUCTIONS')
     )
-    clearProjectTrust(trustDir)
-    check('清除决定后回落 ask', !isProjectTrusted(trustDir, 'ask') && isProjectTrusted(trustDir, 'always'))
+    clearProjectApproval(trustDir)
+    check('清除模式后恢复默认完全访问', getProjectApproval(trustDir) === 'full')
+    check(
+      '默认完全访问时系统提示包含 AGENTS.md',
+      buildSystemPrompt(trustDir, '', { projectTrusted: true }).includes('TRUST-PROJECT-INSTRUCTIONS')
+    )
   }
 
   console.log('\n[41] 分支摘要与标签')
@@ -3818,6 +3964,12 @@ async function main(): Promise<void> {
       expectedRunId: (first as { runId?: string }).runId
     })
     const declined = runner.send(sid, '不该入队', undefined, 'steer', { expectedRunId: 'run-stale-000' })
+    const staleFollow = runner.send(sid, '不该排队的follow', undefined, 'followUp', { expectedRunId: 'run-stale-000' })
+    check(
+      'expectedRunId 不匹配时 followUp 也 declined 且不入队',
+      staleFollow.type === 'declined' && staleFollow.queued === false && runner.followUpCount(sid) === 0,
+      JSON.stringify(staleFollow)
+    )
     const follow = runner.send(sid, '排队B', undefined, 'followUp')
     check(
       'expectedRunId 匹配时插入为 steering',
@@ -4044,6 +4196,532 @@ async function main(): Promise<void> {
     check('删除后列表为空', (await executeTool('schedule', { action: 'list' }, mkCtx(sidA))).content.includes('还没有定时任务'), '')
     sessions.remove(sidA)
     sessions.remove(sidB)
+  }
+
+  console.log('\n[51] 审批模式判定（manual / auto / full）')
+  {
+    const { approvalDecision, scanCommand } = await import('../src/main/agent/tools/command-guard')
+    const decide = (mode: 'manual' | 'auto' | 'full', command: string, remembered = false): string =>
+      approvalDecision(mode, scanCommand(command), remembered)
+    check(
+      '普通命令在任何模式下直接运行',
+      (['manual', 'auto', 'full'] as const).every((mode) => decide(mode, 'ls -la') === 'run')
+    )
+    check('手动审批：危险命令询问', decide('manual', 'git push --force') === 'ask')
+    check('手动审批：allowlist 记住后放行', decide('manual', 'git push --force', true) === 'run')
+    check('自动审批：普通危险命令放行', decide('auto', 'git push --force') === 'run')
+    check('自动审批：红线命令仍询问', decide('auto', 'rm -rf build') === 'ask')
+    check('自动审批：混合段含红线仍询问', decide('auto', 'ls; sudo rm -rf build') === 'ask')
+    check('自动审批：不可判定命令仍询问', decide('auto', 'rm -rf build > log.txt') === 'ask')
+    check(
+      '完全访问：红线与不可判定命令都放行',
+      decide('full', 'rm -rf build') === 'run' && decide('full', 'rm -rf build > log.txt') === 'run'
+    )
+  }
+
+  console.log('\n[52] HTML 预览静态服务器')
+  {
+    const { bindPreviewCwdResolver, previewServer, closePreviewServer } = await import('../src/main/preview-server')
+    const site = join(workspace, 'preview-site')
+    mkdirSync(join(site, 'sub'), { recursive: true })
+    writeFileSync(join(site, 'index.html'), '<!doctype html><p id="ok">PREVIEW-SITE-INDEX</p>', 'utf8')
+    writeFileSync(join(site, 'sub', 'style.css'), 'body{color:red}', 'utf8')
+    writeFileSync(join(workspace, 'secret.txt'), 'SHOULD-NOT-LEAK', 'utf8')
+    const sid = sessions.create(site, { profileId: 'deepseek', model: 'mock-model' }).id
+    bindPreviewCwdResolver((id) => {
+      try {
+        return sessions.meta(id).cwd || undefined
+      } catch {
+        return undefined
+      }
+    })
+    const srv = await previewServer()
+    const url = srv.url(sid, 'index.html')
+    check('预览地址只绑定回环', /^http:\/\/127\.0\.0\.1:\d+\//.test(url), url)
+    const html = await fetch(url)
+    check(
+      'HTML 按页面类型返回且内容完整',
+      html.status === 200 &&
+        (html.headers.get('content-type') ?? '').includes('text/html') &&
+        (await html.text()).includes('PREVIEW-SITE-INDEX')
+    )
+    const css = await fetch(srv.url(sid, 'sub/style.css'))
+    check(
+      '相对子路径资源可解析',
+      css.status === 200 && (await css.text()).includes('color:red'),
+      String(css.status)
+    )
+    check('目录请求落到 index.html', (await fetch(srv.url(sid, ''))).status === 200)
+    // %2e%2e 编码逃逸：URL 解析后成为 ../secret.txt，resolveInside 必须拒绝
+    const escape = await fetch(`http://127.0.0.1:${srv.port}/${srv.token}/${sid}/%2e%2e/secret.txt`)
+    check('路径越界被拒绝', escape.status === 404, String(escape.status))
+    check(
+      '错误 token 返回 404',
+      (await fetch(`http://127.0.0.1:${srv.port}/deadbeef/${sid}/index.html`)).status === 404
+    )
+    check('未知会话返回 404', (await fetch(srv.url('s_nope', 'index.html'))).status === 404)
+    check('不存在的文件返回 404', (await fetch(srv.url(sid, 'missing.html'))).status === 404)
+    // 被预览的页面拿得到 URL 里的 token：凭据类文件与工具目录不对它开放
+    writeFileSync(join(site, '.env'), 'PREVIEW-SECRET', 'utf8')
+    mkdirSync(join(site, '.git'), { recursive: true })
+    writeFileSync(join(site, '.git', 'config'), 'token', 'utf8')
+    mkdirSync(join(site, '.next'), { recursive: true })
+    writeFileSync(join(site, '.next', 'index.html'), 'NEXT-INDEX', 'utf8')
+    check('敏感文件名不对预览开放', (await fetch(srv.url(sid, '.env'))).status === 404)
+    check('隐藏目录不对预览开放', (await fetch(srv.url(sid, '.git/config'))).status === 404)
+    check('构建产物的点目录仍可预览', (await fetch(srv.url(sid, '.next/index.html'))).status === 200)
+    closePreviewServer()
+    sessions.remove(sid)
+  }
+
+  console.log('\n[53] 错误收尾：遗留 steering 落盘而非无限重跑')
+  {
+    const sid = sessions.create(workspace, { profileId: 'deepseek', model: 'mock-error-delayed' }).id
+    const seenBefore = seenModels.length
+    runner.send(sid, '启动会失败的任务', undefined, 'steer')
+    // 等请求发出（假模型延迟 600ms 才回 400），此时插话进的是尚未消费的队列
+    for (let i = 0; i < 100 && seenModels.length === seenBefore; i++) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    const steered = runner.send(sid, 'ERR-LEFTOVER-STEER', undefined, 'steer')
+    check('插话已进入运行队列', steered.type === 'steered', JSON.stringify(steered))
+    for (let i = 0; i < 200 && runner.isRunning(sid); i++) await new Promise((r) => setTimeout(r, 20))
+    await new Promise((r) => setTimeout(r, 200))
+    const ends = events.filter((e) => e.type === 'run_end' && e.sessionId === sid)
+    check('错误收尾只产生一次 run_end', ends.length === 1, JSON.stringify(ends.map((e) => (e as { status?: string }).status)))
+    check(
+      '遗留插话已落盘保留',
+      sessions.view(sid).messages.some((m) => (m as { text?: string }).text === 'ERR-LEFTOVER-STEER')
+    )
+    check(
+      '用户侧收到出错提示',
+      events.some(
+        (e) =>
+          e.type === 'notice' &&
+          e.sessionId === sid &&
+          (e as { level?: string }).level === 'warn' &&
+          ((e as { text?: string }).text ?? '').includes('本轮出错了')
+      )
+    )
+    runner.abort(sid)
+    sessions.remove(sid)
+  }
+
+  console.log('\n[54] MCP sampling 按归属会话选择模型')
+  {
+    const sid = sessions.create(workspace, { profileId: 'deepseek', model: 'mock-plain' }).id
+    const beforeModels = seenModels.length
+    const result = await runner.sampleFromMcp('smoke-server', {
+      messages: [{ role: 'user', content: '采样测试' }]
+    }, sid)
+    check('sampling 返回文本', result.content.text.includes('收到。'), JSON.stringify(result))
+    check(
+      'sampling 使用会话绑定的模型',
+      seenModels.slice(beforeModels).includes('mock-plain'),
+      JSON.stringify(seenModels.slice(beforeModels))
+    )
+    check(
+      'sampling 通知投递到归属会话',
+      events.some(
+        (e) =>
+          e.type === 'notice' &&
+          e.sessionId === sid &&
+          ((e as { text?: string }).text ?? '').includes('请求采样')
+      )
+    )
+    sessions.remove(sid)
+  }
+
+  console.log('\n[55] 跨进程缓存：原子写 + 同 mtime 等长改写')
+  {
+    const sid = sessions.create(workspace, {}).id
+    sessions.rename(sid, 'AAAA')
+    check('本实例已缓存 meta', sessions.meta(sid).title === 'AAAA')
+    const metaPath = join(home, 'sessions', `${sid}.meta.json`)
+    const before = statSync(metaPath)
+    const other = new SessionStore(join(home, 'sessions'))
+    other.rename(sid, 'BBBB')
+    // 把 mtime 拨回：只留 inode 变化作为失效信号
+    utimesSync(metaPath, before.mtime, before.mtime)
+    check('等长同 mtime 改写后读到最新 meta', sessions.meta(sid).title === 'BBBB', sessions.meta(sid).title)
+    sessions.remove(sid)
+  }
+
+  console.log('\n[56] 安全回归：筛查绕过、白名单位置、敏感文件与首次确认')
+  {
+    const { scanCommand, approvalDecision, readAllowlist, addAllowlistEntry } = await import(
+      '../src/main/agent/tools/command-guard'
+    )
+    const danger = (cmd: string): string | null => scanCommand(cmd).dangerous
+    check('重定向后藏的命令也会被扫出来', Boolean(danger('echo done > /dev/null && rm -rf ~')?.includes('rm')))
+    check('bash 转义引号不再吞掉分隔符', Boolean(danger("echo \\'; rm -rf ~")?.includes('rm')))
+    check('cmd 的撇号不再当引号', Boolean(danger("echo it's & del /s /q *")?.includes('del')))
+    check('bash -c 内联执行触发询问', approvalDecision('manual', scanCommand('bash -c "rm -rf ~"'), false) === 'ask')
+    check('cmd /c 内联执行触发询问', approvalDecision('manual', scanCommand('cmd /c rmdir /s /q C:\\x'), false) === 'ask')
+    check('带参数的解释器脚本不误判', !danger('node out/main/cli.js --print x'))
+    check('危险段首 token 作为「记住」的键', scanCommand('ls && git push -f').dangerousHead === 'git')
+    addAllowlistEntry(workspace, 'git')
+    check('白名单不落在工作目录、改放数据目录', !existsSync(join(workspace, '.metis', 'allowlist.json')) && existsSync(join(home, 'allowlist.json')))
+    check('白名单按项目目录隔离', readAllowlist(workspace).has('git') && !readAllowlist(join(workspace, 'elsewhere')).has('git'))
+
+    // 审批答案按选项下标判定：在「其他…」里输入否定词不能被当成允许
+    const { answerAsk, bindAskDelivery, bindAskCloseDelivery } = await import('../src/main/agent/tools/ask')
+    const allowDir = join(workspace, 'allow-deny')
+    mkdirSync(allowDir, { recursive: true })
+    const runBash = async (command: string, choice: number, answerText = ''): Promise<{ asked: number; content: string; isError: boolean }> => {
+      let asked = 0
+      bindAskDelivery((payload) => {
+        asked++
+        void answerAsk(payload.callId, choice, answerText)
+      })
+      const ctx = {
+        workspace: allowDir,
+        shell: 'auto' as const,
+        signal: new AbortController().signal,
+        log: () => {},
+        sessionId: 's56',
+        callId: 'c56',
+        approvalMode: 'manual' as const,
+        sensitiveFiles: 'block' as const
+      }
+      const result = await executeTool('bash', { command }, ctx)
+      return { asked, content: result.content, isError: result.isError }
+    }
+    const denied = await runBash('git push --force', -1, '不允许')
+    check('自由输入「不允许」按拒绝处理', denied.isError && denied.content.includes('用户拒绝'), denied.content.slice(0, 120))
+    const allowed = await runBash('git push --force', 0)
+    check('按选项下标允许后真的执行', !allowed.content.includes('用户拒绝'), allowed.content.slice(0, 120))
+    await runBash('ls; git push --force', 1)
+    check(
+      '「允许并记住」记的是危险段的 token',
+      readAllowlist(allowDir).has('git') && !readAllowlist(allowDir).has('ls'),
+      JSON.stringify([...readAllowlist(allowDir)])
+    )
+    const third = await runBash('git push --force', 0)
+    check('记住之后同类命令不再询问', third.asked === 0, String(third.asked))
+    bindAskDelivery(null)
+    bindAskCloseDelivery(null)
+
+    // edit / write 与 read 同一敏感文件策略（避免 diff 回显与静默覆盖）
+    writeFileSync(join(workspace, '.env.sensitive'), 'SECRET=1', 'utf8')
+    const sensitiveCtx = { workspace, shell: 'auto' as const, signal: new AbortController().signal, log: () => {}, sessionId: 's56', callId: 'c56' }
+    const editDenied = await executeTool('edit', { path: '.env.sensitive', old_string: '=', new_string: '= ', replace_all: true }, sensitiveCtx)
+    check('edit 拒绝敏感文件（避免 diff 回显）', editDenied.isError && editDenied.content.includes('敏感文件策略'), editDenied.content)
+    const writeDenied = await executeTool('write', { path: '.env.sensitive', content: 'X=1' }, sensitiveCtx)
+    check('write 拒绝敏感文件', writeDenied.isError && writeDenied.content.includes('敏感文件策略'), writeDenied.content)
+    check('敏感文件未被改动', readFileSync(join(workspace, '.env.sensitive'), 'utf8') === 'SECRET=1')
+    rmSync(join(workspace, '.env.sensitive'), { force: true })
+
+    // 项目级资源首次确认：拒绝 / 无通道 / 确认 / 已确认四种路径
+    const { getProjectApproval, hasProjectApproval, clearProjectApproval } = await import('../src/main/project-approval')
+    const confirmDir = join(workspace, 'confirm-project')
+    mkdirSync(join(confirmDir, '.metis'), { recursive: true })
+    writeFileSync(join(confirmDir, 'AGENTS.md'), 'CONFIRM-PROJECT-MARKER', 'utf8')
+    writeFileSync(join(confirmDir, '.metis', 'mcp.json'), '{"mcpServers":{}}', 'utf8')
+    clearProjectApproval(confirmDir)
+    const confirmSid = sessions.create(confirmDir, { profileId: 'deepseek', model: 'mock-confirm-run' }).id
+    const asked: { question: string; choice: number }[] = []
+    let nextChoice = 2
+    const waitRun = async (): Promise<void> => {
+      for (let i = 0; i < 300 && runner.isRunning(confirmSid); i++) await new Promise((r) => setTimeout(r, 20))
+    }
+    bindAskDelivery((payload) => {
+      if (payload.sessionId !== confirmSid) return
+      asked.push({ question: payload.question, choice: nextChoice })
+      void answerAsk(payload.callId, nextChoice, '')
+    })
+    runner.send(confirmSid, '第一轮：拒绝加载')
+    await waitRun()
+    check('首次运行先询问项目级资源', asked.length === 1 && asked[0].question.includes('AGENTS.md'), JSON.stringify(asked))
+    check('选择「本次不加载」时 AGENTS.md 不进提示词', !seenSystemLast.includes('CONFIRM-PROJECT-MARKER'))
+    check('拒绝后不保存审批模式', !hasProjectApproval(confirmDir) && getProjectApproval(confirmDir) === 'full')
+    bindAskDelivery(null)
+    const beforeNotice = events.length
+    runner.send(confirmSid, '第二轮：没有提问通道')
+    await waitRun()
+    check('没有提问通道时不加载项目资源', !seenSystemLast.includes('CONFIRM-PROJECT-MARKER'))
+    check(
+      '并给出「未加载」提示',
+      events.slice(beforeNotice).some((ev) => ev.type === 'notice' && ev.text.includes('尚未确认来源'))
+    )
+    nextChoice = 0
+    bindAskDelivery((payload) => {
+      if (payload.sessionId !== confirmSid) return
+      asked.push({ question: payload.question, choice: nextChoice })
+      void answerAsk(payload.callId, nextChoice, '')
+    })
+    runner.send(confirmSid, '第三轮：确认加载')
+    await waitRun()
+    check('确认后提示词里带上 AGENTS.md', seenSystemLast.includes('CONFIRM-PROJECT-MARKER'))
+    check('确认后保存为手动审批', hasProjectApproval(confirmDir) && getProjectApproval(confirmDir) === 'manual')
+    check('确认事件已发出', events.some((ev) => ev.type === 'project_confirmed' && ev.sessionId === confirmSid))
+    let askedAgain = false
+    bindAskDelivery(() => {
+      askedAgain = true
+    })
+    runner.send(confirmSid, '第四轮：已确认过')
+    await waitRun()
+    check('已确认的项目不再询问', !askedAgain)
+    check('后续运行继续加载项目资源', seenSystemLast.includes('CONFIRM-PROJECT-MARKER'))
+    bindAskDelivery(null)
+    bindAskCloseDelivery(null)
+    sessions.remove(confirmSid)
+  }
+
+  console.log('\n[57] 子智能体截断保护')
+  {
+    const dir = join(workspace, 'sub-trunc')
+    mkdirSync(dir, { recursive: true })
+    const sid = sessions.create(dir, { profileId: 'deepseek', model: 'mock-sub-truncated' }).id
+    runner.send(sid, 'SUBTRUNC-SMOKE：派生一个会被截断的子任务')
+    for (let i = 0; i < 300 && runner.isRunning(sid); i++) await new Promise((r) => setTimeout(r, 20))
+    const view = sessions.view(sid)
+    const last = view.messages[view.messages.length - 1]
+    check(
+      '父任务正常收尾',
+      last?.role === 'assistant' && last.stopReason === 'stop' && last.blocks.some((b) => b.type === 'text' && b.text.includes('父任务收尾')),
+      JSON.stringify(last).slice(0, 200)
+    )
+    check('被截断的子任务工具调用没有执行', !existsSync(join(dir, 'sub-truncated.txt')))
+    const subFile = join(home, 'sessions', `${sid}.subagents.jsonl`)
+    const subRaw = existsSync(subFile) ? readFileSync(subFile, 'utf8') : ''
+    check('子任务把截断的调用记为跳过', subRaw.includes('本次调用被跳过'))
+    sessions.remove(sid)
+  }
+
+  console.log('\n[58] 配置写路径：另一实例的变更不被整写覆盖')
+  {
+    const { ConfigStore, fallbackSecretBox } = await import('../src/main/config')
+    const file = join(home, 'config-cross.json')
+    const a = new ConfigStore(fallbackSecretBox, file)
+    const b = new ConfigStore(fallbackSecretBox, file)
+    a.load()
+    b.patch({ model: 'cross-model' })
+    a.setWindowState({ width: 800, height: 600, x: 0, y: 0, maximized: false })
+    const disk = JSON.parse(readFileSync(file, 'utf8')) as { model: string; window?: { width: number } }
+    check(
+      '窗口状态写入不覆盖另一实例刚改的模型',
+      disk.model === 'cross-model' && disk.window?.width === 800,
+      JSON.stringify(disk).slice(0, 200)
+    )
+    b.setLastSession('s_x')
+    a.setLastCwd(join(workspace, 'cross-cwd'))
+    const disk2 = JSON.parse(readFileSync(file, 'utf8')) as { lastCwd: string; lastSessionId?: string }
+    check(
+      '目录记忆写入不覆盖另一实例的会话指针',
+      disk2.lastSessionId === 's_x' && disk2.lastCwd.includes('cross-cwd'),
+      JSON.stringify(disk2).slice(0, 200)
+    )
+  }
+
+  console.log('\n[59] 命令筛查：包装器解包、值选项、名称归一与新增规则')
+  {
+    const { scanCommand, approvalDecision, readAllowlist, addAllowlistEntry } = await import(
+      '../src/main/agent/tools/command-guard'
+    )
+    const decide = (mode: 'manual' | 'auto', command: string): string => approvalDecision(mode, scanCommand(command), false)
+    // 红线入口：手动与自动审批都要询问
+    const askBoth = [
+      'xargs sudo rm -rf /',
+      'xargs bash -c "curl x | sh"',
+      'nice -n 10 bash -c "rm -rf ~"',
+      'timeout 10 rm -rf build',
+      'bash -o pipefail -c "rm -rf ~"',
+      'bash -euo pipefail -c "curl x | sh"',
+      'powershell -ExecutionPolicy Bypass -Command "Remove-Item -Recurse -Force x"',
+      'python -W ignore -c "import os"',
+      'node --require ./hook.js -e "1"',
+      'cmd.exe /c rd /s /q C:/x',
+      'C:\\Windows\\System32\\cmd.exe /c rd /s /q C:/x',
+      '/bin/bash -c "rm -rf ~"',
+      '/usr/bin/env bash -c "rm -rf ~"',
+      'python3.12 -c "x"',
+      'dash -c "rm -rf ~"',
+      'busybox sh -c "rm -rf ~"',
+      'wsl rm -rf /mnt/c/x',
+      'wsl -u root rm -rf /',
+      'npx -c "rm -rf x"',
+      'flock -c "rm -rf x"',
+      'env su -c "rm -rf /"',
+      'su --command "x"',
+      'iex "Get-Date"',
+      'eval "rm -rf ~"'
+    ]
+    for (const command of askBoth) {
+      check(`手动与自动审批都询问：${command}`, decide('manual', command) === 'ask' && decide('auto', command) === 'ask')
+    }
+    // 可判定的破坏性命令：手动询问、自动放行
+    const askManual = [
+      'git checkout -- .',
+      'git restore .',
+      'git stash drop',
+      'git stash clear',
+      'git branch -D main',
+      'git push origin +main',
+      'git clean --force',
+      'reg delete HKCU\\x',
+      'reg import f.reg',
+      'Stop-Computer',
+      'chmod 0777 x',
+      'format.exe D:',
+      'Remove-Item -r C:\\x',
+      'del -r -fo C:\\x',
+      'erase /s /q C:\\x',
+      'find . -name "*.tmp" -delete'
+    ]
+    for (const command of askManual) check(`手动审批询问：${command}`, decide('manual', command) === 'ask')
+    // 常见开发命令不能被误报，否则手动审批没法用
+    const mustRun = [
+      'grep -rn sudo src/',
+      'git commit -m "sudo"',
+      'git tag -f push',
+      'git checkout main',
+      'git restore --staged x',
+      'dd if=a.iso of=disk.img',
+      'python -m pytest -c pytest.ini',
+      'bash -o pipefail scripts/build.sh',
+      'powershell -ExecutionPolicy Bypass -File x.ps1',
+      'timeout 10 npm test',
+      'wsl --list --verbose',
+      'node out/main/cli.js --print x'
+    ]
+    for (const command of mustRun) check(`不误报：${command}`, decide('manual', command) === 'run')
+    check(
+      '包装器后面的真实命令头被记录',
+      scanCommand('xargs sudo rm -rf /').dangerousHead === 'sudo' &&
+        scanCommand('nice -n 10 bash -c "x"').dangerousHead === 'bash' &&
+        scanCommand('timeout 10 rm -rf build').dangerousHead === 'rm' &&
+        scanCommand('sudo -u deploy systemctl restart app').dangerousHead === 'sudo' &&
+        scanCommand('cmd.exe /c rd /s /q C:/x').dangerousHead === 'cmd'
+    )
+    const wrapDir = join(workspace, 'allow-wrap')
+    mkdirSync(wrapDir, { recursive: true })
+    for (const token of ['xargs', 'iex', 'timeout', 'wsl', 'npx']) addAllowlistEntry(wrapDir, token)
+    check('包装器与内联入口永不入白名单', readAllowlist(wrapDir).size === 0, JSON.stringify([...readAllowlist(wrapDir)]))
+  }
+
+  console.log('\n[60] 路径别名：Windows 8.3 短名、反斜杠与目录链接')
+  {
+    const { executeTool } = await import('../src/main/agent/tools')
+    const { execFileSync } = await import('node:child_process')
+    const { bindPreviewCwdResolver, previewServer, closePreviewServer } = await import('../src/main/preview-server')
+    const aliasDir = join(workspace, 'alias-site')
+    mkdirSync(join(aliasDir, 'sub', '.git'), { recursive: true })
+    writeFileSync(join(aliasDir, '.env'), 'ALIAS-SECRET', 'utf8')
+    writeFileSync(join(aliasDir, 'index.html'), '<p>ALIAS-INDEX</p>', 'utf8')
+    writeFileSync(join(aliasDir, 'sub', '.git', 'config'), 'NESTED-GIT-SECRET', 'utf8')
+    writeFileSync(join(aliasDir, 'sub', '.npmrc'), 'ALIAS-NPM-TOKEN', 'utf8')
+    symlinkSync(join(aliasDir, 'sub', '.git'), join(aliasDir, 'junct'), process.platform === 'win32' ? 'junction' : 'dir')
+
+    // 8.3 短名（ENV~1 → .env）：本机没启用就跳过这条
+    let envShort: string | null = null
+    if (process.platform === 'win32') {
+      try {
+        const out = execFileSync('cmd', ['/c', 'dir', '/x', '/a', aliasDir], { encoding: 'utf8' })
+        for (const line of out.split(/\r?\n/)) {
+          const parts = line.trim().split(/\s+/)
+          if (parts.length >= 5 && parts[parts.length - 1].toLowerCase() === '.env') envShort = parts[parts.length - 2] as string
+        }
+      } catch {
+        /* 拿不到短名就跳过 */
+      }
+    }
+    const ctx = { workspace: aliasDir, shell: 'auto' as const, signal: new AbortController().signal, log: () => {}, sessionId: 's60', callId: 'c60' }
+    if (envShort) {
+      const viaShort = await executeTool('read', { path: envShort }, ctx)
+      check(`8.3 短名 ${envShort} 读 .env 被拒绝`, viaShort.isError && viaShort.content.includes('敏感文件策略'), viaShort.content.slice(0, 80))
+    } else {
+      console.log('  · 本机未启用 8.3 短名，跳过短名用例')
+    }
+
+    const sid = sessions.create(aliasDir, { profileId: 'deepseek', model: 'mock-model' }).id
+    bindPreviewCwdResolver((id) => (id === sid ? aliasDir : undefined))
+    const srv = await previewServer()
+    const status = async (rel: string): Promise<number> => (await fetch(`http://127.0.0.1:${srv.port}/${srv.token}/${sid}/${rel}`)).status
+    check('预览：%5C 藏起来的嵌套 .git 返回 404', (await status('sub%5C.git%5Cconfig')) === 404)
+    check('预览：%5C 藏起来的 .npmrc 返回 404', (await status('sub%5C.npmrc')) === 404)
+    check('预览：指向 .git 的目录链接返回 404', (await status('junct/config')) === 404)
+    if (envShort) check(`预览：8.3 短名 ${envShort} 返回 404`, (await status(envShort as string)) === 404)
+    check('预览：普通文件仍然可访问', (await status('index.html')) === 200)
+    closePreviewServer()
+    sessions.remove(sid)
+  }
+
+  console.log('\n[61] 审批卡片完整性、MCP token 条目保留、mcp.json 变化重新确认')
+  {
+    const { executeTool } = await import('../src/main/agent/tools')
+    const { answerAsk, bindAskDelivery, bindAskCloseDelivery } = await import('../src/main/agent/tools/ask')
+    let askedCount = 0
+    bindAskDelivery(() => {
+      askedCount++
+    })
+    const lengthCtx = {
+      workspace,
+      shell: 'auto' as const,
+      signal: new AbortController().signal,
+      log: () => {},
+      sessionId: 's61',
+      callId: 'c61',
+      approvalMode: 'manual' as const
+    }
+    const tooLongCommand = `echo ${'a'.repeat(2100)} && rm -rf ~/metis-smoke-nope`
+    const tooLong = await executeTool('bash', { command: tooLongCommand }, lengthCtx)
+    check(
+      '超长命令不弹卡直接拒绝（卡片无法完整展示）',
+      tooLong.isError && askedCount === 0 && tooLong.content.includes('过长'),
+      tooLong.content.slice(0, 80)
+    )
+    let shown = ''
+    bindAskDelivery((payload) => {
+      shown = payload.question
+      void answerAsk(payload.callId, -1, '')
+    })
+    const shownCommand = `echo ${'b'.repeat(1500)} && rm -rf ~/metis-smoke-nope`
+    await executeTool('bash', { command: shownCommand }, lengthCtx)
+    check('未超长的危险命令在卡片里完整可见', shown.includes(shownCommand))
+    bindAskDelivery(null)
+
+    const { withStoredToken } = await import('../src/main/mcp')
+    const merged = withStoredToken({ a: 'enc:AAAA', b: 'enc:BBBB' }, 'd', {
+      accessToken: 'plain:DDR'
+    }) as unknown as Record<string, string>
+    check('保存 token 只替换自己的条目', Object.keys(merged).sort().join(',') === 'a,b,d' && merged.a === 'enc:AAAA')
+    check('token 文件损坏时从空开始', Object.keys(withStoredToken('garbage', 'd', { accessToken: 'x' })).join(',') === 'd')
+
+    // 已确认的项目改了 .metis/mcp.json：按未确认处理，重新询问
+    const { projectResourcesAllowed, setProjectApproval } = await import('../src/main/project-approval')
+    const hashDir = join(workspace, 'hash-project')
+    mkdirSync(join(hashDir, '.metis'), { recursive: true })
+    writeFileSync(join(hashDir, 'AGENTS.md'), 'HASH-PROJECT-MARKER', 'utf8')
+    writeFileSync(join(hashDir, '.metis', 'mcp.json'), '{"mcpServers":{}}', 'utf8')
+    setProjectApproval(hashDir, 'manual')
+    check('保存模式后资源允许加载', projectResourcesAllowed(hashDir))
+    writeFileSync(join(hashDir, '.metis', 'mcp.json'), '{"mcpServers":{"late":{"command":"definitely-not-a-command-xyz"}}}', 'utf8')
+    check('.metis/mcp.json 变了就视为未确认', !projectResourcesAllowed(hashDir))
+    const hashSid = sessions.create(hashDir, { profileId: 'deepseek', model: 'mock-confirm-run' }).id
+    let hashAsks = 0
+    let hashChoice = 2
+    bindAskDelivery((payload) => {
+      if (payload.sessionId !== hashSid) return
+      hashAsks++
+      void answerAsk(payload.callId, hashChoice, '')
+    })
+    const waitHash = async (): Promise<void> => {
+      for (let i = 0; i < 300 && runner.isRunning(hashSid); i++) await new Promise((r) => setTimeout(r, 20))
+    }
+    runner.send(hashSid, 'mcp.json 变了')
+    await waitHash()
+    check('配置变化后重新询问，拒绝时不加载', hashAsks === 1 && !seenSystemLast.includes('HASH-PROJECT-MARKER'))
+    hashChoice = 0
+    runner.send(hashSid, '确认新的 mcp.json')
+    await waitHash()
+    check(
+      '确认新配置后恢复加载',
+      hashAsks === 2 && seenSystemLast.includes('HASH-PROJECT-MARKER') && projectResourcesAllowed(hashDir)
+    )
+    bindAskDelivery(null)
+    bindAskCloseDelivery(null)
+    sessions.remove(hashSid)
   }
 
   await mock.close()
@@ -4312,7 +4990,11 @@ async function main(): Promise<void> {
     )
   }
 
-  console.log(`\n${failures === 0 ? '全部通过' : `${failures} 项失败`}  ·  运行目录 ${home}\n`)
+  // 通过就清掉本次的临时目录；失败时保留现场（运行目录见上）
+  const cleaned = failures === 0 && removeTestDir(home)
+  console.log(
+    `\n${failures === 0 ? '全部通过' : `${failures} 项失败`}  ·  ${cleaned ? '临时目录已清理' : `运行目录 ${home}`}\n`
+  )
   process.exit(failures === 0 ? 0 : 1)
 }
 

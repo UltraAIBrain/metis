@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { AgentRunner } from '../src/main/agent/runner'
@@ -322,9 +322,18 @@ export async function runAgentRegressions(): Promise<void> {
 }
 
 if (basename(process.argv[1] ?? '') === 'agent-regressions.ts') {
-  initPaths(mkdtempSync(join(tmpdir(), 'pidesktop-agent-regressions-')))
-  runAgentRegressions().catch((err) => {
-    console.error(err)
-    process.exitCode = 1
-  })
+  const home = initPaths(mkdtempSync(join(tmpdir(), 'pidesktop-agent-regressions-')))
+  runAgentRegressions()
+    .catch((err) => {
+      console.error(err)
+      process.exitCode = 1
+    })
+    .finally(() => {
+      // 删不掉（文件被占用）就留给下一次 npm run smoke 的残留清理
+      try {
+        rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      } catch {
+        /* 留到下次 */
+      }
+    })
 }

@@ -22,11 +22,10 @@ export const IPC = {
   sessionClone: 'session:clone',
   sessionSwitch: 'session:switch',
   sessionLabel: 'session:label',
-  sessionTrust: 'session:trust',
-  /** 查询当前会话项目的信任状态（explicit 决定 + 全局策略下的生效值） */
-  sessionTrustState: 'session:trust-state',
-  /** 清除项目的显式信任决定（回落全局策略） */
-  projectTrustClear: 'project:trust-clear',
+  /** 设置当前项目的审批模式（manual / auto / full） */
+  projectApproval: 'project:approval',
+  /** 查询当前项目绑定的审批模式与资源状态 */
+  projectApprovalState: 'project:approval-state',
   sessionModel: 'session:model',
   sessionThinking: 'session:thinking',
   sessionPin: 'session:pin',
@@ -54,6 +53,8 @@ export const IPC = {
   workspaceFileOpen: 'workspace:file-open',
   /** 面板内嵌：目录树懒加载（单层列表） */
   fsList: 'fs:list',
+  /** 面板文件预览：HTML 渲染用的本地回环地址（静态服务器） */
+  previewUrl: 'preview:url',
   /** 输入区 @ 引用：按名字搜工作目录里的文件 */
   fsSearch: 'fs:search',
   /** 输入区 @ 引用：读取工作目录内的文本文件（发送时内联为附件） */

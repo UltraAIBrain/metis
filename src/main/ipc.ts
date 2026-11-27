@@ -23,13 +23,14 @@ import type {
 } from '@shared/types'
 import { IPC } from '@shared/ipc'
 import { context } from './context'
+import { bindPreviewCwdResolver, previewUrlFor } from './preview-server'
 import { skillsDelete, skillsList, skillsRead, skillsWrite } from './skills-manager'
 import { logger } from './logger'
 import { getDataDir, paths } from './paths'
 import { canReuseCredentials, listModels } from './models'
 import { resolveBearer, startLogin, type LoginHandle } from './oauth'
 import { pluginHost } from './plugins'
-import { clearProjectTrust, isProjectTrusted, projectTrustDecision, setProjectTrust } from './trust'
+import { getProjectApproval, projectResourcesAllowed, hasProjectResources, setProjectApproval } from './project-approval'
 import { mcpHost } from './mcp'
 import { describeFailure } from './agent/errors'
 import { assertSessionId } from './agent/session'
@@ -276,6 +277,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   /** 更换某个项目的工作目录；会话一旦开始就不允许再改，避免历史消息的路径失效。 */
   trustedHandle(IPC.sessionCwd, async (_e, id: string): Promise<SessionView | null> => {
+    // 与渲染层 store.changeCwd 同一条规则：目录归项目管，项目会话不可单独换目录。
+    // UI 拦截只是体验，主进程必须独立拒绝越权请求（CLI 或被篡改的渲染层同样受限）。
+    if (ctx.sessions.meta(id).projectId) {
+      throw new Error('目录由项目统一管理；需要换目录请新建项目。')
+    }
     if (ctx.sessions.hasStarted(id)) {
       throw new Error('会话已经开始，目录不可更改。需要换目录请新建项目。')
     }
@@ -401,40 +407,40 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     return ctx.sessions.view(id)
   })
 
-  trustedHandle(IPC.sessionTrust, (_e, id: string, trusted: boolean): boolean => {
-    const cwd = ctx.sessions.meta(id).cwd
-    if (!cwd) throw new Error('会话目录尚未确定')
-    setProjectTrust(cwd, Boolean(trusted))
-    return true
-  })
+  trustedHandle(
+    IPC.projectApproval,
+    globalScoped(async (_e, rawId: string, rawMode: string): Promise<boolean> => {
+      const id = assertSessionId(rawId)
+      const cwd = ctx.sessions.meta(id).cwd
+      if (!cwd) throw new Error('会话目录尚未确定')
+      const mode =
+        rawMode === 'manual' || rawMode === 'auto' || rawMode === 'full' ? rawMode : null
+      if (!mode) throw new Error('无效的审批模式')
+      setProjectApproval(cwd, mode)
+      // 任一显式模式即视为信任项目：立即加载项目级 MCP（失败只降级该 server）
+      await mcpHost.reload(cwd, true, id)
+      return true
+    })
+  )
 
-  // 当前项目的信任状态：explicit 是 trust.json 里的显式决定（undefined = 尚未决定），
-  // effective 是按全局策略折算后的生效值——UI 的信任 chip 用它着色
-  trustedHandle(IPC.sessionTrustState, (_e, rawId: string) => {
+  // 当前项目的审批模式：没有保存过时按默认值（完全访问）
+  trustedHandle(IPC.projectApprovalState, (_e, rawId: string) => {
     const id = assertSessionId(rawId)
     const cwd = ctx.sessions.meta(id).cwd
     if (!cwd) return { hasDir: false as const }
-    const decision = projectTrustDecision(cwd)
-    const policy = ctx.config.load().projectTrust ?? 'ask'
     return {
       hasDir: true as const,
       cwd,
-      explicit: decision,
-      effective: isProjectTrusted(cwd, policy)
+      mode: getProjectApproval(cwd),
+      hasResources: hasProjectResources(cwd),
+      // 没有显式保存过模式的项目，项目级资源要等首次运行确认后才加载
+      confirmed: projectResourcesAllowed(cwd)
     }
-  })
-
-  trustedHandle(IPC.projectTrustClear, (_e, rawId: string): boolean => {
-    const cwd = ctx.sessions.meta(assertSessionId(rawId)).cwd
-    if (!cwd) throw new Error('会话目录尚未确定')
-    clearProjectTrust(cwd)
-    return true
   })
 
   const mcpStatus = async (id: string): Promise<McpServerStatus[]> => {
     const cwd = ctx.sessions.meta(id).cwd
-    const policy = ctx.config.load().projectTrust ?? 'ask'
-    await mcpHost.reload(cwd, cwd ? isProjectTrusted(cwd, policy) : false, id)
+    await mcpHost.reload(cwd, projectResourcesAllowed(cwd), id)
     return mcpHost.status()
   }
   trustedHandle(IPC.mcpStatus, globalScoped((_e, id: string) => mcpStatus(id)))
@@ -612,6 +618,18 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   /* ---------------- 面板内嵌：文件树 / 终端 ---------------- */
 
   trustedHandle(IPC.fsList, (_e, rawId: string, rel: string) => listDir(requireCwd(rawId), String(rel ?? '')))
+
+  // HTML 预览的静态服务器：会话 → 工作目录在这里注入（服务器本身懒启动）
+  bindPreviewCwdResolver((id) => {
+    try {
+      return ctx.sessions.meta(id).cwd || undefined
+    } catch {
+      return undefined
+    }
+  })
+  trustedHandle(IPC.previewUrl, async (_e, rawId: string, rel: string): Promise<string | null> =>
+    previewUrlFor(assertSessionId(rawId), String(rel ?? ''))
+  )
 
   /** @ 引用：搜文件名 / 读文本文件（发送时内联），都限定在会话工作目录内 */
   trustedHandle(IPC.fsSearch, (_e, rawId: string, query: string): string[] =>

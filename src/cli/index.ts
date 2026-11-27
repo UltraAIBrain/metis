@@ -53,12 +53,12 @@ import {
   suggestCommands
 } from './slash'
 import {
-  clearProjectTrust,
+  clearProjectApproval,
+  getProjectApproval,
+  projectResourcesAllowed,
   hasProjectResources,
-  isProjectTrusted,
-  projectTrustDecision,
-  setProjectTrust
-} from '../main/trust'
+  setProjectApproval
+} from '../main/project-approval'
 import {
   expandPromptTemplate,
   loadPromptTemplates,
@@ -144,6 +144,8 @@ const runningIds = new Set<string>()
 const toolStartedAt = new Map<string, number>()
 let rlRef: readline.Interface | null = null
 let sigintPending = false
+/** `!cmd` 正在执行的命令：Ctrl+C 要能中止它，否则只能等它自己结束 */
+let bangAbort: AbortController | null = null
 /** 已决定退出：此后的 prompt 都跳过，免得"再见"后面再冒出一个 › */
 let quitting = false
 interface CliAsk {
@@ -184,6 +186,7 @@ function exitSoon(code: number): void {
     titleTimer = null
   }
   if (isTTY) process.stdout.write(ANSI_RESET)
+  mcpHost.closeAll()
   logger.close()
   rlRef?.close()
   let done = false
@@ -193,7 +196,7 @@ function exitSoon(code: number): void {
     process.exit(code)
   }
   const fallback = setTimeout(finish, 2_000)
-  fallback.unref?.()
+  // 兜底定时器保持引用：否则 stdout 回调不来时进程以 0 退出，非零退出码就丢了
   process.stdout.write('', () => {
     clearTimeout(fallback)
     finish()
@@ -446,6 +449,8 @@ async function runShellShortcut(line: string): Promise<void> {
   }
   const cwd = sessions.meta(sessionId).cwd || process.cwd()
   write(`  ${c.dim(`$ ${command}`)}\n`)
+  const controller = new AbortController()
+  bangAbort = controller
   try {
     const { bashTool } = await import('../main/agent/tools/bash')
     const result = await bashTool.run(
@@ -453,13 +458,19 @@ async function runShellShortcut(line: string): Promise<void> {
       {
         workspace: cwd,
         shell: config.load().shell,
-        signal: new AbortController().signal,
+        signal: controller.signal,
         log: () => {},
         sessionId,
-        callId: ''
+        callId: '',
+        approvalMode: getProjectApproval(cwd)
       }
     )
     write(`${terminalSafe(result.content)}\n`)
+    // 被中止或被拒绝的命令不再交给模型：用户刚按了 Ctrl+C，不该反过来开一轮
+    if (controller.signal.aborted || result.content.includes('用户拒绝')) {
+      replPrompt()
+      return
+    }
     if (toModel) {
       submitUserTask(`[本地命令] ${command}\n\n${result.content}`)
     } else {
@@ -468,6 +479,8 @@ async function runShellShortcut(line: string): Promise<void> {
   } catch (err) {
     write(`${c.red(`命令执行失败：${(err as Error).message}`)}\n`)
     replPrompt()
+  } finally {
+    if (bangAbort === controller) bangAbort = null
   }
 }
 
@@ -526,15 +539,20 @@ function renderEvent(e: AgentEvent): void {
     return
   }
   switch (e.type) {
+    case 'project_confirmed':
+      // 审批模式刚保存：项目提示模板这时才可见
+      reloadPromptTemplates(false)
+      write(`  ${c.green('已确认加载本项目的项目级资源。')}\n`)
+      break
     case 'session_cwd':
       write(
         `  ${c.dim(
           `📁 工作目录：${short(e.cwd, Math.max(16, (process.stdout.columns || 100) - 30))}`
         )}\n`
       )
-      // 惰性目录确定后才能发现项目级 .metis/prompts 与 MCP。
+      // 惰性目录确定后才能发现项目级 .metis/prompts 与 MCP；两者都只对确认过审批模式的项目加载。
       reloadPromptTemplates(false)
-      void mcpHost.reload(e.cwd, isProjectTrusted(e.cwd, config.load().projectTrust ?? 'ask'))
+      void mcpHost.reload(e.cwd, projectResourcesAllowed(e.cwd))
       break
     case 'assistant_start':
       closeThinkingBlock()
@@ -1610,10 +1628,10 @@ function currentBinding(): { profileId: string; profileLabel: string; modelId: s
   }
 }
 
-/** 重新扫描用户/项目提示模板，并同步到斜杠命令面板。未确定会话目录前不猜项目目录。 */
+/** 重新扫描用户/项目提示模板，并同步到斜杠命令面板。项目模板只对确认过审批模式的项目加载。 */
 function reloadPromptTemplates(announce = false): number {
   const cwd = sessions.meta(sessionId).cwd || ''
-  const trusted = cwd ? isProjectTrusted(cwd, config.load().projectTrust ?? 'ask') : false
+  const trusted = projectResourcesAllowed(cwd)
   const result = loadPromptTemplates({ userDir: getDataDir(), projectDir: trusted ? cwd : '' })
   const reserved = new Set(builtinCommandNames())
   const warnings = [...result.warnings]
@@ -2315,35 +2333,46 @@ async function handleCommand(line: string): Promise<boolean> {
     case 'trust': {
       const cwd = sessions.meta(sessionId).cwd
       if (!cwd) {
-        write(`${c.yellow('会话目录尚未确定；首次运行后再设置项目信任。')}\n`)
+        write(`${c.yellow('会话目录尚未确定；首次运行后再设置项目审批模式。')}\n`)
         return true
       }
-      const action = (rest[0] ?? '').toLowerCase()
-      const policy = config.load().projectTrust ?? 'ask'
-      if (action === 'allow' || action === 'deny') {
-        setProjectTrust(cwd, action === 'allow')
+      const raw = (rest[0] ?? '').toLowerCase()
+      // 兼容旧参数：allow / deny 都映射到手动审批（最接近旧的“仍逐条确认”语义）
+      const action = raw === 'allow' || raw === 'deny' ? 'manual' : raw
+      const label =
+        action === 'manual' ? '手动审批' : action === 'auto' ? '自动审批' : action === 'full' ? '完全访问' : action
+      if (action === 'manual' || action === 'auto' || action === 'full') {
+        setProjectApproval(cwd, action)
         reloadPromptTemplates(false)
-        write(`${c.green(`项目已${action === 'allow' ? '信任' : '拒绝'}`)}：${terminalSafe(cwd)}\n`)
+        void mcpHost.reload(cwd, true, sessionId)
+        const compat = raw !== action ? c.dim(`（${raw} 已按 ${action} 处理）`) : ''
+        write(`${c.green(`审批模式：${label}`)} ${terminalSafe(cwd)}${compat}\n`)
         return true
       }
       if (action === 'reset') {
-        clearProjectTrust(cwd)
+        clearProjectApproval(cwd)
         reloadPromptTemplates(false)
-        write(`${c.dim('已清除该目录的信任决定，回落到全局策略。')}\n`)
+        void mcpHost.reload(cwd, false)
+        write(`${c.dim('已恢复默认审批模式：完全访问。项目级资源会在下次运行时重新确认。')}\n`)
         return true
       }
       if (action) {
-        write('用法：/trust [allow|deny|reset]\n')
+        write('用法：/trust [manual|auto|full|reset]\n')
         return true
       }
-      const decision = projectTrustDecision(cwd)
-      const trusted = isProjectTrusted(cwd, policy)
-      write(`${c.bold('项目信任')}：${trusted ? c.green('已信任') : c.yellow('未信任')}\n`)
+      const mode = getProjectApproval(cwd)
+      const current =
+        mode === 'manual' ? '手动审批' : mode === 'auto' ? '自动审批' : '完全访问'
+      write(`${c.bold('项目审批模式')}：${c.green(current)}\n`)
       write(`  ${c.dim('目录')} ${terminalSafe(cwd)}\n`)
-      write(`  ${c.dim('目录决定')} ${decision === undefined ? '未设置' : decision ? '允许' : '拒绝'}\n`)
-      write(`  ${c.dim('全局策略')} ${policy}\n`)
-      write(`  ${c.dim('项目资源')} ${hasProjectResources(cwd) ? '存在' : '未发现'}\n`)
-      write(c.dim('设置：/trust allow · /trust deny · /trust reset\n'))
+      const resources = hasProjectResources(cwd)
+      const resourceState = !resources
+        ? '未发现'
+        : projectResourcesAllowed(cwd)
+          ? '存在（已确认加载）'
+          : '存在（未确认，首次运行时会询问）'
+      write(`  ${c.dim('项目资源')} ${resourceState}\n`)
+      write(c.dim('设置：/trust manual · /trust auto · /trust full · /trust reset\n'))
       return true
     }
     case 'branch': {
@@ -2506,6 +2535,8 @@ async function runHeadless(prompt: string, json: boolean): Promise<number> {
         }
       }
       if (event.type === 'notice' && event.level === 'error') errorText = event.text
+      // --print 只输出最终回答：warn 级提示（如「项目资源未确认、本次未加载」）不能就此消失
+      if (event.type === 'notice' && event.level === 'warn' && !json) process.stderr.write(`metis: ${event.text}\n`)
       if (event.type !== 'run_end') return
       if (!json) {
         if (event.status === 'done' && finalText) {
@@ -2555,8 +2586,14 @@ function runRpc(): void {
       rpcWrite({ type: 'error', error: 'invalid JSON' })
       return
     }
+    // `null`、数组、标量都是合法 JSON：不先挡掉，下面的属性访问会把整个 RPC 进程带崩
+    if (!request || typeof request !== 'object' || Array.isArray(request)) {
+      rpcWrite({ type: 'error', error: 'invalid request: 需要一个 JSON 对象' })
+      return
+    }
     const id = request.id
-    const params = request.params ?? {}
+    const params =
+      request.params && typeof request.params === 'object' && !Array.isArray(request.params) ? request.params : {}
     const target = typeof params.sessionId === 'string' ? params.sessionId : sessionId
     const body = typeof params.text === 'string' ? params.text : ''
     try {
@@ -2597,7 +2634,40 @@ function runRpc(): void {
 
 /* ---------------- REPL ---------------- */
 
+/**
+ * readline 管不到的两条退出路径：
+ * - EPIPE：下游关闭了管道（metis --json | head），再写 stdout 会抛未捕获异常；
+ * - 信号：stdin 不是 TTY（管道 / 重定向）时 Ctrl+C 不产生按键事件，只会收到 SIGINT / SIGTERM。
+ * 两条都要走中止逻辑，否则子进程成孤儿、日志与 MCP 连接不收尾。
+ */
+function installHardExitPaths(): void {
+  const hardExit = (code: number): void => {
+    // 收尾过程中再写已关闭的管道会再次触发 EPIPE：退出流程已经在走，直接落地
+    if (quitting) {
+      process.exit(code)
+      return
+    }
+    runner?.abortAll()
+    bangAbort?.abort()
+    exitSoon(code)
+  }
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.on('error', (err: NodeJS.ErrnoException) => {
+      // 已经在退出流程里（exitSoon 设过非零码）就沿用它，不把失败退出变成 0
+      if (err.code === 'EPIPE') hardExit(typeof process.exitCode === 'number' ? process.exitCode : 0)
+    })
+  }
+  process.on('SIGINT', () => {
+    // 交互式 REPL 里 Ctrl+C 是按键事件，由 readline 的 SIGINT 分支处理（要区分「中止任务」和「退出」）；
+    // --print / --json 没有 readline，Ctrl+C 必须在这里硬退出，否则会被这个监听器吞掉
+    if (rlRef && process.stdin.isTTY) return
+    hardExit(130)
+  })
+  process.on('SIGTERM', () => hardExit(143))
+}
+
 async function main(): Promise<void> {
+  installHardExitPaths()
   const args = process.argv.slice(2)
   if (args.includes('--help') || args.includes('-h')) {
     write(
@@ -2681,8 +2751,8 @@ async function main(): Promise<void> {
   config.setLastSession(sessionId)
   {
     const cwd = sessions.meta(sessionId).cwd
-    const trusted = cwd ? isProjectTrusted(cwd, config.load().projectTrust ?? 'ask') : false
-    await mcpHost.reload(cwd, trusted)
+    // 项目级 MCP 只对确认过审批模式的项目加载；首次确认由 runner 在第一次运行时发起
+    await mcpHost.reload(cwd, projectResourcesAllowed(cwd))
   }
 
   if (printMode && headlessPrompt) {
@@ -2907,6 +2977,11 @@ async function main(): Promise<void> {
     if (activeLogin) {
       activeLogin.cancel('用户取消登录')
       activeLogin = null
+      return
+    }
+    if (bangAbort) {
+      bangAbort.abort()
+      write(c.dim('\n已中止这条命令。\n'))
       return
     }
     if (isRunning()) {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ShellKind } from '@shared/types'
 import type { AgentTool, ToolResult } from './types'
-import { addAllowlistEntry, readAllowlist, scanCommand } from './command-guard'
+import { addAllowlistEntry, approvalDecision, readAllowlist, scanCommand } from './command-guard'
 import { askTool } from './ask'
 import { asOptionalNumber, asString, ToolError } from './util'
 
@@ -13,6 +13,12 @@ const MAX_OUTPUT_BYTES = 200_000
 const FULL_OUTPUT_BYTES = 5_000_000
 const DEFAULT_TIMEOUT_SEC = 120
 const MAX_TIMEOUT_SEC = 600
+/** 危险命令确认卡的三个选项；答案按选项下标判定，文本只给模型看 */
+const ALLOW_ONCE = '允许执行'
+const ALLOW_REMEMBER = '允许并记住'
+const DENY = '拒绝'
+/** 提问卡片能完整展示的命令长度上限：截断后的命令里可能正藏着危险的那一段，不给一键批准 */
+const MAX_APPROVAL_CHARS = 2000
 
 interface ShellPlan {
   mode: 'encoded' | 'shell' | 'argv'
@@ -130,29 +136,43 @@ export const bashTool: AgentTool & { lastDenied?: string } = {
     const timeoutSec = Math.min(MAX_TIMEOUT_SEC, Math.max(1, Math.floor(asOptionalNumber(input, 'timeout') ?? DEFAULT_TIMEOUT_SEC)))
     if (ctx.signal.aborted) return { content: '已中止', isError: true }
 
-    // 前置静态筛查（判定与强制分离）：危险模式先经用户确认，allowlist 只收非红线首 token
+    // 前置静态筛查（判定与强制分离）：危险模式按项目审批模式决定「直接运行 / 先问用户」
     const scan = scanCommand(command)
-    if (scan.dangerous) {
-      const head = scan.firstTokens.find((t) => t) ?? ''
-      const remembered = !scan.opaque && head && readAllowlist(ctx.workspace).has(head)
-      if (!remembered) {
-        const answer = await askTool.run(
-          {
-            question:
-              `命令命中危险模式（${scan.dangerous}）：\n${command}\n\n` +
-              (scan.opaque ? '命令含重定向/替换等结构，无法部分信任，只能整条确认。\n' : '') +
-              '允许执行吗？',
-            options: ['允许执行', '允许并记住', '拒绝']
-          },
-          ctx
-        )
-        const choice = answer.content
-        if (!choice.includes('允许')) {
-          this.lastDenied = command
-          return { content: `用户拒绝了这条命令，未执行：${command}`, isError: true }
+    const mode = ctx.approvalMode ?? 'manual'
+    // 「记住」对应的是触发危险的那一段：整条命令的首 token 可能是无害的前缀（ls && git push -f）
+    const head = scan.dangerousHead ?? scan.firstTokens.find((t) => t) ?? ''
+    const remembered = !scan.opaque && Boolean(head) && readAllowlist(ctx.workspace).has(head)
+    if (approvalDecision(mode, scan, remembered) === 'ask') {
+      if (command.length > MAX_APPROVAL_CHARS) {
+        this.lastDenied = command
+        return {
+          content:
+            `Error: 命令命中危险模式（${scan.dangerous}）且过长（${command.length} 字符，上限 ${MAX_APPROVAL_CHARS}），` +
+            '无法完整展示给用户确认，已拒绝执行。请拆成更短的命令。',
+          isError: true
         }
-        if (choice.includes('记住') && head) addAllowlistEntry(ctx.workspace, head)
       }
+      // manual 才提供「记住」；auto 已经是自动放行非红线命令，无需记忆。
+      // 不可拆解的命令无法部分信任，记住也没有可匹配的首 token。
+      const canRemember = mode === 'manual' && !scan.opaque
+      const options = canRemember ? [ALLOW_ONCE, ALLOW_REMEMBER, DENY] : [ALLOW_ONCE, DENY]
+      const answer = await askTool.run(
+        {
+          question:
+            `命令命中危险模式（${scan.dangerous}）：\n${command}\n\n` +
+            (scan.opaque ? '命令含重定向/替换等结构，无法部分信任，只能整条确认。\n' : '') +
+            '允许执行吗？',
+          options
+        },
+        ctx
+      )
+      const picked = answer.structured as { choice?: number } | undefined
+      const label = typeof picked?.choice === 'number' ? options[picked.choice] : undefined
+      if (label !== ALLOW_ONCE && label !== ALLOW_REMEMBER) {
+        this.lastDenied = command
+        return { content: `用户拒绝了这条命令，未执行：${command}`, isError: true }
+      }
+      if (label === ALLOW_REMEMBER && head) addAllowlistEntry(ctx.workspace, head)
     }
 
     const plan = planFor(ctx.shell, command)

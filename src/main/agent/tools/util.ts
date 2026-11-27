@@ -24,7 +24,9 @@ function realPathWithMissingTail(abs: string): string {
       ancestor = dirname(ancestor)
     }
   }
-  return resolve(realpathSync(ancestor), relative(ancestor, abs))
+  // native 版会把 Windows 的 8.3 短名还原成长名（ENV~1 → .env），JS 实现不会——
+  // 敏感文件判定依赖还原后的文件名，否则 read ENV~1 就绕过了 deny-read
+  return resolve(realpathSync.native(ancestor), relative(ancestor, abs))
 }
 
 /**

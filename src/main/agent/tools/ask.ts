@@ -11,9 +11,18 @@ import { asString, ToolError } from './util'
 const TIMEOUT_MS = 10 * 60_000
 const MAX_OPTIONS = 4
 
+export interface AskAnswer {
+  /** 给模型看的文本 */
+  content: string
+  /** 用户选中的选项下标；-1 表示自由输入或没有有效回答 */
+  choice: number
+  /** 自由输入 / 补充说明的原文 */
+  text: string
+}
+
 interface PendingAsk {
   options: string[]
-  resolve: (answer: string) => void
+  resolve: (answer: AskAnswer) => void
   reject: (err: Error) => void
 }
 
@@ -26,11 +35,16 @@ export function answerAsk(callId: string, choice: number, text: string): boolean
   if (!p) return false
   const trimmed = text.trim()
   // choice 越界视为无效回答（多窗口/旧卡片仍可能投递）：不能把不存在的选项说成"用户选择了"
-  if (choice >= 0 && choice < p.options.length) {
-    p.resolve(`用户选择了：${p.options[choice]}${trimmed ? `（补充：${trimmed}）` : ''}`)
-  } else {
-    p.resolve(trimmed ? `用户补充输入：${trimmed}` : '用户没有给出有效回答。')
-  }
+  const valid = choice >= 0 && choice < p.options.length
+  p.resolve({
+    choice: valid ? choice : -1,
+    text: trimmed,
+    content: valid
+      ? `用户选择了：${p.options[choice]}${trimmed ? `（补充：${trimmed}）` : ''}`
+      : trimmed
+        ? `用户补充输入：${trimmed}`
+        : '用户没有给出有效回答。'
+  })
   return true
 }
 
@@ -70,7 +84,8 @@ export const askTool: AgentTool = {
   },
 
   async run(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-    const question = asString(input, 'question', { required: true }).trim().slice(0, 500)
+    // 模型发起的提问应保持简短；内部调用方（危险命令确认）需要完整展示整条命令，上限放宽到这里
+    const question = asString(input, 'question', { required: true }).trim().slice(0, 4000)
     const rawOptions = Array.isArray(input.options) ? input.options : []
     const options = rawOptions
       .map((o) => String(o ?? '').trim().slice(0, 120))
@@ -85,7 +100,7 @@ export const askTool: AgentTool = {
     // UI 请求独立编号；不同会话的模型可能返回相同的工具 callId。
     const callId = `ask_${randomUUID()}`
     const sessionId = ctx.sessionId ?? ''
-    const promise = new Promise<string>((resolve, reject) => {
+    const promise = new Promise<AskAnswer>((resolve, reject) => {
       const timer = setTimeout(() => {
         pending.get(callId)?.reject(new ToolError('提问超时未回答（10 分钟）'))
       }, TIMEOUT_MS)
@@ -123,6 +138,11 @@ export const askTool: AgentTool = {
     }
     ctx.log('tool.ask', { callId, options: options.length })
     const answer = await promise
-    return { content: answer, isError: false }
+    return {
+      content: answer.content,
+      isError: false,
+      // 调用方按选项下标判定，不要对文本做子串匹配（自由输入里的"不允许"会被当成允许）
+      structured: { choice: answer.choice, text: answer.text }
+    }
   }
 }

@@ -9,7 +9,6 @@ import type {
   ProfilePatch,
   Protocol,
   McpSamplingPolicy,
-  ProjectTrustPolicy,
   PublicConfig,
   PublicProfile,
   ShellKind,
@@ -63,8 +62,6 @@ export interface StoredConfig {
   thinking: ThinkingEffort
   /** 上下文接近窗口上限时自动压缩；默认开启 */
   autoCompact?: boolean
-  /** 项目级资源信任策略；默认无人确认时拒绝 */
-  projectTrust?: ProjectTrustPolicy
   /** MCP sampling 授权策略；默认逐次询问 */
   mcpSampling?: McpSamplingPolicy
   /** 敏感文件（.env/密钥/凭据类）读取策略；默认拒绝 */
@@ -154,7 +151,6 @@ export class ConfigStore {
       // GLM-5.x 的服务端默认是 max，这里取 high 更省时延，用户可在「运行」里改
       thinking: 'high',
       autoCompact: true,
-      projectTrust: 'ask',
       mcpSampling: 'ask',
       sensitiveFiles: 'block'
     }
@@ -244,10 +240,6 @@ export class ConfigStore {
         ? (raw.thinking as ThinkingEffort)
         : d.thinking,
       autoCompact: raw.autoCompact !== false,
-      projectTrust:
-        raw.projectTrust === 'always' || raw.projectTrust === 'never' || raw.projectTrust === 'ask'
-          ? raw.projectTrust
-          : d.projectTrust,
       mcpSampling:
         raw.mcpSampling === 'always' || raw.mcpSampling === 'never' || raw.mcpSampling === 'ask'
           ? raw.mcpSampling
@@ -304,9 +296,6 @@ export class ConfigStore {
     if (p.shell && (['auto', 'powershell', 'cmd', 'bash'] as ShellKind[]).includes(p.shell)) cfg.shell = p.shell
     if (p.thinking && (['low', 'high', 'max'] as ThinkingEffort[]).includes(p.thinking)) cfg.thinking = p.thinking
     if (typeof p.autoCompact === 'boolean') cfg.autoCompact = p.autoCompact
-    if (p.projectTrust === 'ask' || p.projectTrust === 'always' || p.projectTrust === 'never') {
-      cfg.projectTrust = p.projectTrust
-    }
     if (p.mcpSampling === 'ask' || p.mcpSampling === 'always' || p.mcpSampling === 'never') {
       cfg.mcpSampling = p.mcpSampling
     }
@@ -346,7 +335,8 @@ export class ConfigStore {
 
   /** 记住最近用过的目录，下次选目录时从这里开始 */
   setLastCwd(dir: string): void {
-    const cfg = this.load()
+    // 写路径一律先丢缓存：桌面端与 CLI 共用配置，整写内存缓存会把另一进程刚写入的变更盖掉
+    const cfg = this.loadFresh()
     if (!dir || cfg.lastCwd === dir) return
     cfg.lastCwd = dir
     this.save()
@@ -435,6 +425,7 @@ export class ConfigStore {
   }
 
   saveModels(profileId: string, models: ModelOption[]): void {
+    this.loadFresh()
     const profile = this.profileById(profileId)
     if (!profile) return
     profile.models = models.slice(0, 500)
@@ -480,14 +471,14 @@ export class ConfigStore {
   }
 
   setLastSession(id: string | undefined): void {
-    const cfg = this.load()
+    const cfg = this.loadFresh()
     if (cfg.lastSessionId === id) return
     cfg.lastSessionId = id
     this.save()
   }
 
   setWindowState(w: StoredConfig['window']): void {
-    const cfg = this.load()
+    const cfg = this.loadFresh()
     cfg.window = w
     this.save()
   }
@@ -518,7 +509,6 @@ export class ConfigStore {
       shell: cfg.shell,
       thinking: cfg.thinking,
       autoCompact: cfg.autoCompact !== false,
-      projectTrust: cfg.projectTrust ?? 'ask',
       mcpSampling: cfg.mcpSampling ?? 'ask',
       sensitiveFiles: cfg.sensitiveFiles ?? 'block',
       lastSessionId: cfg.lastSessionId

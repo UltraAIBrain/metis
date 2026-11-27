@@ -53,11 +53,11 @@ export class AppContext {
     // 用户级 MCP 启动时加载；项目级 MCP 在会话目录确定且信任后再加载。
     void mcpHost.reload(undefined, false)
     mcpHost.setSamplingHandler(async (server, params, ownerSessionId) => {
+      // 归属会话优先取连接注册表的 owner；多会话并行时不再猜 runningIds[0]
+      const sessionId = ownerSessionId ?? this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
       const policy = this.config.load().mcpSampling ?? 'ask'
       if (policy === 'never') throw new Error('MCP sampling 已在设置中禁用')
       if (policy === 'ask') {
-        // 优先用发起连接的会话；多会话并行时不再猜 runningIds[0]
-        const sessionId = ownerSessionId ?? this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''
         const cwd = sessionId ? this.sessions.meta(sessionId).cwd : process.cwd()
         // 完整列出全部消息（不截断条数），单条文本截 500 字符，授权前看到完整上下文
         const messages = Array.isArray(params.messages) ? params.messages : []
@@ -93,9 +93,10 @@ export class AppContext {
             callId: `mcp-sampling-${Date.now()}`
           }
         )
-        if (!answer.content.includes('允许')) throw new Error('用户拒绝了 MCP sampling 请求')
+        const picked = answer.structured as { choice?: number } | undefined
+        if (picked?.choice !== 0) throw new Error('用户拒绝了 MCP sampling 请求')
       }
-      return this.runner.sampleFromMcp(server, params)
+      return this.runner.sampleFromMcp(server, params, sessionId)
     })
     mcpHost.setElicitationHandler(async (server, params, ownerSessionId) => {
       const sessionId = ownerSessionId ?? this.runner.runningIds()[0] ?? this.config.load().lastSessionId ?? ''

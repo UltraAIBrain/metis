@@ -12,6 +12,7 @@ import type {
   ModelListResult,
   PickedFile,
   PluginInfo,
+  ProjectApprovalMode,
   ProjectInfo,
   PublicConfig,
   SendResult,
@@ -68,16 +69,20 @@ const api = {
     ipcRenderer.invoke(IPC.sessionSwitch, id, entryId, direction),
   setSessionLabel: (id: string, messageId: string, label?: string): Promise<SessionView> =>
     ipcRenderer.invoke(IPC.sessionLabel, id, messageId, label),
-  setProjectTrust: (id: string, trusted: boolean): Promise<boolean> =>
-    ipcRenderer.invoke(IPC.sessionTrust, id, trusted),
-  projectTrustState: (
+  setProjectApproval: (id: string, mode: ProjectApprovalMode): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.projectApproval, id, mode),
+  projectApprovalState: (
     id: string
   ): Promise<
     | { hasDir: false }
-    | { hasDir: true; cwd: string; explicit: boolean | undefined; effective: boolean }
-  > => ipcRenderer.invoke(IPC.sessionTrustState, id),
-  clearProjectTrust: (id: string): Promise<boolean> =>
-    ipcRenderer.invoke(IPC.projectTrustClear, id),
+    | {
+        hasDir: true
+        cwd: string
+        mode: ProjectApprovalMode
+        hasResources: boolean
+        confirmed: boolean
+      }
+  > => ipcRenderer.invoke(IPC.projectApprovalState, id),
   setSessionModel: (id: string, profileId: string, model: string): Promise<SessionView> =>
     ipcRenderer.invoke(IPC.sessionModel, id, profileId, model),
 
@@ -117,6 +122,8 @@ const api = {
   openWorkspace: (id: string): Promise<void> => ipcRenderer.invoke(IPC.workspaceOpen, id),
   fetchChanges: (id: string): Promise<ChangeList> => ipcRenderer.invoke(IPC.workspaceChanges, id),
   fetchDiff: (id: string, file: string): Promise<string> => ipcRenderer.invoke(IPC.workspaceDiff, id, file),
+  /** HTML 文件预览：本地回环静态服务器地址（null = 服务器不可用，回退源码文本） */
+  previewUrl: (id: string, rel: string): Promise<string | null> => ipcRenderer.invoke(IPC.previewUrl, id, rel),
   openWorkspaceFile: (id: string, file: string): Promise<void> =>
     ipcRenderer.invoke(IPC.workspaceFileOpen, id, file),
 
