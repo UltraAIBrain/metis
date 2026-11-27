@@ -506,8 +506,8 @@ stdio server 以独立进程组启动，重载与退出时终止整棵进程树�
 ├── memory-holo.json            # 记忆全息出处（来源会话 / 目录 / 时间）
 ```
 
-> 旧版本把数据放在 Electron userData（Windows 是 `%APPDATA%/pi-desktop`，是更名前的旧目录）。
-> 升级后首次启动会把 `config.json` / `sessions` / `logs` 自动搬到 `~/.metis`，不覆盖已有数据。
+> 数据目录固定为 `~/.metis`（可用 `METIS_HOME` 覆盖）。不做旧目录的自动迁移：
+> 需要保留历史会话时，手工把 `sessions/` 等目录拷进 `~/.metis` 即可。
 
 ## 8. 交互约定
 

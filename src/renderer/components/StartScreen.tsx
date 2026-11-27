@@ -37,7 +37,7 @@ export function StartScreen(): JSX.Element {
     const request = ++seq.current
     setSearching(true)
     debounceRef.current = setTimeout(() => {
-      window.pi
+      window.metis
         .searchSessions(q)
         .then((found) => {
           if (seq.current === request) setHits(found)

@@ -15,9 +15,9 @@ const { createServer } = require('node:http')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
-const home = mkdtempSync(join(tmpdir(), 'pidesktop-electron-smoke-'))
-process.env.PI_DESKTOP_HOME = home
-process.env.PI_LOG_LEVEL = 'error'
+const home = mkdtempSync(join(tmpdir(), 'metis-electron-smoke-'))
+process.env.METIS_HOME = home
+process.env.METIS_LOG_LEVEL = 'error'
 app.setPath('userData', join(home, 'user-data'))
 app.commandLine.appendSwitch('disable-gpu')
 
@@ -537,10 +537,10 @@ async function run() {
   const result = await waitFor(async () => {
     if (win.webContents.isLoading()) return null
     return win.webContents.executeJavaScript(`(async () => {
-      if (!window.pi || !document.querySelector('#root')?.children.length) return null
-      const bootstrap = await window.pi.bootstrap()
-      const created = await window.pi.newSession()
-      const sessions = await window.pi.listSessions()
+      if (!window.metis || !document.querySelector('#root')?.children.length) return null
+      const bootstrap = await window.metis.bootstrap()
+      const created = await window.metis.newSession()
+      const sessions = await window.metis.listSessions()
       return {
         platform: bootstrap.platform,
         dataDir: bootstrap.dataDir,
@@ -635,7 +635,7 @@ async function run() {
     await rogue.loadFile(join(home, 'rogue.html'))
     const denied = await rogue.webContents.executeJavaScript(`(async () => {
       try {
-        await window.pi.bootstrap()
+        await window.metis.bootstrap()
         return false
       } catch (err) {
         return String(err).includes('拒绝')

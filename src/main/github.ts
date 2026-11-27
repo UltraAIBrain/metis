@@ -47,7 +47,7 @@ export function parseGitHubUrl(input: string): GitHubTarget {
 async function request(url: string, timeoutMs: number): Promise<Response | null> {
   try {
     return await fetch(url, {
-      headers: { 'user-agent': 'pi-desktop', accept: 'application/vnd.github+json' },
+      headers: { 'user-agent': 'metis', accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (err) {

@@ -133,7 +133,7 @@ export const Composer = memo(function Composer({
   const pick = async (): Promise<void> => {
     const targetSession = sessionId
     try {
-      const picked = await window.pi.pickAttachments()
+      const picked = await window.metis.pickAttachments()
       if (picked?.length && sessionRef.current === targetSession) addFiles(picked)
     } catch (err) {
       store.notify('error', `添加附件失败：${(err as Error).message}`)

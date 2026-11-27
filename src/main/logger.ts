@@ -111,4 +111,4 @@ export class Logger {
   }
 }
 
-export const logger = new Logger(process.env.PI_LOG_LEVEL === 'debug' ? 'debug' : 'info')
+export const logger = new Logger(process.env.METIS_LOG_LEVEL === 'debug' ? 'debug' : 'info')

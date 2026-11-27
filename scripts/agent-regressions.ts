@@ -322,7 +322,7 @@ export async function runAgentRegressions(): Promise<void> {
 }
 
 if (basename(process.argv[1] ?? '') === 'agent-regressions.ts') {
-  const home = initPaths(mkdtempSync(join(tmpdir(), 'pidesktop-agent-regressions-')))
+  const home = initPaths(mkdtempSync(join(tmpdir(), 'metis-agent-regressions-')))
   runAgentRegressions()
     .catch((err) => {
       console.error(err)

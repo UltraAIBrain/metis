@@ -57,7 +57,7 @@ export const BrowserPane = memo(function BrowserPane({ initialUrl, onOpenTab, on
     const onStop = (): void => setLoading(false)
     // guest 的 window.open：按 guestId 认领（只有发起的那个实例开新选项卡）；
     // 回调里动态取 ref.current，兼容空白首页 ↔ webview 的卸载/重挂载
-    const offOpen = window.pi.onBrowserOpenTab((payload) => {
+    const offOpen = window.metis.onBrowserOpenTab((payload) => {
       const el = ref.current
       if (el?.getWebContentsId?.() === payload.guestId) openTabRef.current(payload.url)
     })

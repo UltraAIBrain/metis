@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Pi 终端版：纯 Node REPL，零 Electron 依赖。
+ * Metis 终端版：纯 Node REPL，零 Electron 依赖。
  * 复用主进程的全部核心（runner / session / config / tools / plugins / 记忆 / 轨迹），
  * 只把界面换成终端流式渲染。
  *

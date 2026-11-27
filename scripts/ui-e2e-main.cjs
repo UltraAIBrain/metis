@@ -461,7 +461,6 @@ function startMock() {
 
 const home = mkdtempSync(join(tmpdir(), 'metis-ui-'))
 process.env.METIS_HOME = home
-process.env.PI_DESKTOP_HOME = home // 顺带屏蔽 ~/.pidesktop 的自动迁移
 mkdirSync(join(home, 'sessions'), { recursive: true })
 const projectDir = join(home, 'project')
 mkdirSync(projectDir, { recursive: true })

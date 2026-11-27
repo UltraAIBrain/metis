@@ -53,12 +53,12 @@ const FONT_SIZES: { label: string; px: number }[] = [
 ]
 
 function loadThemeId(): string {
-  const saved = localStorage.getItem('pi.termTheme')
+  const saved = localStorage.getItem('metis.termTheme')
   return saved && TERM_THEMES[saved] ? saved : 'light'
 }
 
 function loadFontSize(): number {
-  const saved = Number(localStorage.getItem('pi.termFontSize'))
+  const saved = Number(localStorage.getItem('metis.termFontSize'))
   return FONT_SIZES.some((f) => f.px === saved) ? saved : 13
 }
 
@@ -100,7 +100,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
         setAlive(false)
         setOut(`[终端启动失败：${(err as Error).message}]`)
       })
-    const off = window.pi.onTermEvent((e) => {
+    const off = window.metis.onTermEvent((e) => {
       if (e.sessionId !== sessionId) return
       if (e.type === 'data') setOut((o) => clip(o + stripAnsi(e.data)))
       else setAlive(false)
@@ -207,7 +207,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
           title="终端配色"
           onChange={(e) => {
             setThemeId(e.target.value)
-            localStorage.setItem('pi.termTheme', e.target.value)
+            localStorage.setItem('metis.termTheme', e.target.value)
           }}
         >
           {Object.entries(TERM_THEMES).map(([id, t]) => (
@@ -223,7 +223,7 @@ export const TerminalPane = memo(function TerminalPane({ sessionId }: { sessionI
           onChange={(e) => {
             const px = Number(e.target.value)
             setFontPx(px)
-            localStorage.setItem('pi.termFontSize', String(px))
+            localStorage.setItem('metis.termFontSize', String(px))
           }}
         >
           {FONT_SIZES.map((f) => (

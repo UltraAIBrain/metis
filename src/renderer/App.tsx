@@ -45,12 +45,12 @@ export function App(): JSX.Element {
 
   /** 侧栏宽度（180–480px），记忆在 localStorage */
   const [sidebarW, setSidebarW] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('pi.sidebarWidth'))
+    const saved = Number(localStorage.getItem('metis.sidebarWidth'))
     return Number.isFinite(saved) && saved >= 180 && saved <= 480 ? saved : 264
   })
   /** 面板宽度（220–640px）；null = 未拖过，用 CSS 默认（含媒体查询） */
   const [panelW, setPanelW] = useState<number | null>(() => {
-    const saved = Number(localStorage.getItem('pi.panelWidth'))
+    const saved = Number(localStorage.getItem('metis.panelWidth'))
     return Number.isFinite(saved) && saved >= 220 && saved <= 640 ? saved : null
   })
   const appRef = useRef<HTMLDivElement>(null)
@@ -110,11 +110,11 @@ export function App(): JSX.Element {
     }
 
   const startSidebarDrag = useCallback(
-    startDrag({ cssVar: '--sidebar-w', storageKey: 'pi.sidebarWidth', min: 180, max: 480, fromLeft: true, fallback: 264 }),
+    startDrag({ cssVar: '--sidebar-w', storageKey: 'metis.sidebarWidth', min: 180, max: 480, fromLeft: true, fallback: 264 }),
     []
   )
   const startPanelDrag = useCallback(
-    startDrag({ cssVar: '--panel-w', storageKey: 'pi.panelWidth', min: 220, max: 640, fromLeft: false, fallback: 276 }),
+    startDrag({ cssVar: '--panel-w', storageKey: 'metis.panelWidth', min: 220, max: 640, fromLeft: false, fallback: 276 }),
     []
   )
 

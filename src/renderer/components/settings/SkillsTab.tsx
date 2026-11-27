@@ -29,7 +29,7 @@ export function SkillsTab(): JSX.Element {
 
   const reload = async (): Promise<void> => {
     try {
-      setSkills(await window.pi.listSkills())
+      setSkills(await window.metis.listSkills())
     } catch (err) {
       setError((err as Error).message)
     }
@@ -42,7 +42,7 @@ export function SkillsTab(): JSX.Element {
   const openEditor = async (id: string): Promise<void> => {
     setError(null)
     try {
-      const detail = await window.pi.readSkill(id)
+      const detail = await window.metis.readSkill(id)
       setEditing(detail)
       setDirtyBody(detail.body)
       setDirtyDesc(detail.description)
@@ -58,7 +58,7 @@ export function SkillsTab(): JSX.Element {
     try {
       const id = newId.trim()
       // 先按空正文创建，再直接进编辑器——避免"描述有了正文还空着"的半成品留在列表里
-      await window.pi.writeSkill(id, newDesc.trim() || '（待补充：适用场景）', '')
+      await window.metis.writeSkill(id, newDesc.trim() || '（待补充：适用场景）', '')
       setCreating(false)
       setNewId('')
       setNewDesc('')
@@ -76,7 +76,7 @@ export function SkillsTab(): JSX.Element {
     setBusy(true)
     setError(null)
     try {
-      await window.pi.writeSkill(editing.id, dirtyDesc.trim(), dirtyBody.trim())
+      await window.metis.writeSkill(editing.id, dirtyDesc.trim(), dirtyBody.trim())
       setEditing(null)
       await reload()
     } catch (err) {
@@ -91,7 +91,7 @@ export function SkillsTab(): JSX.Element {
     setBusy(true)
     setError(null)
     try {
-      setSkills(await window.pi.deleteSkill(id))
+      setSkills(await window.metis.deleteSkill(id))
       if (editing?.id === id) setEditing(null)
     } catch (err) {
       setError((err as Error).message)

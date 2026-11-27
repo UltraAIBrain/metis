@@ -202,6 +202,6 @@ const api = {
   }
 }
 
-export type PiApi = typeof api
+export type MetisApi = typeof api
 
-contextBridge.exposeInMainWorld('pi', api)
+contextBridge.exposeInMainWorld('metis', api)

@@ -170,7 +170,7 @@ class Store {
     modelCache: {},
     plugins: [],
     // 面板按需打开：默认收起，用户手动展开后记忆（'1' = 展开）
-    panelOpen: localStorage.getItem('pi.panelOpen') === '1',
+    panelOpen: localStorage.getItem('metis.panelOpen') === '1',
     panelFull: false,
     previewTarget: null,
     askQueue: [],
@@ -233,7 +233,7 @@ class Store {
     if (this.initialized) return
     this.initialized = true
 
-    if (typeof window === 'undefined' || !window.pi) {
+    if (typeof window === 'undefined' || !window.metis) {
       this.set({ ready: true, fatal: '预加载脚本未注入，应用无法与主进程通信。请重新启动。' })
       return
     }
@@ -242,14 +242,14 @@ class Store {
     // 先缓冲，应用快照后按顺序重放，避免旧快照覆盖运行状态或丢掉 message_added。
     const buffered: AgentEvent[] = []
     let initializing = true
-    window.pi.onEvent((event) => {
+    window.metis.onEvent((event) => {
       if (initializing) buffered.push(event)
       else this.onEvent(event)
     })
-    window.pi.onMenuAction((action) => this.onMenuAction(action))
+    window.metis.onMenuAction((action) => this.onMenuAction(action))
 
     try {
-      const app = await window.pi.bootstrap()
+      const app = await window.metis.bootstrap()
       const session = await this.resolveInitialSession(app)
       this.set({
         app,
@@ -293,7 +293,7 @@ class Store {
         : list[0]?.id
     if (!preferred) return null // 没有项目就显示起始页，不偷偷弹目录选择框
     try {
-      return await window.pi.loadSession(preferred)
+      return await window.metis.loadSession(preferred)
     } catch {
       return null
     }
@@ -309,9 +309,9 @@ class Store {
     if (this.creatingProject) return null
     this.creatingProject = true
     try {
-      const dir = await window.pi.pickDirectory()
+      const dir = await window.metis.pickDirectory()
       if (!dir) return null
-      const result = await window.pi.createProject(dir)
+      const result = await window.metis.createProject(dir)
       this.set({ projects: result.projects })
       if (result.project.collapsed) await this.toggleProject(result.project.id, false)
       this.openProjectDraft(result.project)
@@ -350,7 +350,7 @@ class Store {
 
   private async fetchProjects(): Promise<ProjectInfo[] | null> {
     try {
-      return await window.pi.listProjects()
+      return await window.metis.listProjects()
     } catch (err) {
       this.notify('error', `读取项目失败：${cleanIpcError(err)}`)
       return null
@@ -364,7 +364,7 @@ class Store {
 
   async renameProject(id: string, name: string): Promise<void> {
     try {
-      this.set({ projects: await window.pi.renameProject(id, name) })
+      this.set({ projects: await window.metis.renameProject(id, name) })
     } catch (err) {
       this.notify('error', `重命名项目失败：${cleanIpcError(err)}`)
     }
@@ -376,7 +376,7 @@ class Store {
       projects: previous.map((project) => (project.id === id ? { ...project, collapsed } : project))
     })
     try {
-      this.set({ projects: await window.pi.toggleProject(id, collapsed) })
+      this.set({ projects: await window.metis.toggleProject(id, collapsed) })
     } catch (err) {
       this.set({ projects: previous })
       this.notify('error', `更新项目失败：${cleanIpcError(err)}`)
@@ -389,7 +389,7 @@ class Store {
       return
     }
     try {
-      this.set({ projects: await window.pi.deleteProject(id) })
+      this.set({ projects: await window.metis.deleteProject(id) })
     } catch (err) {
       this.notify('error', cleanIpcError(err))
     }
@@ -397,7 +397,7 @@ class Store {
 
   async revealProject(id: string): Promise<void> {
     try {
-      await window.pi.revealProject(id)
+      await window.metis.revealProject(id)
     } catch (err) {
       this.notify('error', cleanIpcError(err))
     }
@@ -414,7 +414,7 @@ class Store {
     const navigation = this.navigationSeq
     if (isDraftId(session.id)) {
       try {
-        const dir = await window.pi.pickDirectory()
+        const dir = await window.metis.pickDirectory()
         if (dir && navigation === this.navigationSeq && this.state.session === session) {
           // 目录与项目绑定：如果目标目录已有项目则直接归入，否则由后端在首次发送时新建项目。
           const project = this.state.projects.find((item) => item.cwd === dir)
@@ -432,7 +432,7 @@ class Store {
       return
     }
     try {
-      const view = await window.pi.changeSessionCwd(id)
+      const view = await window.metis.changeSessionCwd(id)
       if (!view || navigation !== this.navigationSeq || this.currentId !== id) return
       this.set({ session: view })
       const [sessions, projects] = await Promise.all([this.listSessions(), this.fetchProjects()])
@@ -454,7 +454,7 @@ class Store {
     this.draftSendSessionId = null
     this.set({ loading: true })
     try {
-      const view = await window.pi.loadSession(id)
+      const view = await window.metis.loadSession(id)
       if (request !== this.navigationSeq) return
       this.set({ session: view, loading: false })
     } catch (err) {
@@ -467,7 +467,7 @@ class Store {
     const deletingCurrent = id === this.currentId
     const navigation = deletingCurrent ? ++this.navigationSeq : this.navigationSeq
     try {
-      const sessions = await window.pi.deleteSession(id)
+      const sessions = await window.metis.deleteSession(id)
       // 清掉该会话的流式/排队残留，避免幽灵状态
       const live = { ...this.state.live }
       delete live[id]
@@ -475,7 +475,7 @@ class Store {
       delete queue[id]
       if (deletingCurrent) {
         // 删掉的是当前项目：还有别的就切过去，没有就回到起始页（不自动建）
-        const next = sessions[0] ? await window.pi.loadSession(sessions[0].id) : null
+        const next = sessions[0] ? await window.metis.loadSession(sessions[0].id) : null
         if (navigation !== this.navigationSeq) return
         this.set({ session: next, sessions, loading: false, live, queue })
       } else {
@@ -489,7 +489,7 @@ class Store {
   /** 置顶 / 取消置顶：主进程返回重排后的完整列表 */
   async setSessionPinned(id: string, pinned: boolean): Promise<void> {
     try {
-      this.set({ sessions: await window.pi.setSessionPinned(id, pinned) })
+      this.set({ sessions: await window.metis.setSessionPinned(id, pinned) })
     } catch (err) {
       this.notify('error', `置顶失败：${cleanIpcError(err)}`)
     }
@@ -498,7 +498,7 @@ class Store {
   /** 在系统文件管理器里定位项目目录 */
   async revealSession(id: string): Promise<void> {
     try {
-      await window.pi.revealSession(id)
+      await window.metis.revealSession(id)
     } catch (err) {
       this.notify('error', cleanIpcError(err))
     }
@@ -507,7 +507,7 @@ class Store {
   /** 导出运行轨迹（JSON 机器可读 / Markdown 人类可读）；取消保存框静默返回 */
   async exportTrajectory(id: string, format: 'json' | 'md'): Promise<void> {
     try {
-      const savedTo = await window.pi.exportTrajectory(id, format)
+      const savedTo = await window.metis.exportTrajectory(id, format)
       if (savedTo) this.notify('info', `轨迹已导出到 ${savedTo}`)
     } catch (err) {
       this.notify('error', `导出轨迹失败：${cleanIpcError(err)}`)
@@ -518,7 +518,7 @@ class Store {
     this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.renameSession(id, title)
+      const view = await window.metis.renameSession(id, title)
       const sessions = await this.listSessions()
       if (!sessions || navigation !== this.navigationSeq) return
       this.set({ sessions, session: id === this.currentId ? view : this.state.session })
@@ -529,7 +529,7 @@ class Store {
 
   async cloneSession(id: string): Promise<void> {
     try {
-      const view = await window.pi.cloneSession(id)
+      const view = await window.metis.cloneSession(id)
       await this.refreshSessions()
       await this.selectSession(view.id)
       this.notify('info', '已克隆为独立会话，可并行比较两种方案。')
@@ -544,7 +544,7 @@ class Store {
     this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.forkSession(id, messageId)
+      const view = await window.metis.forkSession(id, messageId)
       if (navigation !== this.navigationSeq || this.currentId !== id) return
       this.set({ session: view })
       this.notify('info', '已切换到该消息处分叉，下一条消息会创建新分支。')
@@ -557,7 +557,7 @@ class Store {
     const id = this.currentId
     if (!id || isDraftId(id)) return
     try {
-      const view = await window.pi.setSessionLabel(id, messageId, label)
+      const view = await window.metis.setSessionLabel(id, messageId, label)
       if (this.currentId === id) this.set({ session: view })
     } catch (err) {
       this.notify('error', `标签保存失败：${cleanIpcError(err)}`)
@@ -568,7 +568,7 @@ class Store {
     const id = this.currentId
     if (!id || isDraftId(id)) return []
     try {
-      return reload ? await window.pi.reloadMcp(id) : await window.pi.mcpStatus(id)
+      return reload ? await window.metis.reloadMcp(id) : await window.metis.mcpStatus(id)
     } catch (err) {
       this.notify('error', `MCP 状态读取失败：${cleanIpcError(err)}`)
       return []
@@ -580,7 +580,7 @@ class Store {
     const id = this.currentId
     if (!id || isDraftId(id)) return false
     try {
-      return await window.pi.authorizeMcp(id, name)
+      return await window.metis.authorizeMcp(id, name)
     } catch (err) {
       this.notify('error', `MCP 授权失败：${cleanIpcError(err)}`)
       return false
@@ -590,7 +590,7 @@ class Store {
   async setProjectApproval(id: string, mode: ProjectApprovalMode): Promise<void> {
     if (!id || isDraftId(id)) return
     try {
-      await window.pi.setProjectApproval(id, mode)
+      await window.metis.setProjectApproval(id, mode)
       const label = mode === 'manual' ? '手动审批' : mode === 'auto' ? '自动审批' : '完全访问'
       this.notify('info', `当前项目审批模式：${label}（对后续工具调用生效）。`)
     } catch (err) {
@@ -611,7 +611,7 @@ class Store {
         confirmed: boolean
       }
   > {
-    return window.pi.projectApprovalState(id)
+    return window.metis.projectApprovalState(id)
   }
 
   /** 把当前会话的 follow-up 队列取回编辑器。 */
@@ -619,7 +619,7 @@ class Store {
     const id = this.currentId
     if (!id) return []
     try {
-      const items = await window.pi.takeQueue(id)
+      const items = await window.metis.takeQueue(id)
       this.set({ queue: { ...this.state.queue, [id]: [] } })
       return items.map((item) => item.text)
     } catch (err) {
@@ -634,7 +634,7 @@ class Store {
     this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.switchBranch(id, entryId, direction)
+      const view = await window.metis.switchBranch(id, entryId, direction)
       if (navigation !== this.navigationSeq || this.currentId !== id) return
       this.set({ session: view })
     } catch (err) {
@@ -655,7 +655,7 @@ class Store {
     this.bumpSessionRevision(id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.setSessionModel(id, profileId, model)
+      const view = await window.metis.setSessionModel(id, profileId, model)
       if (navigation !== this.navigationSeq || this.currentId !== id) return false
       this.set({ session: view })
       return true
@@ -676,7 +676,7 @@ class Store {
     this.bumpSessionRevision(session.id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.setSessionThinking(session.id, thinking ?? null)
+      const view = await window.metis.setSessionThinking(session.id, thinking ?? null)
       if (navigation !== this.navigationSeq || this.currentId !== session.id) return
       this.set({ session: view })
     } catch (err) {
@@ -689,7 +689,7 @@ class Store {
   async loadModels(profile: PublicProfile): Promise<ModelListResult> {
     const request = (this.modelSeq.get(profile.id) ?? 0) + 1
     this.modelSeq.set(profile.id, request)
-    const res = await window.pi.fetchModels({
+    const res = await window.metis.fetchModels({
       profileId: profile.id,
       protocol: profile.protocol,
       baseUrl: profile.baseUrl
@@ -731,7 +731,7 @@ class Store {
     try {
       // 草稿：先把会话落盘，再发消息；这样事件里的 sessionId 才是真的
       if (isDraftId(session.id)) {
-        const view = await window.pi.newSession(session.cwd, {
+        const view = await window.metis.newSession(session.cwd, {
           profileId: session.profileId,
           model: session.model,
           thinking: session.thinking,
@@ -750,19 +750,19 @@ class Store {
         attachments = []
         try {
           for (const f of files) {
-            attachments.push(await window.pi.stageAttachment(session.id, f.name, f.mime, f.bytes))
+            attachments.push(await window.metis.stageAttachment(session.id, f.name, f.mime, f.bytes))
           }
         } catch (err) {
           const staged = attachments.map((a) => a.id)
           if (staged.length) {
-            await window.pi.discardAttachments(session.id, staged).catch(() => undefined)
+            await window.metis.discardAttachments(session.id, staged).catch(() => undefined)
           }
           throw err
         }
       }
       // chat:send 失败时消息可能已经落盘，不能在这里删除附件，否则会留下悬空引用。
       // clientId 幂等：同一次用户动作的 IPC 重发不会造成重复消息
-      const outcome = await window.pi.send(session.id, trimmed, attachments, mode, {
+      const outcome = await window.metis.send(session.id, trimmed, attachments, mode, {
         clientId: `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
       })
       if (outcome.type === 'declined') {
@@ -795,7 +795,7 @@ class Store {
     const id = this.currentId
     if (!id) return
     try {
-      await window.pi.abort(id)
+      await window.metis.abort(id)
     } catch (err) {
       this.notify('error', `停止失败：${(err as Error).message}`)
     }
@@ -807,7 +807,7 @@ class Store {
     if (!id) return
     this.bumpSessionRevision(id)
     try {
-      const view = await window.pi.retryStep(id)
+      const view = await window.metis.retryStep(id)
       if (this.state.session?.id === id) this.set({ session: view })
     } catch (err) {
       this.notify('error', `重试失败：${cleanIpcError(err)}`)
@@ -818,7 +818,7 @@ class Store {
 
   async saveConfig(patch: ConfigPatch): Promise<boolean> {
     try {
-      const config = await window.pi.saveConfig(patch)
+      const config = await window.metis.saveConfig(patch)
       const sessions = await this.listSessions()
       if (!sessions) return false
       this.set({ config, sessions, settingsOpen: false })
@@ -833,7 +833,7 @@ class Store {
 
   async loadPlugins(): Promise<void> {
     try {
-      this.set({ plugins: await window.pi.listPlugins() })
+      this.set({ plugins: await window.metis.listPlugins() })
     } catch (err) {
       this.notify('error', `读取插件失败：${(err as Error).message}`)
     }
@@ -841,7 +841,7 @@ class Store {
 
   async installPlugin(mode: 'file' | 'dir'): Promise<void> {
     try {
-      const list = await window.pi.installPlugin(mode)
+      const list = await window.metis.installPlugin(mode)
       if (!list) return // 用户取消
       this.set({ plugins: list })
       this.notify('info', '插件已安装')
@@ -853,7 +853,7 @@ class Store {
   /** 从 GitHub 在线安装；返回错误信息（成功返回 null）方便界面就地展示 */
   async installPluginFromGitHub(url: string): Promise<string | null> {
     try {
-      const res = await window.pi.installPluginFromGitHub(url)
+      const res = await window.metis.installPluginFromGitHub(url)
       if (!res.ok) {
         const msg = res.error ?? '安装失败'
         this.notify('error', msg)
@@ -871,7 +871,7 @@ class Store {
 
   async togglePlugin(id: string, enabled: boolean): Promise<void> {
     try {
-      this.set({ plugins: await window.pi.togglePlugin(id, enabled) })
+      this.set({ plugins: await window.metis.togglePlugin(id, enabled) })
     } catch (err) {
       this.notify('error', `切换插件状态失败：${(err as Error).message}`)
     }
@@ -879,7 +879,7 @@ class Store {
 
   async removePlugin(id: string): Promise<void> {
     try {
-      this.set({ plugins: await window.pi.removePlugin(id) })
+      this.set({ plugins: await window.metis.removePlugin(id) })
       this.notify('info', '插件已卸载')
     } catch (err) {
       this.notify('error', `卸载插件失败：${(err as Error).message}`)
@@ -888,7 +888,7 @@ class Store {
 
   async reloadPlugins(): Promise<void> {
     try {
-      this.set({ plugins: await window.pi.reloadPlugins() })
+      this.set({ plugins: await window.metis.reloadPlugins() })
       this.notify('info', '已重新加载插件')
     } catch (err) {
       this.notify('error', `重新加载失败：${(err as Error).message}`)
@@ -897,7 +897,7 @@ class Store {
 
   async openPluginsDir(): Promise<void> {
     try {
-      const dir = await window.pi.openPluginsDir()
+      const dir = await window.metis.openPluginsDir()
       this.notify('info', `插件目录：${dir}`)
     } catch (err) {
       this.notify('error', `打开插件目录失败：${(err as Error).message}`)
@@ -906,7 +906,7 @@ class Store {
 
   async openLogs(): Promise<void> {
     try {
-      const dir = await window.pi.openLogs()
+      const dir = await window.metis.openLogs()
       this.notify('info', `已打开日志目录：${dir}`)
     } catch (err) {
       this.notify('error', `打开日志失败：${(err as Error).message}`)
@@ -916,7 +916,7 @@ class Store {
   /** 打开（必要时创建模板）SOUL.md 人格文件 */
   async editSoul(): Promise<void> {
     try {
-      const file = await window.pi.editSoul()
+      const file = await window.metis.editSoul()
       this.notify('info', `已打开人格文件：${file}`)
     } catch (err) {
       this.notify('error', `打开人格文件失败：${(err as Error).message}`)
@@ -933,7 +933,7 @@ class Store {
 
   togglePanel(): void {
     const panelOpen = !this.state.panelOpen
-    localStorage.setItem('pi.panelOpen', panelOpen ? '1' : '0')
+    localStorage.setItem('metis.panelOpen', panelOpen ? '1' : '0')
     /* 面板收起时同步退出完整视图，避免下次打开直接接管聊天区 */
     this.set(panelOpen ? { panelOpen } : { panelOpen, panelFull: false })
   }
@@ -950,7 +950,7 @@ class Store {
       this.lastAutoPreview = { sessionId: session.id, rel }
       if (last && last.sessionId === session.id && last.rel === rel && this.state.panelOpen) return
     }
-    localStorage.setItem('pi.panelOpen', '1')
+    localStorage.setItem('metis.panelOpen', '1')
     this.set({
       panelOpen: true,
       panelFull: false,
@@ -961,7 +961,7 @@ class Store {
   /** 回答 ask 工具的结构化提问（choice=-1 表示自行输入） */
   async answerAsk(sessionId: string, callId: string, choice: number, text: string): Promise<void> {
     try {
-      await window.pi.answerAsk(callId, choice, text)
+      await window.metis.answerAsk(callId, choice, text)
       // false 表示该提问已经结束；同样移除它，但不影响刚到达的其他提问。
       this.closeAsk(sessionId, callId)
     } catch (err) {
@@ -976,7 +976,7 @@ class Store {
   /** 回答 MCP elicitation 一次性表单（decline = 拒绝填写整个表单） */
   async answerElicit(callId: string, action: 'accept' | 'decline', content?: Record<string, string>): Promise<void> {
     try {
-      await window.pi.answerMcpElicit(callId, action, content)
+      await window.metis.answerMcpElicit(callId, action, content)
       this.set({ elicitQueue: this.state.elicitQueue.filter((item) => item.callId !== callId) })
     } catch (err) {
       this.notify('error', cleanIpcError(err))
@@ -993,7 +993,7 @@ class Store {
   async openWorkspace(id: string): Promise<void> {
     if (isDraftId(id)) return
     try {
-      await window.pi.openWorkspace(id)
+      await window.metis.openWorkspace(id)
     } catch (err) {
       this.notify('error', cleanIpcError(err))
     }
@@ -1002,14 +1002,14 @@ class Store {
   /** 目录树单层列表（懒加载） */
   async fetchDir(id: string, rel: string): Promise<DirEntry[]> {
     if (isDraftId(id)) return []
-    return window.pi.fsList(id, rel)
+    return window.metis.fsList(id, rel)
   }
 
   /** @ 引用：搜工作目录文件名（草稿会话没有目录，返回空） */
   async searchFiles(id: string, query: string): Promise<string[]> {
     if (isDraftId(id)) return []
     try {
-      return await window.pi.fsSearch(id, query)
+      return await window.metis.fsSearch(id, query)
     } catch {
       return []
     }
@@ -1019,7 +1019,7 @@ class Store {
   async readFile(id: string, rel: string): Promise<{ name: string; text: string } | null> {
     if (isDraftId(id)) return null
     try {
-      return await window.pi.fsRead(id, rel)
+      return await window.metis.fsRead(id, rel)
     } catch {
       return null
     }
@@ -1029,7 +1029,7 @@ class Store {
   async previewUrl(id: string, rel: string): Promise<string | null> {
     if (isDraftId(id)) return null
     try {
-      return await window.pi.previewUrl(id, rel)
+      return await window.metis.previewUrl(id, rel)
     } catch {
       return null
     }
@@ -1038,32 +1038,32 @@ class Store {
   /** 上下文压缩：成功返回新视图；失败抛错由调用方提示 */
   async compactSession(id: string): Promise<void> {
     if (isDraftId(id)) throw new Error('草稿会话不能压缩')
-    await window.pi.compactSession(id)
+    await window.metis.compactSession(id)
   }
 
   /** 轨迹数据（面板内检查器） */
   async trajectoryData(id: string): Promise<Trajectory> {
     if (isDraftId(id)) throw new Error('草稿会话还没有轨迹')
-    return window.pi.trajectoryData(id)
+    return window.metis.trajectoryData(id)
   }
 
   /** 内嵌终端：spawn（幂等，返回历史缓冲）；kind 指定 shell，默认平台自动 */
   async spawnTerm(id: string, kind?: TermShellKind): Promise<string> {
     if (isDraftId(id)) return ''
-    return window.pi.termSpawn(id, kind)
+    return window.metis.termSpawn(id, kind)
   }
 
   writeTerm(id: string, line: string): Promise<void> {
-    return window.pi.termWrite(id, line)
+    return window.metis.termWrite(id, line)
   }
 
   fetchTermData(id: string): Promise<string> {
-    return window.pi.termData(id)
+    return window.metis.termData(id)
   }
 
   async killTerm(id: string): Promise<void> {
     try {
-      await window.pi.termKill(id)
+      await window.metis.termKill(id)
     } catch (err) {
       this.notify('error', `关闭终端失败：${cleanIpcError(err)}`)
     }
@@ -1071,18 +1071,18 @@ class Store {
 
   async fetchChanges(id: string): Promise<ChangeList> {
     if (isDraftId(id)) return { supported: false, files: [] }
-    return window.pi.fetchChanges(id)
+    return window.metis.fetchChanges(id)
   }
 
   fetchDiff(id: string, file: string): Promise<string> {
     if (isDraftId(id)) return Promise.resolve('')
-    return window.pi.fetchDiff(id, file)
+    return window.metis.fetchDiff(id, file)
   }
 
   async openWorkspaceFile(id: string, file: string): Promise<void> {
     if (isDraftId(id)) return
     try {
-      await window.pi.openWorkspaceFile(id, file)
+      await window.metis.openWorkspaceFile(id, file)
     } catch (err) {
       this.notify('error', cleanIpcError(err))
     }
@@ -1331,7 +1331,7 @@ class Store {
     const revision = this.rev(id)
     const navigation = this.navigationSeq
     try {
-      const view = await window.pi.loadSession(id)
+      const view = await window.metis.loadSession(id)
       const cur = this.state.session
       if (cur?.id !== id || navigation !== this.navigationSeq) return
       // 异步快照只有在该会话期间没有任何本地修改时才能落地；
@@ -1345,7 +1345,7 @@ class Store {
 
   private async listSessions(): Promise<SessionSummary[] | null> {
     const request = ++this.sessionsSeq
-    const sessions = await window.pi.listSessions()
+    const sessions = await window.metis.listSessions()
     return request === this.sessionsSeq ? sessions : null
   }
 

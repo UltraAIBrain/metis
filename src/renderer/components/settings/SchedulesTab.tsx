@@ -26,7 +26,7 @@ export function SchedulesTab(): JSX.Element {
 
   const reload = async (): Promise<void> => {
     try {
-      setTasks(await window.pi.listSchedules())
+      setTasks(await window.metis.listSchedules())
     } catch {
       setTasks([])
     }
@@ -45,7 +45,7 @@ export function SchedulesTab(): JSX.Element {
     setBusy(true)
     setError(null)
     try {
-      await window.pi.createSchedule({ name, cron, prompt, sessionId })
+      await window.metis.createSchedule({ name, cron, prompt, sessionId })
       setName('')
       setPrompt('')
       await reload()
@@ -58,7 +58,7 @@ export function SchedulesTab(): JSX.Element {
 
   const toggle = async (t: ScheduleTask): Promise<void> => {
     try {
-      await window.pi.updateSchedule(t.id, { enabled: !t.enabled })
+      await window.metis.updateSchedule(t.id, { enabled: !t.enabled })
       await reload()
     } catch (err) {
       setError((err as Error).message)
@@ -67,7 +67,7 @@ export function SchedulesTab(): JSX.Element {
 
   const remove = async (t: ScheduleTask): Promise<void> => {
     try {
-      await window.pi.removeSchedule(t.id)
+      await window.metis.removeSchedule(t.id)
       await reload()
     } catch (err) {
       setError((err as Error).message)

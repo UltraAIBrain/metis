@@ -1,11 +1,9 @@
 import { BrowserWindow, Menu, Tray, app, session, shell, type Session } from 'electron'
-import { existsSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { IPC } from '@shared/ipc'
 import { context } from './context'
 import { logger } from './logger'
-import { initPaths, migrateLegacyData } from './paths'
+import { initPaths } from './paths'
 import { buildMenu } from './menu'
 import { registerIpc } from './ipc'
 import { termHost } from './term'
@@ -170,18 +168,8 @@ function createWindow(): void {
 }
 
 function bootstrap(): void {
-  // 数据放在 ~/.metis；历史目录（~/.pidesktop → Electron userData）首次启动依次搬一次。
-  // 测试用 PI_DESKTOP_HOME/METIS_HOME 指到临时目录时跳过迁移，避免把真实数据搬进沙箱。
+  // 数据统一放在 ~/.metis；测试用 METIS_HOME 指到临时目录
   const dataRoot = initPaths()
-  const legacyPidesktop = process.env.PI_DESKTOP_HOME ? null : join(homedir(), '.pidesktop')
-  const migrated =
-    (legacyPidesktop ? migrateLegacyData(legacyPidesktop) : 0) + migrateLegacyData(app.getPath('userData'))
-  if (migrated) {
-    logger.info('paths.migrated', {
-      items: migrated,
-      from: legacyPidesktop && existsSync(join(dataRoot, 'config.json')) ? legacyPidesktop : app.getPath('userData')
-    })
-  }
 
   if (process.platform === 'win32') app.setAppUserModelId('dev.metis.app')
 

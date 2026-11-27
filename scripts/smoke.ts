@@ -11,11 +11,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentEvent, AssistantMessage, Message, ToolMessage } from '../src/shared/types'
 
-const home = mkdtempSync(join(tmpdir(), 'pidesktop-smoke-'))
+const home = mkdtempSync(join(tmpdir(), 'metis-smoke-'))
 const workspace = join(home, 'workspace')
 mkdirSync(workspace, { recursive: true })
-process.env.PI_DESKTOP_HOME = home
-process.env.PI_LOG_LEVEL = 'info'
+process.env.METIS_HOME = home
+process.env.METIS_LOG_LEVEL = 'info'
 
 let failures = 0
 function check(name: string, ok: boolean, detail = ''): void {
@@ -28,7 +28,7 @@ function check(name: string, ok: boolean, detail = ''): void {
 }
 
 /** 各测试入口在系统临时目录里留下的目录名前缀 */
-const TEST_TMP_PREFIXES = ['pidesktop-smoke-', 'pidesktop-electron-smoke-', 'metis-ui-', 'pidesktop-agent-regressions-']
+const TEST_TMP_PREFIXES = ['metis-smoke-', 'metis-electron-smoke-', 'metis-ui-', 'metis-agent-regressions-']
 
 function removeTestDir(dir: string): boolean {
   try {
@@ -2202,7 +2202,7 @@ async function main(): Promise<void> {
   // rewrite 全量重写
   await runOnce(memSession2.id, 'MEMORY-REWRITE-SMOKE：重写记忆为精简版')
   check('rewrite 覆盖记忆', readFileSync(memFile, 'utf8').trim() === '- 精简版记忆', readFileSync(memFile, 'utf8'))
-  // 清理：别把冒烟记忆带进真实环境（PI_DESKTOP_HOME 是临时目录，这里只是验证删除路径）
+  // 清理：别把冒烟记忆带进真实环境（METIS_HOME 是临时目录，这里只是验证删除路径）
   sessions.remove(memSession2.id)
   check('删除会话不误删记忆文件', existsSync(memFile), '')
 
@@ -2243,7 +2243,7 @@ async function main(): Promise<void> {
   check('append 返回条目 id', /^m\d+$/.test(idA) && /^m\d+$/.test(idB) && idA !== idB, `${idA},${idB}`)
 
   const holoJson = JSON.parse(readFileSync(join(paths.memory().replace('MEMORY.md', ''), 'memory-holo.json'), 'utf8')) as Record<string, { session?: string; cwd?: string; at: number }>
-  check('全息元数据记录会话与目录', Boolean(holoJson[idA]?.cwd?.includes('pidesktop-smoke')), JSON.stringify(holoJson[idA]))
+  check('全息元数据记录会话与目录', Boolean(holoJson[idA]?.cwd?.includes('metis-smoke')), JSON.stringify(holoJson[idA]))
 
   const mgLink = await memoryTool.run({ action: 'link', ids: `${idA} ${idB}`, relation: 'same-build-chain' }, rmCtx)
   check('link 建边', !mgLink.isError, mgLink.content)

@@ -72,7 +72,7 @@ export function useModelDrafts(config: PublicConfig) {
       )
     }
     try {
-      const res = await window.pi.fetchModels({
+      const res = await window.metis.fetchModels({
         profileId: d.id,
         protocol: d.protocol,
         baseUrl: d.baseUrl,
@@ -116,7 +116,7 @@ export function useModelDrafts(config: PublicConfig) {
     setOauthBusy(true)
     setError(null)
     try {
-      const res = await window.pi.oauthLogin(active.id)
+      const res = await window.metis.oauthLogin(active.id)
       patchDraft(active.id, { oauth: { connected: true, account: res.account } })
     } catch (err) {
       setError(cleanIpcError(err))
@@ -128,7 +128,7 @@ export function useModelDrafts(config: PublicConfig) {
   const oauthLogout = async (): Promise<void> => {
     if (!active) return
     try {
-      await window.pi.oauthLogout(active.id)
+      await window.metis.oauthLogout(active.id)
       patchDraft(active.id, { oauth: undefined })
     } catch (err) {
       setError(cleanIpcError(err))

@@ -1,8 +1,8 @@
-import type { PiApi } from './index'
+import type { MetisApi } from './index'
 
 declare global {
   interface Window {
-    pi: PiApi
+    metis: MetisApi
   }
 }
 
