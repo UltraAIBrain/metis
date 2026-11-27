@@ -8,7 +8,7 @@
 import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, appendFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { AgentEvent, AssistantMessage, Message, ToolMessage } from '../src/shared/types'
 
 const home = mkdtempSync(join(tmpdir(), 'metis-smoke-'))
@@ -215,6 +215,10 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
         let subTruncParentMark = false
         let subTruncChildMark = false
         let artifactMark = false
+        /** 会话历史里出现过插话测试标记（后续轮次最后一条 user 已换成插话内容） */
+        let steerRunMark = false
+        /** 最后一条 user 就是插话注入的那条 */
+        let steerInsertedMark = false
         let subReadOnly = false
         /** 历史里是否已经调过 memory 工具（rewrite 只做一次，否则就是无限循环） */
         let memoryCalled = false
@@ -248,6 +252,8 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           subTruncParentMark = lastUserText.includes('SUBTRUNC-SMOKE')
           subTruncChildMark = lastUserText.includes('SUBTRUNC-CHILD')
           artifactMark = lastUserText.includes('ARTIFACT-SMOKE')
+          steerRunMark = users.some((m: { content?: unknown }) => JSON.stringify(m.content).includes('STEER-SMOKE'))
+          steerInsertedMark = lastUserText.includes('STEER-INSERTED')
           memoryCalled = (parsed.messages ?? []).some(
             (m: { tool_calls?: { function?: { name?: string } }[] }) =>
               Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc.function?.name === 'memory')
@@ -511,6 +517,43 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           send({ choices: [{ index: 0, delta: { content: '已完成。' } }] })
           send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
           send({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 4 } })
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // [63] 运行中插话：第一轮发工具调用，下一轮检查最后一条 user 是否已被插话替换
+        if (steerRunMark) {
+          if (steerInsertedMark) {
+            send({ choices: [{ index: 0, delta: { content: 'STEER-OK' } }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+            send({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 6 } })
+          } else if (assistantTurns === 0) {
+            send({ choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] })
+            send({
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_steer_1',
+                        type: 'function',
+                        function: { name: 'bash', arguments: JSON.stringify({ command: 'echo steer-tool' }) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+            send({ choices: [], usage: { prompt_tokens: 80, completion_tokens: 8 } })
+          } else {
+            send({ choices: [{ index: 0, delta: { content: 'STEER-MISSING' } }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+            send({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 6 } })
+          }
           res.write('data: [DONE]\n\n')
           res.end()
           return
@@ -2448,6 +2491,101 @@ async function main(): Promise<void> {
     quitOut
   )
 
+  // 快路径：--version / --help 只读命令表，不加载内核（不会打印启动横幅）
+  const versionRun = spawnSync(process.execPath, [cliEntry, '--version'], { encoding: 'utf8', timeout: 10_000 })
+  const versionOut = `${versionRun.stdout ?? ''}${versionRun.stderr ?? ''}`
+  check(
+    'CLI --version 走入口快路径',
+    versionOut.includes('metis 终端版 v') && !versionOut.includes('常用操作'),
+    versionOut.slice(0, 200)
+  )
+  const helpRun = spawnSync(process.execPath, [cliEntry, '--help'], { encoding: 'utf8', timeout: 10_000 })
+  const helpOut = `${helpRun.stdout ?? ''}${helpRun.stderr ?? ''}`
+  check(
+    'CLI --help 说明插话 / 排队键位',
+    helpOut.includes('Alt+Enter') && helpOut.includes('斜杠命令'),
+    helpOut.slice(0, 400)
+  )
+
+  // 运行中输入 = 插话：第二条消息应在下一轮注入，而不是进待提交队列
+  const steerHome = join(home, 'cli-steer-home')
+  mkdirSync(join(steerHome, 'sessions'), { recursive: true })
+  writeFileSync(
+    join(steerHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'deepseek',
+        model: 'mock-model',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            protocol: 'openai',
+            baseUrl: mock.url,
+            apiKey: 'plain:ZGVtbw==',
+            keyProtected: false,
+            models: [{ id: 'mock-model' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const steerProc = await new Promise<{ out: string }>((resolveP) => {
+    const { spawn } = require('node:child_process') as typeof import('node:child_process')
+    const child = spawn(process.execPath, [cliEntry, '--home', steerHome], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: steerHome
+    })
+    let out = ''
+    child.stdout.on('data', (d: Buffer) => (out += d.toString()))
+    child.stderr.on('data', (d: Buffer) => (out += d.toString()))
+    child.stdin.write('STEER-SMOKE 开始一个两步任务\n')
+    // 等第一轮真正启动（runner.send 同步置位）再发第二条：此时必须走插话
+    setTimeout(() => child.stdin.write('STEER-INSERTED 补充一句\n'), 120)
+    const deadline = setTimeout(() => {
+      child.kill()
+      resolveP({ out })
+    }, 30_000)
+    let lastLen = -1
+    let quiet = 0
+    const poll = setInterval(() => {
+      const done = out.includes('STEER-OK') || out.includes('STEER-MISSING')
+      if (done && out.length === lastLen) {
+        if (++quiet >= 4) {
+          clearInterval(poll)
+          clearTimeout(deadline)
+          child.stdin.write('/quit\n')
+        }
+      } else {
+        quiet = 0
+      }
+      lastLen = out.length
+    }, 150)
+    child.on('exit', () => {
+      clearInterval(poll)
+      clearTimeout(deadline)
+      resolveP({ out })
+    })
+  })
+  check(
+    'CLI 运行中输入按插话注入下一轮',
+    steerProc.out.includes('STEER-OK') && !steerProc.out.includes('STEER-MISSING'),
+    steerProc.out.slice(-500)
+  )
+  check(
+    'CLI 插话不进待提交队列',
+    steerProc.out.includes('已插话') && !steerProc.out.includes('已加入待提交队列'),
+    steerProc.out.slice(-500)
+  )
+
   // 无界面接口复用同一个 AgentRunner：text 只输出最终回答，JSON 输出事件流。
   // 用 mock-plain 隔离接口层，工具循环本身由 [1] 等代理测试覆盖。
   const headlessHome = join(home, 'cli-headless-home')
@@ -2713,9 +2851,12 @@ async function main(): Promise<void> {
       child.kill()
       resolveP({ out, code: null })
     }, 40_000)
+    let lastLen = -1
     const poll = setInterval(() => {
-      const done = (out.match(/全部完成/g) ?? []).length
-      if (done >= 2 && out.includes('自动提交队列任务')) finish()
+      // 插话后同一次 run 里走完工具轮并收尾，输出静默一拍就准备退出
+      const done = out.includes('已插话') && (out.match(/全部完成/g) ?? []).length >= 1
+      if (done && out.length === lastLen) finish()
+      lastLen = out.length
     }, 150)
     child.on('exit', (code) => {
       clearInterval(poll)
@@ -2724,18 +2865,15 @@ async function main(): Promise<void> {
     })
   })
   check(
-    'CLI 运行中新增任务进入待提交队列',
-    queueRun.out.includes('已加入待提交队列') &&
-      queueRun.out.includes('当前任务正常结束后自动提交') &&
-      queueRun.out.includes('◐ 智能体运行中') &&
-      queueRun.out.includes('待提交队列为空'),
+    'CLI 运行中输入作为插话注入（不再默认排队）',
+    queueRun.out.includes('已插话') &&
+      !queueRun.out.includes('已加入待提交队列') &&
+      (queueRun.out.match(/◐ 智能体运行中/g) ?? []).length === 1,
     queueRun.out.slice(-1500)
   )
   check(
-    'CLI 队列任务在当前任务结束后自动提交',
-    (queueRun.out.match(/全部完成/g) ?? []).length >= 2 &&
-      queueRun.out.includes('▶ 自动提交队列任务') &&
-      !queueRun.out.includes('当前步骤结束后注入'),
+    'CLI 插话后在同一回合继续执行',
+    (queueRun.out.match(/全部完成/g) ?? []).length >= 1 && !queueRun.out.includes('▶ 自动提交队列任务'),
     queueRun.out.slice(-1800)
   )
   const queueMetaFile = readdirSync(join(queueHome, 'sessions')).find((file) => file.endsWith('.jsonl'))
@@ -2747,12 +2885,95 @@ async function main(): Promise<void> {
     : []
   const queueUsers = queueEntries.filter((entry) => entry.type === 'message' && entry.message?.role === 'user')
   check(
-    'CLI 队列任务按顺序落盘',
+    'CLI 插话消息按到达顺序落盘',
     queueUsers.length === 2 &&
       Boolean(queueUsers[0]?.message?.text?.includes('QUEUE-FIRST')) &&
       Boolean(queueUsers[1]?.message?.text?.includes('QUEUE-SECOND')),
     JSON.stringify(queueUsers.map((entry) => entry.message?.text))
   )
+
+  // 启动默认值对齐主流 CLI：当前目录新会话 / -c 只恢复当前目录 / --resume 需编号（非交互）
+  const startHome = join(home, 'cli-start-home')
+  const startA = join(startHome, 'proj-a')
+  const startB = join(startHome, 'proj-b')
+  mkdirSync(join(startHome, 'sessions'), { recursive: true })
+  mkdirSync(startA, { recursive: true })
+  mkdirSync(startB, { recursive: true })
+  writeFileSync(
+    join(startHome, 'config.json'),
+    JSON.stringify(
+      {
+        version: 2,
+        lastCwd: '',
+        activeProfileId: 'deepseek',
+        model: 'mock-model',
+        temperature: 0.2,
+        maxTokens: 0,
+        shell: 'auto',
+        thinking: 'high',
+        profiles: [
+          {
+            id: 'deepseek',
+            label: 'DeepSeek',
+            protocol: 'openai',
+            baseUrl: mock.url,
+            apiKey: 'plain:ZGVtbw==',
+            keyProtected: false,
+            models: [{ id: 'mock-model' }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  )
+  const runQuick = (cwd: string, extra: string[]): { out: string; code: number | null } => {
+    const run = spawnSync(process.execPath, [cliEntry, '--home', startHome, ...extra], {
+      cwd,
+      input: '/quit\n',
+      encoding: 'utf8',
+      timeout: 15_000
+    })
+    return { out: `${run.stdout ?? ''}${run.stderr ?? ''}`, code: run.status }
+  }
+  const metas = (): { id: string; cwd: string }[] =>
+    readdirSync(join(startHome, 'sessions'))
+      .filter((file) => file.endsWith('.meta.json'))
+      .map((file) => JSON.parse(readFileSync(join(startHome, 'sessions', file), 'utf8')) as { id: string; cwd: string })
+
+  runQuick(startA, [])
+  const created = metas()
+  check(
+    'CLI 默认在当前目录新建会话',
+    created.length === 1 && resolve(created[0].cwd) === resolve(startA),
+    JSON.stringify(created.map((item) => item.cwd))
+  )
+  const firstId = created[0]?.id ?? ''
+  const continueRun = runQuick(startA, ['-c'])
+  check(
+    'CLI -c 恢复当前目录最近会话',
+    continueRun.out.includes(firstId) && continueRun.out.includes('继续'),
+    continueRun.out.slice(-400)
+  )
+  const otherDirRun = runQuick(startB, ['-c'])
+  check(
+    'CLI -c 不跨目录恢复',
+    !otherDirRun.out.includes(firstId) && otherDirRun.out.includes('当前目录还没有会话'),
+    otherDirRun.out.slice(-400)
+  )
+  const resumeNoArg = spawnSync(process.execPath, [cliEntry, '--home', startHome, '--resume'], {
+    cwd: startA,
+    encoding: 'utf8',
+    timeout: 10_000
+  })
+  const resumeNoArgOut = `${resumeNoArg.stdout ?? ''}${resumeNoArg.stderr ?? ''}`
+  check(
+    'CLI --resume 非交互要求编号',
+    resumeNoArg.status === 2 && resumeNoArgOut.includes('--resume <编号|id>'),
+    `${resumeNoArg.status} ${resumeNoArgOut.slice(0, 200)}`
+  )
+  const resumePickRun = runQuick(startA, ['--resume', '1'])
+  check('CLI --resume <编号> 恢复指定会话', resumePickRun.out.includes(firstId), resumePickRun.out.slice(-400))
 
   // pi 式提示模板：Markdown 文件变成 /review 命令，展开后才进入代理循环。
   const promptHome = join(home, 'cli-prompt-home')

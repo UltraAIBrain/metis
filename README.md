@@ -67,7 +67,9 @@ metis/
 ├── build/                       # 打包资源：icon.svg / icon.png / icon.ico
 └── src/
     ├── cli/                     # 终端版（npm run metis），与桌面版共用 agent 核心
-    │   ├── index.ts             # REPL / TUI 面板 / 无头模式（--print、--json、--rpc）
+    │   ├── index.ts             # 入口：--help / --version 快路径（不加载内核）+ 动态加载 REPL
+    │   ├── repl.ts              # REPL / 无头模式（--print、--json、--rpc）/ 事件渲染 / 队列
+    │   ├── format.ts            # 纯格式化：TTY 着色、控制字符清洗、折行与截断
     │   ├── slash.ts             # 斜杠命令表 + Tab 补全 + 命令菜单
     │   ├── login-presets.ts     # /login 开箱预设（codex OAuth / zai / deepseek…）
     │   └── prompt-templates.ts  # prompts/*.md 模板 → 斜杠命令（$1 / $@ 参数展开）
@@ -625,17 +627,23 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   托盘图标为小尺寸专用绘制（深色圆角方块 + 粗笔画 π，SDF 逐像素渲染 + 内存多尺寸 ICO），
   不依赖大图缩放，小尺寸边缘锐利。
 - **终端版**（`npm run metis`；需先 `npm run build` 生成 `out/main/cli.js`）：纯 Node REPL，零 Electron 依赖，与桌面版共用
-  runner / 会话 / 工具 / 插件 / MCP / 记忆 / 轨迹 / 子智能体全部核心。流式渲染（文本直写、
-  工具行 `⏺ name 参数` → `✓ 结果 · 耗时`、用量行与成本估算），运行中再输入排队注入（steering），
-  也可排成任务结束后提交的跟进队列（`/queue` 管理）；`!cmd` 执行命令并把输出交给模型、`!!cmd` 只执行不进上下文。
+  runner / 会话 / 工具 / 插件 / MCP / 记忆 / 轨迹 / 子智能体全部核心。流式渲染（增量按 16ms 合批写入、
+  工具行 `⏺ name 参数` → `✓ 结果 · 耗时`、用量行与成本估算）。运行中输入与桌面端同语义：
+  **Enter = 插话**（下一步开始前注入，不打断当前步骤）、**Alt+Enter = 排队跟进**（本条任务正常结束后提交，
+  `/queue` 管理）；`!cmd` 执行命令并把输出交给模型、`!!cmd` 只执行不进上下文。
   Ctrl+C 只中止当前任务（`!cmd` 也吃得中止）；管道被下游关闭（EPIPE）、收到 SIGINT/SIGTERM 时同样会中止任务
 并收尾 MCP 连接与日志，不会留下孤儿进程。输入 `/` 弹出**命令面板**（↑↓ 选择、Tab 补全、分页）。
   命令：`/help /new /sessions /switch /login /logout /thinking /compact /retry /queue /attach /export /copy
   /session /branch /clone /label /labels /memory /tools /prompts /trust /reload /quit`；
   `/model` 已并入 `/login model`；`~/.metis/prompts/*.md` 与项目 `.metis/prompts/*.md` 自动变成斜杠命令。
-  启动参数：`--new`（强制新会话）、`--session <id>`、`--dir <目录>`、`--home <数据目录>`、
+  启动默认值对齐主流 CLI（Claude Code / Codex / pi / ZCode）：**无参数 = 在当前目录新建会话**；
+  `-c` / `--continue` 恢复当前目录最近一条，`-r` / `--resume [编号|id]` 打开会话选择器
+  （默认只看当前目录，加 `--all` 放开）。会话创建时记录工作目录且此后不变，工具、`@路径` 与项目资源都从该目录解析。
+  其它参数：`--new`（强制新会话）、`--session <id>`（跨目录恢复）、`--dir <目录>`（本次目录，同时是 -c/-r 的筛选范围）、
+  `--home <数据目录>`、
   `--print <任务>`（无头单跑，非 TTY 可从 stdin 读任务）、`--json`（JSONL 事件流）、
-  `--rpc`（常驻 JSONL RPC：prompt / steer / follow_up / abort / queue / take_queue / shutdown）、`--help`。
+  `--rpc`（常驻 JSONL RPC：prompt / steer / follow_up / abort / queue / take_queue / shutdown）、
+  `--help`、`--version`（后两条不加载内核，只读命令表）。
   装成全局命令：`npm link` 后直接 `metis`（需 Node ≥ 20；`bin` 已声明，入口带 shebang，
   Windows 的 `.cmd` shim 与 macOS/Linux 的符号链接都能跑）。要免 Node 的单文件 exe 见 §6 的 `dist:cli`。
 
