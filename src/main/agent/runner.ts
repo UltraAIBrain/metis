@@ -1,6 +1,7 @@
 import type {
   AgentError,
   AgentEvent,
+  ArtifactKind,
   Attachment,
   SubagentRun,
   SubagentType,
@@ -48,6 +49,17 @@ import {
 
 /** 子过程落盘时工具输出的回放截断（回放够用，防单行 JSON 数 MB） */
 const SUB_TOOL_CLIP = 8_000
+
+/**
+ * 可预览产物的分类，与面板预览能力保持一致（markdown / HTML / 图片）。
+ * 内核只报「这个文件可以预览」这一语义，是否展开面板由界面按用户偏好决定。
+ */
+function artifactKindOf(path: string): ArtifactKind | null {
+  if (/\.(md|markdown)$/i.test(path)) return 'md'
+  if (/\.(html?|xhtml)$/i.test(path)) return 'html'
+  if (/\.(png|jpe?g|gif|webp|bmp|ico)$/i.test(path)) return 'image'
+  return null
+}
 
 /**
  * 把守卫给出的提示追加到 tool 结果末尾，而不是单独发一条消息——
@@ -1378,6 +1390,21 @@ export class AgentRunner {
             }
             this.sessions.append(sessionId, toolMessage)
             this.emit({ type: 'tool_end', sessionId, message: toolMessage })
+            // 写出可预览文件时补一条语义事件：界面据此在卡片给入口，或按偏好自动展开面板。
+            // 只是「报告事实」，不携带任何界面指令（内核不反向依赖 UI）；
+            // present 是模型显式声明的「值得看一眼」，自动展开只认这个信号。
+            if (!out.isError && (out.meta?.kind === 'write' || out.meta?.kind === 'edit')) {
+              const kind = artifactKindOf(out.meta.path)
+              if (kind) {
+                this.emit({
+                  type: 'artifact_ready',
+                  sessionId,
+                  path: out.meta.path,
+                  kind,
+                  present: call.input.present === true
+                })
+              }
+            }
             this.log.info('tool.done', {
               sessionId,
               tool: call.name,

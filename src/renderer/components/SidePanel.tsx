@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeList, SessionView } from '@shared/types'
-import { artifactsOf, store } from '../store'
+import { artifactsOf, store, useSlice } from '../store'
 import { baseName, timeAgo } from '../util'
 import { DiffView } from './DiffView'
 import { BrowserPane } from './panel/BrowserPane'
@@ -141,6 +141,8 @@ interface PanelTab {
   createdAt: number
   /** 浏览器标签：当前地址（新选项卡由链接点击创建时带上） */
   url?: string
+  /** 产物预览定位：nonce 变化时文件视图会选中该路径 */
+  target?: { rel: string; nonce: number }
 }
 
 /** 折叠判据：芯片等分自适应宽度（46–150px），按最小宽度算能放下几个，放不下的旧标签折进「⌄」 */
@@ -286,6 +288,27 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
   }, [session.id])
 
   const artifacts = useMemo(() => artifactsOf(session), [session])
+
+  /* 产物预览请求（工具卡片的「预览」或偏好为 auto 时的自动展开）：
+     面板可能是刚被打开的，所以这里同时覆盖「已开着」和「刚挂载」两种情况。 */
+  const previewTarget = useSlice((s) => s.previewTarget)
+  const appliedPreview = useRef(0)
+  useEffect(() => {
+    if (!previewTarget || previewTarget.sessionId !== session.id) return
+    if (appliedPreview.current === previewTarget.nonce) return
+    appliedPreview.current = previewTarget.nonce
+    const target = { rel: previewTarget.rel, nonce: previewTarget.nonce }
+    const existing = tabs.find((t) => t.view === 'files')
+    if (existing) {
+      setTabs((prev) => prev.map((t) => (t.id === existing.id ? { ...t, target } : t)))
+      setActiveId(existing.id)
+      return
+    }
+    const id = nextTabId()
+    setTabs((prev) => [...prev, { id, view: 'files', createdAt: Date.now(), target }])
+    setActiveId(id)
+    // 只按请求本身触发：tabs / activeId 的变化不该重放同一次定位
+  }, [previewTarget])
 
   const loadChanges = async (): Promise<void> => {
     const sessionId = session.id
@@ -719,7 +742,9 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
         </>
       )}
 
-      {view === 'files' && <FilesPane session={session} />}
+      {view === 'files' && (
+        <FilesPane session={session} target={tabs.find((t) => t.id === activeId)?.target} />
+      )}
       {view === 'trace' && <TracePane sessionId={session.id} />}
 
       {/* 浏览器选项卡：每个标签一个独立实例，全部常驻挂载（切走不丢页面），按 activeId 显隐 */}

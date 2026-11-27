@@ -63,6 +63,13 @@ export interface PendingElicit {
   fields: McpElicitField[]
 }
 
+/** 面板预览请求：把某个产物定位到文件树并选中（nonce 变化才重新应用） */
+export interface PreviewTarget {
+  sessionId: string
+  rel: string
+  nonce: number
+}
+
 export interface State {
   ready: boolean
   fatal: string | null
@@ -85,6 +92,8 @@ export interface State {
   panelOpen: boolean
   /** 功能面板完整视图：面板接管聊天区，顶部多选项卡切换 */
   panelFull: boolean
+  /** 待定位的产物预览（非空时面板会打开文件视图并选中该文件） */
+  previewTarget: PreviewTarget | null
   /** 按到达顺序保留各会话的待回答提问，界面一次展示一条。 */
   askQueue: PendingQuestion[]
   /** MCP 反向请求队列（elicitation 一次性表单），按到达顺序展示队首 */
@@ -137,6 +146,7 @@ const EMPTY_CONFIG: PublicConfig = {
   thinking: 'high',
   autoCompact: true,
   mcpSampling: 'ask',
+  previewAutoOpen: 'prompt',
   sensitiveFiles: 'block'
 }
 
@@ -162,6 +172,7 @@ class Store {
     // 面板按需打开：默认收起，用户手动展开后记忆（'1' = 展开）
     panelOpen: localStorage.getItem('pi.panelOpen') === '1',
     panelFull: false,
+    previewTarget: null,
     askQueue: [],
     elicitQueue: [],
     approvalRevision: 0
@@ -177,6 +188,10 @@ class Store {
   private modelSeq = new Map<string, number>()
   private liveFrame: number | null = null
   private pendingLive = new Map<string, { messageId: string; text: string; thinking: string }>()
+  /** 预览请求序号：只有 id 变化时面板才重新定位同一条路径 */
+  private previewSeq = 0
+  /** 上一次自动展开的产物：同一个文件连续被写时不反复抢焦点 */
+  private lastAutoPreview: { sessionId: string; rel: string } | null = null
   /** 每个会话视图的本地修改版本；异步 loadSession 只能在版本未变时落地。 */
   private sessionRevisions = new Map<string, number>()
 
@@ -923,6 +938,26 @@ class Store {
     this.set(panelOpen ? { panelOpen } : { panelOpen, panelFull: false })
   }
 
+  /**
+   * 在面板里定位并预览一个产物：工具卡片上的「预览」入口与自动展开共用。
+   * auto 模式对「同一个文件连续被写」去重，避免每一步都抢焦点。
+   */
+  requestPreview(rel: string, opts: { auto?: boolean } = {}): void {
+    const session = this.state.session
+    if (!session || isDraftId(session.id)) return
+    if (opts.auto) {
+      const last = this.lastAutoPreview
+      this.lastAutoPreview = { sessionId: session.id, rel }
+      if (last && last.sessionId === session.id && last.rel === rel && this.state.panelOpen) return
+    }
+    localStorage.setItem('pi.panelOpen', '1')
+    this.set({
+      panelOpen: true,
+      panelFull: false,
+      previewTarget: { sessionId: session.id, rel, nonce: ++this.previewSeq }
+    })
+  }
+
   /** 回答 ask 工具的结构化提问（choice=-1 表示自行输入） */
   async answerAsk(sessionId: string, callId: string, choice: number, text: string): Promise<void> {
     try {
@@ -1279,6 +1314,14 @@ class Store {
         // 压缩完成：当前分支已切到摘要根，直接替换视图（本地没有可依赖的增量事件）
         if (e.sessionId === s.session?.id) void this.reloadSession(e.sessionId, true)
         this.refreshSessions()
+        break
+      }
+      case 'artifact_ready': {
+        // 内核只报「写了可预览的文件」；是否抢焦点由用户偏好决定：
+        // auto 只响应模型显式标记的产物（present），其余交给工具卡片上的入口。
+        if (s.config.previewAutoOpen !== 'auto' || !e.present) break
+        if (s.session?.id !== e.sessionId) break
+        this.requestPreview(e.path, { auto: true })
         break
       }
     }

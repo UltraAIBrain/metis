@@ -9,6 +9,7 @@ import type {
   ProfilePatch,
   Protocol,
   McpSamplingPolicy,
+  PreviewAutoOpen,
   PublicConfig,
   PublicProfile,
   ShellKind,
@@ -64,6 +65,8 @@ export interface StoredConfig {
   autoCompact?: boolean
   /** MCP sampling 授权策略；默认逐次询问 */
   mcpSampling?: McpSamplingPolicy
+  /** 工具产出可预览文件时的界面反应；默认只在工具卡片提示 */
+  previewAutoOpen?: PreviewAutoOpen
   /** 敏感文件（.env/密钥/凭据类）读取策略；默认拒绝 */
   sensitiveFiles?: 'block' | 'allow'
   lastSessionId?: string
@@ -152,6 +155,7 @@ export class ConfigStore {
       thinking: 'high',
       autoCompact: true,
       mcpSampling: 'ask',
+      previewAutoOpen: 'prompt',
       sensitiveFiles: 'block'
     }
   }
@@ -245,6 +249,10 @@ export class ConfigStore {
           ? raw.mcpSampling
           : d.mcpSampling,
       sensitiveFiles: raw.sensitiveFiles === 'allow' ? 'allow' : 'block',
+      previewAutoOpen:
+        raw.previewAutoOpen === 'off' || raw.previewAutoOpen === 'auto' || raw.previewAutoOpen === 'prompt'
+          ? raw.previewAutoOpen
+          : d.previewAutoOpen,
       lastSessionId: typeof raw.lastSessionId === 'string' ? raw.lastSessionId : undefined,
       window: raw.window
     }
@@ -300,6 +308,9 @@ export class ConfigStore {
       cfg.mcpSampling = p.mcpSampling
     }
     if (p.sensitiveFiles === 'block' || p.sensitiveFiles === 'allow') cfg.sensitiveFiles = p.sensitiveFiles
+    if (p.previewAutoOpen === 'off' || p.previewAutoOpen === 'prompt' || p.previewAutoOpen === 'auto') {
+      cfg.previewAutoOpen = p.previewAutoOpen
+    }
     if (p.maxTokens !== undefined) {
       const value = Number(p.maxTokens)
       if (!Number.isFinite(value)) throw new Error('输出上限必须是有限数值')
@@ -510,6 +521,7 @@ export class ConfigStore {
       thinking: cfg.thinking,
       autoCompact: cfg.autoCompact !== false,
       mcpSampling: cfg.mcpSampling ?? 'ask',
+      previewAutoOpen: cfg.previewAutoOpen ?? 'prompt',
       sensitiveFiles: cfg.sensitiveFiles ?? 'block',
       lastSessionId: cfg.lastSessionId
     }

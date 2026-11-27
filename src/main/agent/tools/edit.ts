@@ -12,14 +12,19 @@ export const editTool: AgentTool = {
     name: 'edit',
     description:
       '在文件中做精确字符串替换：old_string 必须在文件中出现且默认只能出现一次。' +
-      '多处相同内容需要全部替换时传 replace_all=true。old_string 建议带上足够上下文以保证唯一。',
+      '多处相同内容需要全部替换时传 replace_all=true。old_string 建议带上足够上下文以保证唯一。' +
+      '当这次修改值得用户立即查看（例如改的是页面或文档）时传 present=true，普通代码改动不要设。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '相对工作目录的文件路径' },
         old_string: { type: 'string', description: '要被替换的原文（需与文件内容逐字符一致）' },
         new_string: { type: 'string', description: '替换后的新文本；传空字符串表示删除该段' },
-        replace_all: { type: 'boolean', description: '是否替换所有匹配项，默认 false' }
+        replace_all: { type: 'boolean', description: '是否替换所有匹配项，默认 false' },
+        present: {
+          type: 'boolean',
+          description: '这次修改是「值得用户立即查看」的成果时设为 true（界面可能据此自动展示）'
+        }
       },
       required: ['path', 'old_string', 'new_string'],
       additionalProperties: false

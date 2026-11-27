@@ -46,7 +46,14 @@ function formatSize(n: number): string {
 
 const joinRel = (dir: string, name: string): string => (dir === '' ? name : `${dir}/${name}`)
 
-export const FilesPane = memo(function FilesPane({ session }: { session: SessionView }): JSX.Element {
+export const FilesPane = memo(function FilesPane({
+  session,
+  target
+}: {
+  session: SessionView
+  /** 产物定位请求：nonce 变化时展开祖先目录并选中该文件 */
+  target?: { rel: string; nonce: number }
+}): JSX.Element {
   const sessionId = session.id
   const [dirs, setDirs] = useState<Record<string, Entries>>({ '': 'loading' })
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['']))
@@ -98,11 +105,16 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
       else next.add(rel)
       return next
     })
+    void loadDir(rel)
+  }
+
+  /** 读取一层目录（已缓存则直接返回；定位产物时要按祖先逐层展开，所以返回 Promise） */
+  const loadDir = (rel: string): Promise<void> => {
     // 'error' 状态不缓存拦截：一次 IPC 失败不能让该目录永远无法重试
-    if (dirs[rel] && dirs[rel] !== 'error') return
+    if (dirs[rel] && dirs[rel] !== 'error') return Promise.resolve()
     const request = reqRef.current
     setDirs((d) => ({ ...d, [rel]: 'loading' }))
-    store
+    return store
       .fetchDir(sessionId, rel)
       .then((list) => {
         if (request !== reqRef.current || sessionRef.current !== sessionId) return
@@ -115,21 +127,13 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
       })
   }
 
-  const selectFile = async (rel: string): Promise<void> => {
-    if (selected === rel) {
-      // 再点一次收起
-      setSelected(null)
-      setPreview(null)
-      setHtmlUrl(null)
-      setDiff({ text: '', loading: false })
-      return
-    }
+  const loadFile = async (rel: string, forcePreview = false): Promise<void> => {
     setSelected(rel)
     setHtmlUrl(null)
     const kind = previewKind(rel)
     // 仅首次展开默认「预览」；在文件间切换时保留用户所在的页签（否则 diff 视图会被顶回）。
     // 「源码」只对 HTML 有意义：切到别的文件要回到预览，否则页签全灭、内容落进兜底分支
-    if (selected === null || (view === 'source' && kind !== 'html')) setView('preview')
+    if (forcePreview || selected === null || (view === 'source' && kind !== 'html')) setView('preview')
 
     // 预览：markdown / 文本读内容；HTML 走静态服务器渲染；图片与文档类不解析，引导系统打开
     if (kind === 'md' || kind === 'text' || kind === 'html') {
@@ -177,6 +181,35 @@ export const FilesPane = memo(function FilesPane({ session }: { session: Session
       store.notify('error', '读取文件失败')
     }
   }
+
+  const selectFile = async (rel: string): Promise<void> => {
+    if (selected === rel) {
+      // 再点一次收起
+      setSelected(null)
+      setPreview(null)
+      setHtmlUrl(null)
+      setDiff({ text: '', loading: false })
+      return
+    }
+    await loadFile(rel)
+  }
+
+  /** 面板发来的产物定位：逐层展开祖先目录后选中文件（与点击的区别是不做折叠切换） */
+  const revealPath = async (rel: string): Promise<void> => {
+    const parts = rel.split('/').filter(Boolean)
+    const ancestors = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
+    if (ancestors.length) setExpanded((prev) => new Set([...prev, ...ancestors]))
+    for (const dir of ancestors) await loadDir(dir)
+    await loadFile(rel, true)
+  }
+
+  useEffect(() => {
+    if (!target) return
+    // 工具参数里的 Windows 反斜杠与 ./ 前缀要归一成文件树的相对路径，否则定位不到行
+    const rel = target.rel.replace(/\\/g, '/').replace(/^\.\//, '')
+    void revealPath(rel)
+    // 只按请求序号触发：同一条定位不该因为重渲染而重放
+  }, [target?.nonce])
 
   const renderRows = (dirRel: string, depth: number): JSX.Element[] => {
     const entries = dirs[dirRel]

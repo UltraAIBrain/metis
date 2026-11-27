@@ -10,12 +10,18 @@ export const writeTool: AgentTool = {
     name: 'write',
     description:
       '将内容整体写入文件（覆盖已有内容；父目录不存在会自动创建）。' +
-      '修改已有文件的局部内容请优先使用 edit，write 适合新建文件或整文件重写。',
+      '修改已有文件的局部内容请优先使用 edit，write 适合新建文件或整文件重写。' +
+      '当这个文件是给用户看的成果（页面 / 报告 / 图表 / 演示文稿）时传 present=true；' +
+      '普通代码与配置改动不要设。',
     parameters: {
       type: 'object',
       properties: {
         path: { type: 'string', description: '相对工作目录的文件路径' },
-        content: { type: 'string', description: '要写入的完整文件内容' }
+        content: { type: 'string', description: '要写入的完整文件内容' },
+        present: {
+          type: 'boolean',
+          description: '这次写入是「值得用户立即查看」的成果时设为 true（界面可能据此自动展示）'
+        }
       },
       required: ['path', 'content'],
       additionalProperties: false

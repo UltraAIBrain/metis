@@ -214,6 +214,7 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
         let truncatedMark = false
         let subTruncParentMark = false
         let subTruncChildMark = false
+        let artifactMark = false
         let subReadOnly = false
         /** 历史里是否已经调过 memory 工具（rewrite 只做一次，否则就是无限循环） */
         let memoryCalled = false
@@ -246,6 +247,7 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           truncatedMark = lastUserText.includes('TRUNCATED-TOOL-SMOKE')
           subTruncParentMark = lastUserText.includes('SUBTRUNC-SMOKE')
           subTruncChildMark = lastUserText.includes('SUBTRUNC-CHILD')
+          artifactMark = lastUserText.includes('ARTIFACT-SMOKE')
           memoryCalled = (parsed.messages ?? []).some(
             (m: { tool_calls?: { function?: { name?: string } }[] }) =>
               Array.isArray(m.tool_calls) && m.tool_calls.some((tc) => tc.function?.name === 'memory')
@@ -509,6 +511,45 @@ function startMockServer(): Promise<{ url: string; close: () => Promise<void> }>
           send({ choices: [{ index: 0, delta: { content: '已完成。' } }] })
           send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
           send({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 4 } })
+          res.write('data: [DONE]\n\n')
+          res.end()
+          return
+        }
+
+        // [62] 产物预览事件：写 .md 发 artifact_ready，写 .txt 不发（渲染层据此决定是否给入口）
+        if (artifactMark) {
+          if (assistantTurns < 3) {
+            const file =
+              assistantTurns === 0
+                ? { path: 'artifact.md', content: '# 产物\n\n这是 smoke 写出的说明文件。' }
+                : assistantTurns === 1
+                  ? { path: 'presented.md', content: '# 展示产物\n\n模型显式标记为值得一看。', present: true }
+                  : { path: 'plain.txt', content: 'plain text, not previewable' }
+            send({ choices: [{ index: 0, delta: { role: 'assistant', content: '' } }] })
+            send({
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: `call_artifact_${assistantTurns + 1}`,
+                        type: 'function',
+                        function: { name: 'write', arguments: JSON.stringify(file) }
+                      }
+                    ]
+                  }
+                }
+              ]
+            })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+            send({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 6 } })
+          } else {
+            send({ choices: [{ index: 0, delta: { content: '产物已写入。' } }] })
+            send({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })
+            send({ choices: [], usage: { prompt_tokens: 90, completion_tokens: 6 } })
+          }
           res.write('data: [DONE]\n\n')
           res.end()
           return
@@ -4722,6 +4763,40 @@ async function main(): Promise<void> {
     bindAskDelivery(null)
     bindAskCloseDelivery(null)
     sessions.remove(hashSid)
+  }
+
+  console.log('\n[62] 产物预览事件（artifact_ready）')
+  {
+    const dir = join(workspace, 'artifact-project')
+    mkdirSync(dir, { recursive: true })
+    const sid = sessions.create(dir, { profileId: 'deepseek', model: 'mock-artifact' }).id
+    const before = events.length
+    runner.send(sid, 'ARTIFACT-SMOKE 写一个说明文件和一份普通文本')
+    for (let i = 0; i < 400 && runner.isRunning(sid); i++) await new Promise((r) => setTimeout(r, 20))
+    const ready = events
+      .slice(before)
+      .filter((e): e is Extract<AgentEvent, { type: 'artifact_ready' }> =>
+        e.type === 'artifact_ready' && e.sessionId === sid
+      )
+    check(
+      '两次写 .md 各发一条 artifact_ready',
+      ready.length === 2 && ready.every((e) => e.kind === 'md'),
+      JSON.stringify(ready)
+    )
+    check(
+      '只有显式 present=true 的产物带展示标记',
+      ready.find((e) => e.path === 'presented.md')?.present === true &&
+        ready.find((e) => e.path === 'artifact.md')?.present === false,
+      JSON.stringify(ready)
+    )
+    check('写 .txt 不发预览事件', ready.every((e) => !e.path.endsWith('.txt')))
+    check(
+      '三个文件都落盘',
+      existsSync(join(dir, 'artifact.md')) &&
+        existsSync(join(dir, 'presented.md')) &&
+        existsSync(join(dir, 'plain.txt'))
+    )
+    sessions.remove(sid)
   }
 
   await mock.close()

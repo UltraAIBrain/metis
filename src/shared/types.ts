@@ -24,6 +24,15 @@ export type ProjectApprovalMode = 'manual' | 'auto' | 'full'
 /** MCP server 请求客户端采样时的授权策略 */
 export type McpSamplingPolicy = 'ask' | 'always' | 'never'
 
+/**
+ * 工具产出可预览文件时的界面反应（纯渲染层偏好，内核只发语义事件）：
+ * off = 不提示；prompt = 只在工具卡片上给「预览」入口；auto = 自动展开面板并定位该文件。
+ */
+export type PreviewAutoOpen = 'off' | 'prompt' | 'auto'
+
+/** 可预览文件的分类（由扩展名决定，与面板预览能力一致） */
+export type ArtifactKind = 'md' | 'html' | 'image'
+
 /** MCP elicitation（elicitation/create）表单字段：由 requestedSchema.properties 转换而来 */
 export interface McpElicitField {
   name: string
@@ -280,6 +289,8 @@ export interface PublicConfig {
   /** 上下文接近窗口上限时是否自动压缩（保留最近消息） */
   autoCompact: boolean
   mcpSampling: McpSamplingPolicy
+  /** 工具产出可预览文件时的反应：off / prompt（默认）/ auto */
+  previewAutoOpen: PreviewAutoOpen
   /** 敏感文件（.env/密钥/凭据类）读取策略：block（默认）| allow */
   sensitiveFiles: 'block' | 'allow'
   lastSessionId?: string
@@ -306,6 +317,7 @@ export interface ConfigPatch {
   thinking?: ThinkingEffort
   autoCompact?: boolean
   mcpSampling?: McpSamplingPolicy
+  previewAutoOpen?: PreviewAutoOpen
   sensitiveFiles?: 'block' | 'allow'
 }
 
@@ -426,6 +438,14 @@ export type AgentEvent =
   | { type: 'project_confirmed'; sessionId: string; cwd: string }
   /** 上下文压缩完成：当前分支已切到摘要新分支，原分支完整保留 */
   | { type: 'session_compacted'; sessionId: string }
+  /**
+   * 工具写出了可预览的文件（.md / .html / 图片）。
+   * 内核只报语义：界面可据此在工具卡片给出预览入口，或按偏好自动展开面板——
+   * 内核不命令界面，也没有「打开面板」这种工具。
+   * `present` 表示模型显式把这次产出标记为「值得用户看一眼」（write / edit 的 present=true）：
+   * 自动展开只认这个信号，避免每写一个可预览文件就抢焦点。
+   */
+  | { type: 'artifact_ready'; sessionId: string; path: string; kind: ArtifactKind; present: boolean }
   | { type: 'notice'; sessionId: string; level: 'info' | 'warn' | 'error'; text: string }
   /**
    * status:

@@ -1,4 +1,4 @@
-import type { McpSamplingPolicy, ShellKind, ThinkingEffort } from '@shared/types'
+import type { McpSamplingPolicy, PreviewAutoOpen, ShellKind, ThinkingEffort } from '@shared/types'
 
 export interface RuntimeValues {
   temperature: string
@@ -7,6 +7,7 @@ export interface RuntimeValues {
   thinking: ThinkingEffort
   autoCompact: boolean
   mcpSampling: McpSamplingPolicy
+  previewAutoOpen: PreviewAutoOpen
   sensitiveFiles: 'block' | 'allow'
 }
 
@@ -117,6 +118,31 @@ export function RuntimeTab({
             </button>
           ))}
         </div>
+      </div>
+
+      <div className="field">
+        <label>产物预览</label>
+        <div className="choice-row">
+          {([
+            ['off', '不提示', '工具写出可预览文件时不出现入口'],
+            ['prompt', '只提示', '在工具卡片上给「在面板中预览」，不抢焦点'],
+            ['auto', '自动展开', '模型把产物标记为「值得展示」时自动展开并定位']
+          ] as const).map(([value, label, hint]) => (
+            <button
+              key={value}
+              type="button"
+              className={`choice ${values.previewAutoOpen === value ? 'active' : ''}`}
+              onClick={() => onChange({ previewAutoOpen: value })}
+            >
+              <span className="choice-label">{label}</span>
+              <span className="choice-hint">{hint}</span>
+            </button>
+          ))}
+        </div>
+        <p className="field-hint">
+          内核只报告「这个文件可以预览」；自动展开只响应模型显式标记的产物（write / edit 的
+          present=true），同一个文件连续被写也不会反复抢焦点。
+        </p>
       </div>
 
       <div className="field">

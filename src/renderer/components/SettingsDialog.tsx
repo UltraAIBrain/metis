@@ -50,6 +50,7 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
     thinking: config.thinking,
     autoCompact: config.autoCompact !== false,
     mcpSampling: config.mcpSampling ?? 'ask',
+    previewAutoOpen: config.previewAutoOpen ?? 'prompt',
     sensitiveFiles: config.sensitiveFiles ?? 'block'
   })
 
@@ -136,6 +137,7 @@ export function SettingsDialog({ config, onClose }: { config: PublicConfig; onCl
       thinking: runtime.thinking,
       autoCompact: runtime.autoCompact,
       mcpSampling: runtime.mcpSampling,
+      previewAutoOpen: runtime.previewAutoOpen,
       sensitiveFiles: runtime.sensitiveFiles
     })
     if (!ok) setSaving(false)

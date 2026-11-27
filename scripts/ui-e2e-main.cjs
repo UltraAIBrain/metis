@@ -376,6 +376,37 @@ function startMock() {
         return
       }
 
+      // 可预览产物：markdown 写盘后工具卡片应给出「在面板中预览」入口
+      if (lastUser.includes('WRITE-MD') && !turnToolCalled) {
+        sse(res, [
+          {
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_ui_write_md',
+                      type: 'function',
+                      function: {
+                        name: 'write',
+                        arguments: JSON.stringify({
+                          path: 'ui-preview.md',
+                          content: '# UI 预览产物\n\nhello from artifact smoke\n'
+                        })
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 700, completion_tokens: 20 } }
+        ])
+        return
+      }
+
       // 慢工具：用来断言「工具执行期间」界面能看到实时工具行（900ms 的 bash）
       if (lastUser.includes('SLOW-TOOL')) {
         if (!turnToolCalled) {
@@ -1158,6 +1189,21 @@ async function run() {
   await wait(() => has('.tool-card', 'bash'), '慢工具卡片出现')
   await wait(() => has('.msg-assistant', '慢命令完成'), '慢工具回合收尾')
   check((await count('.tool-running')) === 0, '工具结束后实时行消失')
+
+  /* 15. 产物预览：写出 .md 时卡片给入口，点击后打开面板并定位该文件 */
+  await type('.composer textarea', 'WRITE-MD 写一份说明')
+  await click('.btn-send')
+  await wait(() => has('.msg-user', 'WRITE-MD'), '产物用户消息上屏')
+  await wait(async () => (await count('.tool-action')) === 1, '可预览产物的卡片出现预览入口')
+  check(true, '可预览产物出现预览入口')
+  await click('.tool-action')
+  await wait(
+    async () => (await ev("document.querySelector('.pane-file .panel-file-name')?.textContent ?? ''")) === 'ui-preview.md',
+    '面板定位到产物文件',
+    15000
+  )
+  check(true, '文件视图选中产物')
+  await wait(() => has('.file-md', 'UI 预览产物'), '产物内容已渲染')
 
   /* 全程渲染层零报错 */
   check(rendererErrors.length === 0, '全程渲染层无报错', JSON.stringify(rendererErrors.slice(0, 3)))

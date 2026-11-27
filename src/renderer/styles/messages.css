@@ -728,7 +728,28 @@ h6.md-h {
   background: var(--bg);
 }
 
-.tool-output {
+/* 产物预览入口：单独一行，避免在可点击的 head 里嵌套按钮 */
+.tool-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 10px 8px;
+}
+
+.tool-action {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-2);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tool-action:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}.tool-output {
   margin: 0;
   padding: 9px 12px;
   max-height: 320px;

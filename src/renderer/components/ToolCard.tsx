@@ -1,6 +1,10 @@
 import { memo, useState } from 'react'
 import type { ToolMessage } from '@shared/types'
+import { store, useSlice } from '../store'
 import { DiffView } from './DiffView'
+
+/** 与面板预览能力一致的扩展名：markdown / HTML / 图片 */
+const PREVIEWABLE = /\.(md|markdown|html?|xhtml|png|jpe?g|gif|webp|bmp|ico)$/i
 
 function Icon({ name }: { name: string }): JSX.Element {
   const common = { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.4 }
@@ -73,6 +77,12 @@ export const ToolCard = memo(function ToolCard({ message }: { message: ToolMessa
   const meta = message.meta
   const [open, setOpen] = useState<boolean>(meta?.kind === 'edit' && !message.isError)
   const status = message.isError ? 'error' : 'ok'
+  // 写出可预览文件时给一个面板入口；偏好为 off 时连按钮也不出现
+  const previewAuto = useSlice((s) => s.config.previewAutoOpen)
+  const artifact =
+    !message.isError && (meta?.kind === 'write' || meta?.kind === 'edit') && PREVIEWABLE.test(meta.path)
+      ? meta.path
+      : null
 
   return (
     <div className={`tool-card ${open ? 'open' : ''} ${status}`}>
@@ -112,6 +122,14 @@ export const ToolCard = memo(function ToolCard({ message }: { message: ToolMessa
           </svg>
         </span>
       </button>
+
+      {artifact && previewAuto !== 'off' && (
+        <div className="tool-actions">
+          <button className="tool-action" type="button" onClick={() => store.requestPreview(artifact)}>
+            在面板中预览
+          </button>
+        </div>
+      )}
 
       {open && (
         <div className="tool-body">
