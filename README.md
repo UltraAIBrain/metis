@@ -17,7 +17,7 @@ Metis 是一个极简编码代理的桌面客户端：可双击启动、看得�
 | 上下文构造 | 把树上的当前路径还原成 provider 需要的消息序列（OpenAI / Anthropic 两套协议） |
 | 打断与插话 | 运行中可停止；追加消息可选**插话**（下一步注入）或**排队跟进**（任务结束后再提交，随时取回编辑） |
 | 上下文压缩 | 状态栏实时显示上下文占用；接近上限时一键把当前分支总结成**摘要新分支**（原分支完整保留，可切回）；剩余 ≤10% 且正常收尾时可自动压缩（可关）；CLI 同款 `/compact` |
-| MCP 接入 | 自研宿主连外部 MCP server（工具 / 资源 / 提示词，stdio / HTTP / SSE 三传输）；sampling 与 elicitation 反向请求经用户策略把关；项目级 `.metis/mcp.json` 仅在项目被信任后加载 |
+| MCP 接入 | 自研宿主连外部 MCP server（工具 / 资源 / 提示词，stdio / HTTP / SSE 三传输）；sampling 与 elicitation 反向请求经用户策略把关；项目级 `.metis/mcp.json` 只对确认过审批模式的项目加载 |
 | 错误分类 | 认证 / 限流 / 网络 / 上下文超限 / 服务端，分别给出可读提示与重试策略 |
 | 提供商档案 | 每家的 baseUrl、Key、模型缓存各自独立保存，切换厂商不会互相覆盖 |
 | 会话级模型 | 每个会话记住自己的提供商与模型，互不影响；新会话继承全局默认 |
@@ -29,7 +29,7 @@ Metis 是一个极简编码代理的桌面客户端：可双击启动、看得�
 
 **边界很明确**：不做内置 todo。内置工具刻意保持少而正交；**当内置工具不够用时，正道是接 MCP server
 （自研宿主，不引 SDK），而不是往内核加第 12 个工具**——外部工具命名空间化为
-`mcp__server__tool`，sampling 与 elicitation 反向请求按用户策略把关，项目级配置有信任门控。
+`mcp__server__tool`，sampling 与 elicitation 反向请求按用户策略把关，项目级配置有审批模式门控。
 子智能体（`task`）与计划型子任务（`plan` 类型）
 是当前仅有的"多代理"能力：子任务一次性派生、独立历史、汇报后即结束，不可再嵌套。
 
@@ -87,7 +87,7 @@ metis/
 │   ├── plugins.ts           # 插件宿主：清单、安装、启停、PreToolUse / afterTool 钩子
 │   ├── mcp.ts               # 自研 MCP 宿主：stdio / HTTP / SSE 三传输、OAuth、sampling / elicitation
 │   ├── mcp-elicit.ts        # MCP elicitation 表单桥（schema → 字段、超时回收）
-│   ├── trust.ts             # 项目信任决定（AGENTS.md / .metis 资源的门控）
+│   ├── project-approval.ts  # 项目审批模式（manual / auto / full）与项目资源门控
 │   ├── atomic-write.ts      # tmp + fsync + rename 原子写（临时名带 pid，双端共存安全）
 │   ├── file-lock.ts         # 跨进程文件锁（mkdir 占锁 + Atomics.wait 自旋）
 │   ├── github.ts            # GitHub 仓库 zip 下载 + URL 解析（含子目录）
@@ -95,6 +95,7 @@ metis/
     │   ├── projects.ts          # ProjectStore：projects.json、同目录唯一项目、旧会话按 cwd 归组
     │   ├── attachments.ts       # 附件暂存、类型/大小上限、请求期校验
     │   ├── workspace.ts         # 面板：git 变更 / diff / 目录树 / @ 引用搜索
+    │   ├── preview-server.ts    # HTML 预览：仅回环的静态服务器（随机 token + 路径守卫）
     │   ├── term.ts              # 面板内嵌终端：会话级持久 shell、UTF-8/GBK 解码
     │   ├── scheduler.ts         # 定时任务：cron 解析与 prompt 注入
     │   ├── session-search.ts    # 跨会话全文检索
@@ -238,8 +239,11 @@ blob 并注入 `node.exe`。Windows 上会先尝试 `signtool remove /s` 摘签�
 | `thinking` | 新会话的默认思考强度：`low` / `high` / `max`（默认 `high`）；会话可在顶栏单独覆盖 |
 | `maxTokens` | 输出上限；`0`（默认）= 自动跟随模型自身上限，推理模型的思考也计入 |
 | `autoCompact` | 剩余上下文 ≤10% 且回合正常收尾、队列空时自动压缩成摘要分支（默认开；设置 → 运行 可关） |
-| `projectTrust` | 项目级资源的信任策略：`ask`（默认，进入时询问）/ `always` / `never` |
 | `mcpSampling` | MCP server 反向采样策略：`ask`（默认，弹完整预览确认）/ `always` / `never` |
+
+项目**审批模式不属于全局配置**：每个项目在输入框下方单独选择（手动审批 / 自动审批 / 完全访问），
+存 `trust.json`，互不影响；**没有保存过时默认完全访问**（见 7.5）；含项目级资源却从未确认过的项目，
+首次运行时先弹一张确认卡再决定加载。
 
 `apiKey` 用系统密钥加密（Electron `safeStorage`），渲染进程永远看不到明文；
 若系统密钥不可用会退化为本地混淆，并在设置里如实标注。也支持环境变量兜底：
@@ -432,8 +436,9 @@ module.exports = {
 
 ### 7.4 MCP
 
-自研 MCP 宿主（不引 SDK）。用户级配置 `~/.metis/mcp.json`，项目级 `<cwd>/.metis/mcp.json`
-**仅在项目被信任后**加载（见 7.5）：
+自研 MCP 宿主（不引 SDK）。用户级配置 `~/.metis/mcp.json` 始终加载；项目级 `<cwd>/.metis/mcp.json`
+**只对确认过审批模式的项目加载**（见 7.5）——仓库里的配置不该在没有任何同意的情况下启动进程。
+stdio server 以独立进程组启动，重载与退出时终止整棵进程树（`npx` / `uvx` 包装器不会留下孤儿）：
 
 ```json
 { "mcpServers": { "demo": { "command": "node", "args": ["server.js"] } } }
@@ -453,14 +458,25 @@ module.exports = {
 - **设置 → MCP** 独立页签（与插件分离）：每个 server 的传输 / 工具数 / 工具名列表 / 连接错误 /
   授权链接，可整体重载；单个 server 失败只降级它自己，不影响主流程。
 
-### 7.5 项目信任与提示模板
+### 7.5 项目审批模式与提示模板
 
-- **项目信任**：项目目录里的 `AGENTS.md`、`.metis/prompts`、`.metis/skills`、`.metis/settings.json`
-  会注入模型行为，`.metis/mcp.json` 会启动本地进程——首次进入按全局策略（`ask` 默认 / `always` / `never`）
-  询问或放行，per-目录决定存 `trust.json`；无界面路径（`--print` / `--json` / `--rpc`）无人确认时按拒绝处理。
-  设置 → 运行 可切换全局策略并对当前项目立即信任 / 取消；终端版用 `/trust`。
+- **项目审批模式**（输入框下方 chip，按项目独立保存，互不影响）：
+  - **手动审批**：危险命令逐条确认；`rm` / `sudo` / 解释器入口等红线永不写入 allowlist。
+  - **自动审批**：可判定的危险命令直接执行，红线命令与含重定向/替换的不可判定命令仍询问。
+  - **完全访问**：不经审批，直接在本机运行（chip 显示警示色）；敏感文件 deny-read 仍不放开。
+
+  每个项目独立保存；**没有保存过时默认完全访问**。含项目级资源（`AGENTS.md`、`.metis/prompts`、
+  `.metis/skills`、`.metis/mcp.json`）却没确认过的项目，**首次运行先用一张确认卡问你**：
+  加载并手动审批 / 加载并完全访问 / 本次不加载。确认即保存审批模式，之后不再询问
+  （同时记下 `.metis/mcp.json` 的内容指纹，该文件之后新增或变化会重新询问）；
+  拒绝或没有提问通道（`--print` / `--rpc` 等无头模式）时本次不加载项目资源，bash 按手动审批兜底。
+  chip 在未确认时显示「待确认」，选择任一模式即确认。
+  per-目录决定存 `trust.json`（v1 的 `true` 读取时迁移为手动审批；`false` 被丢弃——含资源的项目
+  下次运行会重新询问，而不是静默放行）。
+  终端版用 `/trust manual|auto|full|reset`（`reset` 清掉决定、下次运行重新询问；旧参数 `allow` / `deny`
+  都按手动审批处理）。敏感文件读取策略仍由设置 → 运行控制，不随审批模式升级。
 - **提示模板**：`~/.metis/prompts/*.md` 与项目 `.metis/prompts/*.md` 各自变成一条斜杠命令
-  （项目模板覆盖同名用户模板，项目模板需项目被信任）。frontmatter 支持 `description` / `argument-hint`；
+  （项目模板覆盖同名用户模板，项目模板需项目设置了审批模式）。frontmatter 支持 `description` / `argument-hint`；
   参数展开 `$1`、`$@`、`$ARGUMENTS`、`${1:-默认值}`。模板就是纯文本提示词，适合固化常用任务开头。
 
 **数据目录**（统一在 `~/.metis`，三平台一致）
@@ -476,7 +492,8 @@ module.exports = {
 ├── plugins/<id>/               # 插件目录，一个插件一个文件夹
 ├── plugins.json                # 插件的启用状态
 ├── projects.json               # 项目记录（目录 → 项目，会话按 projectId 归组）
-├── trust.json                  # 项目信任决定（canonical cwd → 是否信任）
+├── trust.json                  # 项目审批模式（canonical cwd → manual / auto / full；缺省 full）
+├── allowlist.json              # 「允许并记住」白名单（按项目目录分组；不放工作目录，模型写不进去）
 ├── mcp.json                    # 用户级 MCP server 配置
 ├── mcp-tokens.json             # MCP OAuth token（safeStorage 加密）
 ├── prompts/                    # 提示模板（*.md → 斜杠命令）
@@ -510,7 +527,7 @@ module.exports = {
 | 会话卡片右键 | 重命名任务 / 克隆为独立会话 / 从资源管理器中打开 / 导出轨迹（Markdown / JSON）/ 置顶任务 / 删除会话；项目行右键：新建会话 / 重命名 / 打开目录 / 删除空项目 |
 | 顶栏 `面板` | 展开会话区右侧功能面板，动作都在面板内完成：**打开浏览器** = 面板内嵌浏览器（`<webview>`，带地址栏 / 前进后退 / 刷新 / 首页，切走再切回不丢页面；
 **链接点击开新选项卡**——target=_blank 与 window.open 会新建一个独立浏览器标签（各自 webview 与地址栏，
-标签芯片显示站点名），非 http(s) 一律拒绝）；**查看工作空间** = 面板内目录树（懒加载逐层展开、显示文件大小，点文件看对 HEAD 的 diff 或用系统程序打开）；**查看变更** = git 变更列表与差异；**查看轨迹** = 按回合检查运行轨迹（工具参数 / 结果 / 耗时 / 成败逐层展开，带刷新）；**打开终端** = 面板内嵌终端（会话级持久 shell，保留 cd 状态与历史；**点击终端区域直接输入**——
+标签芯片显示站点名），非 http(s) 一律拒绝）；**查看工作空间** = 面板内目录树（懒加载逐层展开、显示文件大小，点文件预览——markdown 渲染、**HTML 在应用内真实渲染**（主进程起仅绑定 127.0.0.1 的静态服务器，webview 加载，相对路径的 CSS/JS/图片可解析，带随机 token 防本机其它进程扫读，路径经 `resolveInside` 校验；可切「源码」页签、可刷新）、其它类型看对 HEAD 的 diff 或用系统程序打开）；**查看变更** = git 变更列表与差异；**查看轨迹** = 按回合检查运行轨迹（工具参数 / 结果 / 耗时 / 成败逐层展开，带刷新）；**打开终端** = 面板内嵌终端（会话级持久 shell，保留 cd 状态与历史；**点击终端区域直接输入**——
 输出末尾行内块状光标 + 闪烁动画，↑↓ 回溯输入历史，Ctrl+C 清行，支持 IME 与粘贴；
 **5 套配色主题**（浅色默认 / 纯黑 / 深蓝 / Solarized / 深色）与三档字号，圆角终端卡片，偏好记忆；全屏交互程序不支持；
 终端全链路 UTF-8（严格解码失败自动回退 GBK、解不出的字符丢弃），工具栏可切换 PowerShell 7 / 5.1 / cmd / bash，「自动」= 系统默认，
@@ -523,19 +540,30 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 ## 9. 稳定性设计
 
 - **路径守卫**：`resolveInside()` 以**当前会话的目录**为根，对每个文件操作做 `relative` 校验，`../` 与绝对路径越界一律拒绝；
-  对目标或最近存在的父目录做 `realpath` 解析，新建文件也不能通过符号链接或 junction 写到目录外；
+  对目标或最近存在的父目录做 `realpath` 解析，新建文件也不能通过符号链接或 junction 写到目录外；解析用 `realpathSync.native`，
+  Windows 的 8.3 短名（`ENV~1`）会先还原成真实文件名再做敏感文件判定；
   悬空链接和无法验证真实路径的目标拒绝访问；
   工作空间面板的变更差异与产物打开同样只允许目录内的相对路径（并做真实路径校验）。
 - **bash 不在路径守卫之内**：`bash` 在工作目录里起进程，但命令本身可以 `cd` 或用绝对路径读到目录外的东西
   ——这是"能跑构建 / 测试 / git"的前提，不是遗漏。越界拦截只对 `read` / `write` / `edit` 与面板操作生效；
   bash 侧只做凭据过滤（见下一条）。要限制代理的活动范围，就把项目指向只读或隔离的仓库。
 - **命令前置筛查**（判定与强制分离，对齐 Codex execpolicy）：执行前做保守拆解
-  （含重定向/命令替换的整条视为不可拆）+ 包装器解包（sudo/env，深度 8）+ 危险启发式
-  （`rm -rf` / `git push --force` / `git reset --hard` / 格式化 / `reg add` / 管道进解释器等）——
-  命中即弹 ask 卡片由你放行，「允许并记住」把**非解释器首 token** 记进项目 `.metis/allowlist.json`
-  （`bash -c` / `sudo` / `rm` / `python -c` 等红线永不入列）。判定层被打穿最多多一次确认，不是一次事故。
-- **敏感文件 deny-read**：`read` 默认拒绝 `.env*` / `*.pem` / `id_rsa*` / `*credential*` 类文件
-  （deny-read 是唯一不能通过升级获得的东西）；设置 → 运行 可调。
+  （含重定向/命令替换/换行的整条视为不可拆，**逐个后缀扫描**）+ 包装器解包（env / nice / time / xargs /
+  timeout / watch / flock / setsid / busybox… 连同它们的值选项与位置参数；`sudo` / `doas` 是终点，不越过）
+  + 命令名归一（取路径末段、去掉 `.exe` / `.cmd`、`python3.12` 归到 `python`）+ 危险启发式
+  （`rm -rf` / `git push --force` 与 `+refspec` / `git reset --hard` / `git checkout -- .` / `git restore` /
+  `git stash drop` / `git branch -D` / `git clean -f` / 格式化 / `reg add|delete|import` / 关机重启 /
+  `Remove-Item -Recurse` / `find -delete` / `管道进解释器` / `bash -o pipefail -c` · `cmd /c` ·
+  `powershell -ExecutionPolicy Bypass -Command` · `wsl` · `npx -c` · `eval` · `iex` 等内联执行入口）——
+  命中即弹 ask 卡片由你放行。分词器同时按 **POSIX / PowerShell / cmd 三种引号约定**各解析一遍并取并集：
+  转义引号、单引号、反斜杠不会把分隔符藏起来。超过 2000 字符的危险命令直接拒绝（卡片无法完整展示，
+  不给一键批准）。「允许并记住」把**触发危险的那条命令的真实命令头**记进 `~/.metis/allowlist.json`
+  （按项目目录分组，不放在模型写得进去的工作目录里；解释器 / 提权 / 删除原语 / 包装器 / `iex` / `wsl` /
+  `npx` 等红线永不入列）。审批答案按选项下标判定，自由输入里的否定词（如「不允许」）不会被当成允许。
+  提权只在命令位置判定（`grep sudo` 不算）。判定层被打穿最多多一次确认，不是一次事故。
+- **敏感文件 deny-read**：`read` / `edit` / `write` 默认拒绝 `.env*` / `*.pem` / `id_rsa*` / `*credential*`
+  类文件——edit 的 diff 回显与 write 的静默覆盖和 read 同一策略（deny-read 是唯一不能通过升级获得的东西）；
+  设置 → 运行 可调。
 - **凭据隔离**：bash 子进程**与 MCP stdio 子进程**的环境变量都会剔除名字带 KEY / TOKEN / SECRET /
   PASSWORD / CREDENTIAL 的条目，避免模型用 `env` 之类命令直接读走 API Key。
 - **fetch 只面向公网**：DNS 解析后拒绝私网 / 回环 / 链路本地 / 云 metadata（169.254.169.254），
@@ -599,7 +627,8 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   runner / 会话 / 工具 / 插件 / MCP / 记忆 / 轨迹 / 子智能体全部核心。流式渲染（文本直写、
   工具行 `⏺ name 参数` → `✓ 结果 · 耗时`、用量行与成本估算），运行中再输入排队注入（steering），
   也可排成任务结束后提交的跟进队列（`/queue` 管理）；`!cmd` 执行命令并把输出交给模型、`!!cmd` 只执行不进上下文。
-  Ctrl+C 只中止当前任务。输入 `/` 弹出**命令面板**（↑↓ 选择、Tab 补全、分页）。
+  Ctrl+C 只中止当前任务（`!cmd` 也吃得中止）；管道被下游关闭（EPIPE）、收到 SIGINT/SIGTERM 时同样会中止任务
+并收尾 MCP 连接与日志，不会留下孤儿进程。输入 `/` 弹出**命令面板**（↑↓ 选择、Tab 补全、分页）。
   命令：`/help /new /sessions /switch /login /logout /thinking /compact /retry /queue /attach /export /copy
   /session /branch /clone /label /labels /memory /tools /prompts /trust /reload /quit`；
   `/model` 已并入 `/login model`；`~/.metis/prompts/*.md` 与项目 `.metis/prompts/*.md` 自动变成斜杠命令。
@@ -632,8 +661,8 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 17. 破损工具参数拒绝执行、响应头等待有超时；
 18. 附件：图片/文本按类型暂存、文本内联进请求、删除会话时清理附件目录；
 19. 运行轨迹：按用户消息分段、收集工具往返与耗时、token 按回合聚合、Markdown 报告结构完整；
-20. 子智能体：task 派生 → 子循环真实执行工具 → 汇报作为结果写回、过程不落盘、统计进 meta 与轨迹；
-21. 子智能体进阶：同轮多 task 并行（两个 tool_start 先于首个 tool_end）、进度事件发出且不落盘；
+20. 子智能体：task 派生 → 子循环真实执行工具 → 汇报作为结果写回、过程写入独立子过程文件（主历史不混入、8KB 截断）、统计进 meta 与轨迹；
+21. 子智能体进阶：同轮多 task 并行（两个 tool_start 先于首个 tool_end）、进度事件不混入主历史；
 22. 子类型与子过程：explore 无写类工具、子过程落盘并被轨迹 JSON 关联、删除会话时清理；
 23. 记忆：append 写入带日期、新会话 system 注入记忆、rewrite 全量覆盖、删会话不误删记忆；
 24. MemoryGraph 与全息：append 自动分配 id、link 建边、related 打分召回 + 图扩展、全息记录会话来源、rewrite 清理失效边；
@@ -669,7 +698,8 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
     （frontmatter、`${1:-默认}` 参数展开、项目 scope 覆盖同名）。
 39. 压缩管线与自动压缩：`serializeConversation` / `extractFileOperations` / `fileOperationsSection` 单测；
     端到端用接近窗口上限的 usage 触发摘要新分支、保留近期消息与最终回答；`autoCompact=false` 不触发。
-40. 项目资源信任：资源检测、`ask` 无决定时默认拒绝、allow 后生效、清除决定回落 ask。
+40. 项目审批模式：资源检测（含项目 MCP）、v1 迁移（true → manual、false → 默认 full）、
+    默认 full、设置/清除、AGENTS.md 加载门控；[51] 审批判定表驱动（manual / auto / full × 红线 / opaque / allowlist）。
 41. 分支摘要与标签：`switchBranchWithSummary` 生成「分支摘要」消息、follow-up 队列语义、
     会话克隆（含标签与来源）、标签持久化。
 42. MCP：stdio 工具（initialize / tools 列表 / tools/call、`mcp__server__tool` 命名空间、坏配置报 error）、
@@ -687,6 +717,32 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
     路径穿越 / 大写等非法 id 拒绝且目录外无写入、删除后读取报错可读。
 50. 定时任务工具（`[50]`）：对话创建（绑定当前会话）、list 只见本会话、update 改 cron 与启停、
     非法 cron 拒绝、跨会话 update/delete 拒绝、落盘与设置页同源、删除后列表为空。
+52. HTML 预览服务器（`[52]`）：仅绑定 127.0.0.1、HTML 按页面类型返回、相对子路径资源可解析、
+    目录请求落到 index.html、`%2e%2e` 编码越界拒绝、错误 token / 未知会话 / 缺失文件 404；
+    隐藏文件、凭据类文件与 `.git` 等工具目录 404（被预览页面能读到 URL 里的 token，这类路径不对它开放）。
+53. 错误收尾（`[53]`）：运行中出错时遗留的 steering 消息落盘保留而不是被新 run 反复重放（不产生第二个 run_end），
+    用户侧收到"本轮出错了"提示；正常收尾的竞态残留仍交给下一个 run。
+54. MCP sampling 归属（`[54]`）：按发起连接的会话选择绑定的模型、把通知投递到该会话，
+    并复用该会话的 abort signal（用户按 Esc 可中断）；无归属时退回全局默认。
+55. 跨进程缓存（`[55]`）：另一个 SessionStore 实例以原子写等长改写 meta 并把 mtime 拨回原值后，
+    本实例仍能依 inode 变化读到最新内容。
+56. 安全回归（`[56]`）：重定向后藏的命令、bash 转义引号、cmd 撇号、`bash -c` / `cmd /c` 内联执行都会触发询问，
+    带参数的解释器脚本不误判；白名单落在数据目录并按项目隔离、「记住」记的是危险段的 token；
+    自由输入「不允许」按拒绝处理；edit / write 与 read 同一敏感文件策略；
+    项目级资源首次确认的拒绝 / 无提问通道 / 确认 / 已确认四种路径（AGENTS.md 注入与否、模式是否保存、确认事件）。
+57. 子智能体截断保护（`[57]`）：子任务的工具调用被长度上限截断时不执行，补可重发的错误结果并继续。
+58. 配置写路径（`[58]`）：两个实例共用 config.json，后写者（窗口状态 / 目录记忆）不覆盖先写者的模型与会话指针。
+59. 命令筛查规则表（`[59]`）：包装器（xargs / timeout / nice / env / flock / su…）解包后的真实命令头被记录；
+    值选项后的内联开关（`bash -o pipefail -c`、`powershell -ExecutionPolicy Bypass -Command`）、带扩展名 /
+    全路径 / 版本号的解释器（`cmd.exe /c`、`/bin/bash -c`、`python3.12 -c`）、`wsl` / `npx -c` / `eval` / `iex`
+    在手动与自动审批下都询问；`git checkout -- .` / `restore` / `stash drop` / `branch -D` / `push +refspec` /
+    `clean --force` 等在手动审批下询问；常见开发命令不误报；包装器与内联入口永不入白名单。
+60. 路径别名（`[60]`）：Windows 8.3 短名（`ENV~1`）读 `.env` 被拒绝（本机未启用短名时跳过）；预览对 `%5C`
+    藏起来的嵌套 `.git`、`.npmrc` 与指向 `.git` 的目录链接一律 404。
+61. 审批卡片与确认指纹（`[61]`）：超过 2000 字符的危险命令直接拒绝而不弹截断的卡片，未超长的完整可见；
+    保存 MCP token 只替换自己的条目；`.metis/mcp.json` 变化后重新询问，确认后恢复加载。
+62. 渲染层（ui-e2e / Electron 冒烟）：慢命令执行期间显示工具名与「执行中」气泡，结束后实时行消失；
+    提问卡片弹出即聚焦首个选项，收起「其他」输入框后焦点回到按钮，Esc 按「没有回答」回填而不是中止任务。
 
 边界与并发回归（smoke 输出 `[34]`，拆在 `scripts/boundary-regressions.ts` / `system-regressions.ts` /
 `agent-regressions.ts`）：路径守卫的新文件 / 多级父目录 / 悬空链接越界、并发提问各自关闭一次、
@@ -714,7 +770,7 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
   仍不建议两端同时对同一个会话发消息。
 - 一个项目绑定一个目录；需要同时处理两套代码就建两个项目。
 - 插件在主进程内运行，没有沙箱与权限提示；只装可信来源。
-- MCP server 同样在本机运行（stdio 是子进程、HTTP 可访问网络）；项目级 `.metis/mcp.json` 有信任门控，
+- MCP server 同样在本机运行（stdio 是子进程、HTTP 可访问网络）；项目级 `.metis/mcp.json` 有审批模式门控，
   用户级 `mcp.json` 由你自己保管——同样只配信任来源。
 - 从 GitHub 安装只支持公开仓库（没有配 token 的地方），私有仓库请先下载到本地再装。
 - **不设步数上限**：一轮任务跑多少步由模型自己决定，循环的终止条件只有「模型不再调用工具」和用户 `Esc`。
@@ -770,4 +826,10 @@ Windows 上优先探测 PowerShell 7（含 Microsoft Store 版，位于 WindowsA
 - 模型列表依赖服务商提供 `GET /models`；部分网关禁用了该接口，此时只能手动输入模型名。
 - 一个提供商档案绑定一套 baseUrl + Key；同一厂商的多账号可各建一个自定义档案。
 - 未做代码高亮，diff 与代码块使用等宽字体呈现。
+- **命令筛查是黑名单启发式，不是沙箱**：文件形式的解释器执行（`python x.py`、`sh a.sh`、`node x.js`）
+  不触发询问——否则手动模式下每次跑测试都要确认；`find -delete`、PowerShell 的等价写法等也不在启发式内。
+  手动审批的价值是「明显危险的动作会停下来」，不是把本机锁死。
+- **预览服务器与被预览页面**：页面本身能从 URL 读到 token，因此项目内**非隐藏、非敏感**的文件对它可读；
+  隐藏文件 / 凭据类文件 / `.git` 等工具目录不开放，且按解析后的真实路径判定——`%5C` 反斜杠、
+  8.3 短名、项目内的目录链接都藏不住。预览来源不可信的 HTML 前先想清楚这一点。
 - 图标只有静态 SVG 源，没有做 macOS 的 `.icns`（需要在 mac 上跑一次 `electron-builder` 才会生成）。
