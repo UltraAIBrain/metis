@@ -76,8 +76,8 @@ export function tokenText(n: number): string {
     const millions = n / 1_000_000
     return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`
   }
-  // k 分支会四舍五入：999_500 以上先进位成 M，避免输出 "1000k"
-  if (n >= 999_950) return `${(n / 1_000_000).toFixed(1)}M`
+  // k 分支会四舍五入：999_500 以上 Math.round 已进位成 1000，先转成 M，避免输出 "1000k"
+  if (n >= 999_500) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1000) {
     const thousands = n / 1000
     return `${thousands >= 10 ? Math.round(thousands) : thousands.toFixed(1)}k`

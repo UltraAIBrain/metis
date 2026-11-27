@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { terminalSafe } from './format'
 
 /**
  * 提示模板（pi prompt templates 的最小移植）：
@@ -120,12 +121,9 @@ function unquote(value: string): string {
   return trimmed
 }
 
-/** 模板元数据会进入终端渲染，先去掉 ANSI/控制字符，避免恶意模板破坏界面。 */
+/** 模板元数据会进入终端渲染：复用终端渲染的同一套清洗（含 C1 与双向控制符），再折叠成单行。 */
 function safeText(value: string): string {
-  return unquote(value)
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-    .replace(/[\x00-\x1f\x7f]/g, ' ')
+  return unquote(terminalSafe(value))
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -186,8 +184,12 @@ function loadDir(dir: string, scope: 'user' | 'project'): { templates: PromptTem
   for (const entry of entries) {
     if (!entry.name.toLowerCase().endsWith('.md')) continue
     const filePath = join(dir, entry.name)
+    const isSymlink = entry.isSymbolicLink()
+    // 项目目录来自不可信仓库：符号链接可指向 .metis/prompts 之外的任意文件，不跟随。
+    // 用户目录是自己维护的（dotfiles 常用符号链接组织模板），仍然跟随。
+    if (isSymlink && scope === 'project') continue
     let isFile = entry.isFile()
-    if (entry.isSymbolicLink()) {
+    if (isSymlink) {
       try {
         isFile = statSync(filePath).isFile()
       } catch {

@@ -468,8 +468,9 @@ async function runShellShortcut(line: string): Promise<void> {
       }
     )
     write(`${terminalSafe(result.content)}\n`)
-    // 被中止或被拒绝的命令不再交给模型：用户刚按了 Ctrl+C，不该反过来开一轮
-    if (controller.signal.aborted || result.content.includes('用户拒绝')) {
+    // 被中止或被拒绝的命令不再交给模型：用户刚按了 Ctrl+C，不该反过来开一轮。
+    // 拒绝时 bash 工具的返回固定以这句开头；只搜「用户拒绝」会误伤自身输出含该词的命令
+    if (controller.signal.aborted || (result.isError && result.content.startsWith('用户拒绝了这条命令'))) {
       replPrompt()
       return
     }
@@ -2221,7 +2222,7 @@ async function handleCommand(line: string): Promise<boolean> {
       if (copyToClipboard(text)) {
         write(`${c.green('已复制最后一条回答')} ${c.dim(`（${text.length} 字符）`)}\n`)
       } else {
-        write(`${c.yellow('系统剪贴板不可用；回答如下：')}\n${text}\n`)
+        write(`${c.yellow('系统剪贴板不可用；回答如下：')}\n${terminalSafe(text)}\n`)
       }
       return true
     }
@@ -2438,7 +2439,7 @@ async function handleCommand(line: string): Promise<boolean> {
         config.setLastSession(sessionId)
         resetRunRenderState()
         write(`${c.green('已克隆为独立会话')}：${c.cyan(cloned.id)}\n`)
-        write(`  ${c.dim(`${cloned.title} · 原会话仍保留`)}\n`)
+        write(`  ${c.dim(`${terminalSafe(cloned.title)} · 原会话仍保留`)}\n`)
       } catch (err) {
         write(`${c.red('克隆会话失败：' + (err as Error).message)}\n`)
       }
@@ -2721,7 +2722,7 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     const value = args[i + 1]
     return value && !value.startsWith('-') ? value : undefined
   }
-  // 认不出的启动参数直接点名，避免拼错时被静默忽略
+  // 认不出的启动参数直接点名，避免拼错时被静默忽略；裸位置参数（如 metis hello）同样没有对应用法
   const KNOWN_FLAGS = new Set([
     '--new',
     '--session',
@@ -2742,7 +2743,6 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
   ])
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
-    if (!/^--?[a-z]/.test(a)) continue
     if (KNOWN_FLAGS.has(a)) {
       // 带值的参数：跳过后面的值（--resume 的值可选，只有非 - 开头才算）
       if (a === '--session' || a === '--dir' || a === '--home' || a === '--print') i++

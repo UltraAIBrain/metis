@@ -56,6 +56,13 @@ function asString(v: unknown): string {
   return typeof v === 'string' ? v : ''
 }
 
+/** 服务商返回的 id / 名称会原样显示在终端与设置页：剥掉控制字符，防止注入 ANSI/OSC 序列。 */
+function cleanText(v: unknown): string {
+  return asString(v)
+    .replace(/[\x00-\x1f\x7f\u0080-\u009f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+}
+
 const INPUTS = new Set<ModelInput>(['text', 'image', 'file', 'audio', 'video'])
 
 function positive(v: unknown): number | undefined {
@@ -150,13 +157,14 @@ function normalizeOpenAI(payload: unknown): ModelOption[] {
 
   for (const item of list) {
     if (typeof item === 'string') {
-      out.push({ id: item })
+      const id = cleanText(item)
+      if (id) out.push({ id })
       continue
     }
     const obj = item as Record<string, unknown>
-    const id = asString(obj.id) || asString(obj.name) || asString(obj.model)
+    const id = cleanText(obj.id) || cleanText(obj.name) || cleanText(obj.model)
     if (!id) continue
-    const owned = asString(obj.owned_by)
+    const owned = cleanText(obj.owned_by)
     const created = typeof obj.created === 'number' ? new Date(obj.created * 1000).toISOString().slice(0, 10) : ''
     out.push(
       withMeta(id, { id, hint: [owned, created].filter(Boolean).join(' · ') || undefined }, apiMeta(obj))
@@ -172,13 +180,14 @@ function normalizeAnthropic(payload: unknown): ModelOption[] {
 
   for (const item of list) {
     if (typeof item === 'string') {
-      out.push({ id: item })
+      const id = cleanText(item)
+      if (id) out.push({ id })
       continue
     }
     const obj = item as Record<string, unknown>
-    const id = asString(obj.id)
+    const id = cleanText(obj.id)
     if (!id) continue
-    out.push(withMeta(id, { id, label: asString(obj.display_name) || undefined }, apiMeta(obj)))
+    out.push(withMeta(id, { id, label: cleanText(obj.display_name) || undefined }, apiMeta(obj)))
   }
   return out
 }
