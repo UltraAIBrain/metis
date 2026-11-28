@@ -5,7 +5,7 @@
  *
  * 启动：metis [--new] [--session <id>] [--dir <工作目录>]
  */
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import readline from 'node:readline'
 import { spawnSync } from 'node:child_process'
@@ -47,7 +47,8 @@ import {
   padDisplay,
   setExtraCommands,
   slashCompleter,
-  suggestCommands
+  suggestCommands,
+  type SlashMenu
 } from './slash'
 import {
   clearProjectApproval,
@@ -163,6 +164,15 @@ let rlRef: readline.Interface | null = null
 let sigintPending = false
 /** 下一次回车按「排队跟进」而不是「插话」提交（Alt+Enter 置位） */
 let nextSubmitFollowUp = false
+/** 命令面板补全了需要参数的命令、或 Ctrl+J 插入换行：readline 紧接着 emit 的 line 只用来恢复输入行，不提交。 */
+let suppressNextLine = false
+/** Ctrl+J 要恢复成的多行内容（含光标位置与按键前的历史长度）；命令面板路径下为 null。 */
+let multilineRestore: { line: string; cursor: number; historyLength: number } | null = null
+/** 粘贴的多行文本：readline 会把它拆成多次 line emit，这里先攒着，整批处理完后合并回一条多行草稿。 */
+let pasteLines: string[] | null = null
+/** 这一批粘贴里被 readline 当成回车的行合计占用的终端行数：结束时要从那里回到原提示符行。 */
+let pasteRows = 0
+let pasteTimer: NodeJS.Timeout | null = null
 /** `!cmd` 正在执行的命令：Ctrl+C 要能中止它，否则只能等它自己结束 */
 let bangAbort: AbortController | null = null
 /** 已决定退出：此后的 prompt 都跳过，免得"再见"后面再冒出一个 › */
@@ -230,12 +240,19 @@ function isRunning(): boolean {
 
 /* ---------------- 事件渲染 ---------------- */
 
+/** 输入回显占用的终端行数：按列宽折行估算；Ctrl+J 的换行各占一行（续行从第 0 列起，与 readline 自己重绘一致）。 */
+function inputLineRows(line: string, promptWidth = 2): number {
+  const columns = Math.max(1, process.stdout.columns || 100)
+  const segments = terminalSafe(line).replace(/\r/g, '').replace(/\t/g, '  ').split('\n')
+  return segments.reduce(
+    (rows, seg, index) => rows + Math.max(1, Math.ceil((displayWidth(seg) + (index === 0 ? promptWidth : 0)) / columns)),
+    0
+  )
+}
+
 /** readline 回车后会留在下一行；清掉上一块输入回显，避免用户消息出现两次。 */
 function clearInputEcho(line: string, promptWidth = 2): void {
-  const columns = process.stdout.columns || 100
-  // readline 可能收到粘贴的控制字符/制表符；按终端实际显示宽度估行，避免清行错位。
-  const visibleLine = terminalSafe(line).replace(/\r/g, '').replace(/\t/g, '  ')
-  const rows = Math.max(1, Math.ceil((promptWidth + displayWidth(visibleLine)) / Math.max(1, columns)))
+  const rows = inputLineRows(line, promptWidth)
   write(`\x1b[${rows}A`)
   for (let i = 0; i < rows; i++) {
     write('\r\x1b[2K')
@@ -702,12 +719,120 @@ function writeCommandSuggestions(prefix: string): void {
 const SLASH_MENU_ROWS = SLASH_MENU_PAGE_SIZE + 1
 let slashSelected = 0
 let slashMenuLine = ''
+/** Esc 主动收起面板时的输入行：内容没变就不再自动弹出，避免 readline 的 escape 按键把它重新画出来。 */
+let slashMenuDismissedLine: string | null = null
 /** 菜单打开期间暂时卸掉历史，↑/↓ 只用于选择命令，不会把长历史行画进输入区。 */
 let suspendedHistory: string[] | null = null
 let suspendedHistoryIndex = -1
 
 function editorState(): { line: string; cursor: number; historyIndex: number; history: string[] } | null {
   return rlRef as unknown as { line: string; cursor: number; historyIndex: number; history: string[] } | null
+}
+
+/** 一次 stdin 块里带换行、且还有别的字符（或不止一个换行）= 粘贴；单独的 \r / \x1b\r 是按键，不算。 */
+function isPasteChunk(bytes: Buffer): boolean {
+  if (bytes.length < 2) return false
+  // 去掉转义序列时要用 s 标志：`.` 默认不匹配换行，否则 ESC+CR（Alt+Enter）会被当成粘贴。
+  const text = bytes.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b./gs, '')
+  return /[\r\n]/.test(text) && (text.replace(/[\r\n]/g, '').length > 0 || /[\r\n][\r\n]/.test(text))
+}
+
+/** 粘贴批次结束：把攒下的行和编辑器里剩下的最后一行拼成一条多行草稿，回到原提示符行重画。 */
+function finishPaste(): void {
+  const lines = pasteLines
+  pasteLines = null
+  if (!lines) return
+  const editor = editorState()
+  if (!editor) return
+  // 运行中的排队输入没有回显（readline 输出被屏蔽），没有行需要清
+  const echoHidden = runner.isRunning(sessionId) && !pendingAsk && !pendingElicit && !loginPendingKey && !loginPicker
+  if (!echoHidden) {
+    // readline 每次 _line() 都把光标移到输入行下方：退回原提示符行，清掉粘贴过程留下的全部行
+    write(`\x1b[${pasteRows}A\r\x1b[J`)
+  }
+  restoreDraft([...lines, editor.line].join('\n'))
+  if (!echoHidden) {
+    promptVisible = false
+    promptMode = ''
+    replPrompt()
+  }
+}
+
+/* ---------------- @文件引用（与 Claude Code / Codex 一致） ---------------- */
+
+/** `@` 只有在行首或空白之后才是文件引用（邮箱、句内 @ 不算）；匹配到空白为止。 */
+const FILE_REF_RE = /(^|\s)@([^\s@]+)/g
+const FILE_REF_COMPLETER_RE = /(^|\s)@([^\s@]*)$/
+
+/**
+ * Tab 补全行尾的 `@路径`：列当前目录（目录补 `/`）。
+ * readline 的契约：候选是整行替换文本，第二项是传进来的整行（公共前缀在它的基础上续写）。
+ */
+function fileRefCompleter(line: string): [string[], string] {
+  const match = FILE_REF_COMPLETER_RE.exec(line)
+  if (!match) return [[], line]
+  const token = match[0].trimStart()
+  const typed = match[2]
+  const base = typed.slice(0, typed.lastIndexOf('/') + 1)
+  const prefix = typed.slice(base.length)
+  let entries: string[]
+  try {
+    entries = readdirSync(resolve(base || '.'))
+  } catch {
+    return [[], line]
+  }
+  const head = line.slice(0, line.length - token.length)
+  const hits: string[] = []
+  for (const name of entries) {
+    if (!name.startsWith(prefix) || name === 'node_modules' || name === '.git' || /\s/.test(name)) continue
+    // 没输入前缀时先藏起点文件，输入 `@.` 后再展示
+    if (!prefix.startsWith('.') && name.startsWith('.')) continue
+    let isDir = false
+    try {
+      isDir = statSync(resolve(base || '.', name)).isDirectory()
+    } catch {
+      continue
+    }
+    hits.push(`${head}@${base}${name}${isDir ? '/' : ''}`)
+    if (hits.length >= 50) break
+  }
+  return [hits, line]
+}
+
+/** 把 `@路径` 对应的文件暂存为附件；不存在 / 非普通文件 / 空文件 / 超限 / 不支持类型都返回 null。 */
+function stageFileRef(rawPath: string): Attachment | null {
+  const file = resolve(rawPath)
+  if (!existsSync(file)) return null
+  const info = statSync(file)
+  if (!info.isFile() || info.size === 0) return null
+  const name = basename(file)
+  const mime = pickMime(name)
+  try {
+    if (info.size > attachmentLimit(name, mime)) return null
+  } catch {
+    return null
+  }
+  return stageAttachment(sessionId, name, mime, new Uint8Array(readFileSync(file)))
+}
+
+/** 展开消息里的 `@文件`：能作为附件的并入附件列表（同一路径只加一次，总数受 MAX_ATTACHMENTS 限制），原文保留给模型。 */
+function collectFileRefs(text: string, existing?: Attachment[]): { attachments: Attachment[] | undefined; failed: string[] } {
+  const attachments = existing ? [...existing] : []
+  const failed: string[] = []
+  const seen = new Set<string>()
+  for (const match of text.matchAll(FILE_REF_RE)) {
+    const rawPath = match[2]
+    if (seen.has(rawPath)) continue
+    seen.add(rawPath)
+    if (attachments.length >= MAX_ATTACHMENTS) {
+      failed.push(`@${rawPath}（附件数已达上限）`)
+      continue
+    }
+    const att = stageFileRef(rawPath)
+    if (att) attachments.push(att)
+    else failed.push(`@${rawPath}`)
+  }
+  return { attachments: attachments.length ? attachments : undefined, failed }
 }
 
 function suspendHistory(): void {
@@ -832,6 +957,14 @@ function updateSlashMenu(): void {
     return
   }
   const line = rlRef.line
+  // Esc 收起面板后，readline 仍会把那次 Esc 报成 keypress（走这里）；输入没变就不该重新弹出。
+  if (slashMenuDismissedLine !== null) {
+    if (line === slashMenuDismissedLine) {
+      closeSlashMenu()
+      return
+    }
+    slashMenuDismissedLine = null
+  }
   const rows = process.stdout.rows || 24
   const columns = process.stdout.columns || 100
   const layoutInvalid = rows < 12 || 2 + displayWidth(line) > columns - 8
@@ -863,33 +996,67 @@ function moveSlashSelection(key: 'up' | 'down', originalLine: string): void {
   if (menu?.total) {
     slashSelected = key === 'up' ? (slashSelected - 1 + menu.total) % menu.total : (slashSelected + 1) % menu.total
   }
-  updateSlashMenu()
+  // readline 已同步重绘过输入行；这里只重画面板一次，不再额外写输入行（否则每键擦写两遍）。
+  paintSlashMenu(originalLine)
 }
 
-/** Tab：不交给 readline 重绘候选，直接把当前高亮项补到输入行。 */
+function applySlashPick(menu: SlashMenu | null, line: string, repaint = true): string | null {
+  const picked = menu?.selectedName
+  if (!menu || !picked || /\s/.test(line)) return null
+  const editor = editorState()
+  if (!editor) return null
+  const next = menu.selectedArgsRequired ? `${picked} ` : picked
+  editor.line = next
+  editor.cursor = next.length
+  if (repaint) paintPanel(() => write(`\r\x1b[2K${PROMPT}${next}`))
+  return next
+}
+
+/** Tab：不交给 readline 重绘候选，直接把当前高亮项补到输入行（不执行）。 */
 function completeSlashSelection(): void {
   if (!slashMenuOpen || !rlRef) return
-  const line = rlRef.line
-  const menu = buildSlashMenu(line, slashSelected, process.stdout.columns || 100)
-  const picked = menu?.selectedName
-  if (!picked || line === picked) return
   const editor = editorState()
   if (!editor) return
-  editor.line = picked
-  editor.cursor = picked.length
-  paintPanel(() => write(`\r\x1b[2K${PROMPT}${picked}`))
-  updateSlashMenu()
+  // TERM=dumb 的终端（非 win32）走 readline 的 _ttyWriteDumb：Tab 不经 completer、直接插进行缓冲，
+  // 这里把混进来的 \t 剔掉再补全；正常终端下 completer 已返回空，不会出现 \t。
+  if (editor.line.includes('\t')) {
+    editor.line = editor.line.replace(/\t/g, '')
+    editor.cursor = editor.line.length
+  }
+  const line = editor.line
+  const menu = buildSlashMenu(line, slashSelected, process.stdout.columns || 100)
+  if (!menu?.selectedName || line === menu.selectedName) {
+    // 已是完整命令：readline 仍会把 \t 插进输入行并把光标推到下一制表位，重画一次收回来。
+    editor.line = line
+    editor.cursor = line.length
+    paintPanel(() => write(`\r\x1b[2K${PROMPT}${line}`))
+    return
+  }
+  const next = applySlashPick(menu, line)
+  // 已经补成完整命令名：没有可选项了，收起面板；需要参数的停在参数位、同样收起。
+  if (next && (menu.selectedArgsRequired || next === menu.selectedName)) closeSlashMenu()
+  else updateSlashMenu()
 }
 
-/** 回车时把当前高亮命令补全为最终命令；参数仍需用户自己输入。 */
+/** 回车：把当前高亮命令补全为最终命令；需要参数的命令只停在参数位，不执行。 */
 function acceptSlashSelection(): void {
   if (!slashMenuOpen || !rlRef) return
   const line = rlRef.line
   const columns = process.stdout.columns || 100
   const menu = buildSlashMenu(line, slashSelected, columns)
   const picked = menu?.selectedName
-  closeSlashMenu()
-  if (!picked || /\s/.test(line) || line === picked) return
+  if (!picked || /\s/.test(line) || line === picked) {
+    closeSlashMenu()
+    return
+  }
+  // 需要参数：补全后留在输入行，下一次回车才执行。输入行由 line 处理统一重画。
+  if (menu?.selectedArgsRequired) {
+    closeSlashMenu()
+    applySlashPick(menu, line, false)
+    // readline 随后仍会 emit 这次回车：在 line 处理里丢弃，只恢复输入行。
+    suppressNextLine = true
+    return
+  }
   const editor = editorState()
   if (!editor) return
   editor.line = picked
@@ -909,6 +1076,49 @@ function promptWidthForMode(mode: 'login' | 'key' | 'ask' | 'normal'): number {
   if (mode === 'key') return 10
   if (mode === 'ask') return 5
   return 2
+}
+
+/** 按名字在 readline 原型链上找内部符号（名字在不同小版本间不变，位置会变）。 */
+function readlineSymbol(name: string): symbol | undefined {
+  let proto: object | null = Object.getPrototypeOf(readline.Interface.prototype)
+  while (proto && proto !== Object.prototype) {
+    const found = Object.getOwnPropertySymbols(proto).find((symbol) => String(symbol) === name)
+    if (found) return found
+    proto = Object.getPrototypeOf(proto)
+  }
+  return undefined
+}
+
+/** readline 内部的 setLine：它会把含换行的缓冲标记成多行，续行加「| 」前缀，并按行维护光标位置。 */
+const RL_SET_LINE = readlineSymbol('Symbol(_setLine)')
+
+/** 这一次回车提交的缓冲是否处于 readline 的多行状态（决定 line 事件里的行序要不要反过来）。 */
+let submitInMultiline = false
+
+/** 兜底：拿不到 readline 内部方法时自己按 \r\n 重画（readline 会把续行接在上一行末尾）。 */
+function paintDraftLine(line: string): void {
+  paintPanel(() => write(`\r\x1b[2K${rlRef?.getPrompt() ?? PROMPT}${line.replace(/\n/g, '\r\n')}`))
+}
+
+/**
+ * 把整行草稿写回编辑器并重画。交给 readline 的 setLine 时，多行草稿的续行与历史回溯里的多行条目
+ * 长得一样（「| 」前缀），后续的退格 / 左右移动也由 readline 自己按行计算光标。
+ */
+function restoreDraft(line: string, cursor = line.length): void {
+  const editor = editorState()
+  if (!editor) return
+  if (RL_SET_LINE) {
+    ;(rlRef as unknown as Record<symbol, (value: string) => void>)[RL_SET_LINE](line)
+    editor.cursor = cursor
+    // 调用前已经用转义序列把光标收回输入首行，readline 记的行号要跟着归零，否则重画会多挪几行。
+    ;(rlRef as unknown as { prevRows?: number }).prevRows = 0
+    // 必须保留光标：prompt() 默认把 cursor 归零，多行草稿会被当成从行首编辑。
+    rlRef?.prompt(true)
+    return
+  }
+  editor.line = line
+  editor.cursor = cursor
+  paintDraftLine(line)
 }
 
 function replPrompt(): void {
@@ -939,7 +1149,8 @@ function replPrompt(): void {
   // 当前会话还在跑时不要抢着画输入行（ask 需要回答提示符是例外）。
   if (mode === 'normal' && runner.isRunning(sessionId)) return
   slashPanelReserved = false
-  rlRef?.prompt()
+  // 保留光标：粘贴合并 / 多行草稿回来时缓冲区里已有内容，归零会把光标跳到行首。
+  rlRef?.prompt(true)
   promptVisible = true
   promptMode = mode
 }
@@ -1486,12 +1697,35 @@ function bindAskBridge(): void {
   })
 }
 
-/** 把一行输入当作 ask 的回答：数字 = 选编号，其余 = 自由文本 */
+/** 审批类选项的常见别名：让 yes / y / 允许 / allow 这类自由文本也能被正确识别。 */
+const ASK_YES_WORDS = new Set(['y', 'yes', 'allow', 'ok', '好', '是', '允许', '同意', '执行', '继续'])
+const ASK_NO_WORDS = new Set(['n', 'no', 'deny', 'reject', 'cancel', '否', '不', '拒绝', '取消', '不执行', '停止'])
+
+/** 把用户输入映射到选项下标：编号 → 原文（忽略大小写）→ yes/no 别名（首/末项）→ -1 */
+function resolveAskOption(options: string[], text: string): number {
+  const raw = text.trim()
+  if (!raw) return -1
+  const n = Number(raw)
+  if (Number.isInteger(n) && n >= 1 && n <= options.length) return n - 1
+  const lower = raw.toLowerCase()
+  const exact = options.findIndex((option) => option.trim().toLowerCase() === lower)
+  if (exact >= 0) return exact
+  // yes / no 别名要先于子串匹配（否则 "y" 会先命中 "Deny"）：
+  // 优先选以该词开头的选项（如 "Allow once"），没有时按惯例取首项（允许）/ 末项（拒绝）
+  const yesAlias = ASK_YES_WORDS.has(lower)
+  if (yesAlias || ASK_NO_WORDS.has(lower)) {
+    const labeled = options.findIndex((option) => option.trim().toLowerCase().startsWith(lower))
+    if (labeled >= 0) return labeled
+    return yesAlias ? 0 : options.length - 1
+  }
+  return options.findIndex((option) => option.toLowerCase().includes(lower))
+}
+
+/** 把一行输入当作 ask 的回答：编号 / 选项原文 / yes-no 别名 → 选编号，其余 = 自由文本 */
 function answerPendingAsk(ask: CliAsk, text: string): void {
   pendingAsk = null
   rlRef?.setPrompt(PROMPT)
-  const n = Number(text)
-  const index = Number.isInteger(n) && n >= 1 && n <= ask.options.length ? n - 1 : -1
+  const index = resolveAskOption(ask.options, text)
   if (!answerAsk(ask.callId, index, index >= 0 ? ask.options[index] ?? '' : text)) {
     write(`  ${c.dim('（该提问已失效）')}\n`)
   }
@@ -2702,7 +2936,12 @@ async function pickSession(pool: SessionSummary[]): Promise<SessionSummary | nul
   })
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
   try {
-    const answer = await new Promise<string>((resolveP) => rl.question('  编号 › ', resolveP))
+    const answer = await new Promise<string>((resolveP) => {
+      // Ctrl+C：readline 关闭接口但不回调 question，没有兜底 Promise 会永远挂起。
+      rl.on('SIGINT', () => resolveP(''))
+      rl.on('close', () => resolveP(''))
+      rl.question('  编号 › ', resolveP)
+    })
     const index = Number(answer.trim()) - 1
     if (!Number.isInteger(index) || index < 0 || index >= Math.min(pool.length, 20)) return null
     return pool[index]
@@ -2907,6 +3146,7 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
   write(`  ${c.cyan('▌')} ${c.bold('metis')} ${c.dim(`终端版 v${pkg.version}`)}\n`)
   write(`  ${c.dim('常用操作')}  直接输入任务 · / 命令菜单 · /login 模型 · /sessions 会话\n`)
   write(`  ${' '.repeat(10)}Ctrl+C 中断 · Ctrl+D 退出 · 运行中 Enter 插话 / Alt+Enter 排队\n`)
+  write(`  ${' '.repeat(10)}Ctrl+J 换行 · @文件 引用（Tab 补全）· Esc 关闭面板 / 中止运行\n`)
   if (templateCount) write(`  ${c.dim('模板')}      ${templateCount} 个 · /prompts 查看 · /reload 重载\n`)
   write(`  ${c.dim('模型')}      ${terminalSafe(view.model)} ${c.dim(`· 思考 ${view.thinking}`)}\n`)
   write(
@@ -2917,16 +3157,22 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
   write(`  ${c.dim('数据')}      ${getDataDir()}\n`)
   write(`  ${c.dim('─'.repeat(Math.max(10, columns - 4)))}\n\n`)
 
+  // Windows 控制台本身支持 ANSI，但 readline 看到 TERM=dumb 会换成不处理退格 / 方向键 / 补全的
+  // _ttyWriteDumb，并且 prompt() 只写提示符、不重画输入缓冲（IDE 任务终端就是带着 TERM=dumb 启动的）。
+  // Windows 上 TERM 本来就没有实际含义，交互式会话里直接去掉，别让它影响 readline 的每个入口。
+  if (process.platform === 'win32' && process.stdout.isTTY && process.env.TERM === 'dumb') delete process.env.TERM
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     prompt: PROMPT,
     // Esc 取消后不要长时间把下一次输入当成未知转义序列吃掉。
     escapeCodeTimeout: 100,
-    // 菜单打开时 Tab 由按键钩子自行补全；completer 返回当前行，避免 readline 重绘候选区。
+    // 菜单打开时 Tab 由按键钩子自行补全，completer 返回空避免 readline 二次 Tab 时把当前行列成候选。
+    // 命令名阶段走命令补全；带参数或普通消息里的行尾 @路径 走文件补全。
     completer: (line: string): [string[], string] => {
-      if (slashMenuOpen) return [[line], line]
-      return slashCompleter(line)
+      if (slashMenuOpen) return [[], line]
+      if (line.startsWith('/') && !/\s/.test(line)) return slashCompleter(line)
+      return fileRefCompleter(line)
     }
   })
   rlRef = rl
@@ -2954,6 +3200,8 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     }
   })
 
+  /** 上一次 return 的时刻：\r\n 成对出现时后面的 \n 只是换行符的一半（readline 自己会忽略），不能当 Ctrl+J。 */
+  let lastReturnAt = 0
   process.stdin.prependListener('keypress', (_str, key: { name?: string; ctrl?: boolean; meta?: boolean }) => {
     if (quitting || !rlRef) return
     const name = key?.name
@@ -2996,10 +3244,43 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
       closeSlashMenu()
       slashPanelReserved = false
     }
+    // Ctrl+J（\n）：多行输入。Node 24 的 readline 把 \n 解析成 name:'enter' 并照常 emit line，
+    // 这里只记下目标内容并置 suppressNextLine，由 handleSubmittedLine 恢复编辑状态、不提交。
+    // 管道输入（脚本 / 测试）的每行都以 \n 结尾，必须照常提交，不做多行。
+    if (name === 'enter' && !key.meta && process.stdin.isTTY) {
+      if (!pasteLines && Date.now() - lastReturnAt > 500) {
+        const editor = editorState()
+        if (editor) {
+          multilineRestore = {
+            line: editor.line.slice(0, editor.cursor) + '\n' + editor.line.slice(editor.cursor),
+            cursor: editor.cursor + 1,
+            historyLength: editor.history.length
+          }
+          suppressNextLine = true
+        }
+      }
+      return
+    }
+    // Alt+Enter = 排队跟进。readline 把 ESC+CR 解析成 return+meta 后，meta 分支里没有 return，
+    // 既不 emit line 也不改缓冲，只能在这里自己取草稿提交（否则按了没有任何反应）。
+    if ((name === 'return' || name === 'enter') && key.meta) {
+      const editor = editorState()
+      if (!editor) return
+      const draft = editor.line
+      if (!draft.trim()) return
+      editor.line = ''
+      editor.cursor = 0
+      editor.historyIndex = -1
+      nextSubmitFollowUp = true
+      setImmediate(() => handleSubmittedLine(draft))
+      return
+    }
     if (name === 'return' || name === 'enter') {
-      // Alt+Enter = 排队跟进；普通 Enter = 运行中插话 / 空闲直接发送。
-      // 命令面板打开时这里只负责补全命令，标记会在命令分支里被丢弃。
-      nextSubmitFollowUp = Boolean(key.meta)
+      if (name === 'return') lastReturnAt = Date.now()
+      // readline 提交多行缓冲时保留行序、提交单行缓冲时反转行序（都用 \r 分隔），
+      // 差别来自缓冲里有没有换行；line 事件里看不到这个状态，先记下来。
+      submitInMultiline = Boolean(editorState()?.line.includes('\n'))
+      // 普通 Enter = 运行中插话 / 空闲直接发送，统一交给 handleSubmittedLine。
       acceptSlashSelection()
       return
     }
@@ -3019,12 +3300,11 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
       // 预留 30ms：慢链路可能把 ↑/↓ 的 ESC 序列拆包，不能把前缀 ESC 当取消。
       slashEscTimer = setTimeout(() => {
         slashEscTimer = null
+        // 只关面板、保留已输入的内容（与 Codex / Claude Code / pi 一致），光标回到行尾。
+        // 记下这一行：readline 随后还会把这次 Esc 报成 keypress，不记住就会立刻重新弹出面板。
+        // 不释放预留的 6 行：那些行还在光标下方，重开面板直接复用，否则每按一次 Esc 就多留一块空白。
+        slashMenuDismissedLine = rlRef?.line ?? null
         closeSlashMenu()
-        clearEditorLine()
-        paintPanel(() => write('\r\x1b[2K'))
-        promptVisible = false
-        promptMode = ''
-        replPrompt()
       }, 30)
       slashEscTimer.unref?.()
       return
@@ -3032,6 +3312,42 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     if (slashEscTimer) {
       clearTimeout(slashEscTimer)
       slashEscTimer = null
+    }
+
+    // 粘贴多行：readline 把每个换行都当成一次回车、拆成多次 line emit。开一个批次，
+    // 这批行在 handleSubmittedLine 里只攒不提交；stdin 安静 50ms 后合并回一条多行草稿（Codex / pi 的做法）。
+    // 只对交互式终端生效：管道输入（脚本 / 测试）整段到达时要逐行执行。
+    if (process.stdin.isTTY && !loginPicker && !loginPendingKey && isPasteChunk(bytes)) {
+      if (!pasteLines) {
+        pasteLines = []
+        pasteRows = 0
+      }
+      if (pasteTimer) clearTimeout(pasteTimer)
+      pasteTimer = setTimeout(finishPaste, 50)
+      pasteTimer.unref?.()
+    }
+
+    // Esc 的三家标准语义（面板之外）：
+    //   ask 等待 → 等同拒绝本次提问；elicitation 填写 → 拒绝；运行中 → 中止本轮（队列保留）。
+    if (escapeAlone && !loginPicker && !loginPendingKey) {
+      setTimeout(() => {
+        if (pendingAsk) {
+          write(`  ${c.dim('（已拒绝本次提问）')}\n`)
+          answerPendingAsk(pendingAsk, '')
+        } else if (pendingElicit) {
+          write(`  ${c.dim('（已拒绝本次补充输入）')}\n`)
+          answerMcpElicit(pendingElicit.callId, 'decline')
+          pendingElicit = null
+          rlRef?.setPrompt(PROMPT)
+          presentNextAsk()
+          presentNextElicit()
+          if (!pendingAsk && !pendingElicit) replPrompt()
+        } else if (runner.isRunning(sessionId)) {
+          write(`  ${c.dim('已中止本轮（待提交队列已保留）')}\n`)
+          runner.abortAll()
+        }
+      }, 30).unref?.()
+      return
     }
 
     if (!loginPicker && !loginPendingKey) return
@@ -3048,16 +3364,55 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     }
   })
 
-  rl.on('line', (line) => {
+  const handleSubmittedLine = (rawLine: string): void => {
+    // readline 用 \r 分隔多行缓冲（写历史文件也是这套编码）：单行状态下是反转过的行序，
+    // 多行状态下行序是对的、只差把 \r 换回 \n。这里还原成用户实际输入的内容。
+    const multilineSubmit = submitInMultiline
+    submitInMultiline = false
+    const line = rawLine.includes('\r')
+      ? (multilineSubmit ? rawLine.split('\r').join('\n') : rawLine.split('\r').reverse().join('\n'))
+      : rawLine
+    // 运行中的排队输入没有回显；不能再按“输入行仍在终端上”的假设向上清行。
+    const editorEchoHidden = runner.isRunning(sessionId) && !pendingAsk && !pendingElicit && !loginPendingKey && !loginPicker
+    // 清掉已打印的提示符/输入行，让输出从行首开始（管道输出时是 no-op）
+    const promptWidth = loginPendingKey ? 10 : loginPicker ? 2 : pendingAsk || pendingElicit ? 5 : 2
+    if (suppressNextLine) {
+      // 两种情况都只恢复输入行、不提交：面板把 /th 补成了 /thinking␠（停在参数位）；
+      // Ctrl+J 插入换行（readline 照常 emit 了换行前的整行内容）。
+      suppressNextLine = false
+      nextSubmitFollowUp = false
+      const editor = editorState()
+      const restore = multilineRestore
+      multilineRestore = null
+      let next = line
+      if (restore) {
+        next = restore.line
+        // readline 把换行前的内容当一条历史加进去了：按键后历史确实变长才撤回，避免误删同名旧记录
+        if (editor && editor.history.length > restore.historyLength && editor.history[0] === rawLine) editor.history.shift()
+        if (isTTY && !editorEchoHidden) paintPanel(() => clearInputEcho(line, promptWidth))
+      }
+      if (editor) {
+        editor.historyIndex = -1
+        restoreDraft(next, restore ? restore.cursor : next.length)
+      }
+      promptVisible = true
+      promptMode = currentPromptMode()
+      return
+    }
+    if (pasteLines) {
+      // 粘贴拆出来的一行：只攒不提交，撤回 readline 刚加的历史；整批结束后由 finishPaste 合并回草稿。
+      const editor = editorState()
+      if (editor && editor.history[0] === rawLine) editor.history.shift()
+      pasteLines.push(line)
+      // 首行带着提示符回显；后续行由 readline 顶格回显
+      pasteRows += inputLineRows(line, pasteLines.length === 1 ? promptWidth : 0)
+      return
+    }
     closeSlashMenu()
     // Alt+Enter 的标记只对这一次提交有效；命令 / 提问分支会直接丢弃它
     const submitMode: 'steer' | 'followUp' = nextSubmitFollowUp ? 'followUp' : 'steer'
     nextSubmitFollowUp = false
     const text = line.trim()
-    // 清掉已打印的提示符/输入行，让输出从行首开始（管道输出时是 no-op）
-    const promptWidth = loginPendingKey ? 10 : loginPicker ? 2 : pendingAsk || pendingElicit ? 5 : 2
-    // 运行中的排队输入没有回显；不能再按“输入行仍在终端上”的假设向上清行。
-    const editorEchoHidden = runner.isRunning(sessionId) && !pendingAsk && !pendingElicit && !loginPendingKey && !loginPicker
     if (isTTY && !editorEchoHidden) {
       paintPanel(() => clearInputEcho(line, promptWidth))
       promptVisible = false
@@ -3098,11 +3453,19 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
       return
     }
 
-    const attachments = pendingAttachments
+    let attachments = pendingAttachments
     pendingAttachments = undefined
+    if (/@/.test(text)) {
+      const refs = collectFileRefs(text, attachments)
+      attachments = refs.attachments
+      if (refs.failed.length) {
+        write(`  ${c.dim(`未作为附件（不存在、非普通文件、空文件或超过大小限制）：${refs.failed.join('、')}`)}\n`)
+      }
+    }
     submitUserTask(text, attachments, submitMode)
     // run 结束后由 run_end 事件恢复提示符；这里不阻塞读行
-  })
+  }
+  rl.on('line', handleSubmittedLine)
 
   rl.on('SIGINT', () => {
     closeSlashMenu()
@@ -3135,9 +3498,24 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
       write(`  ${c.yellow('正在中止运行中的任务…（再按一次 Ctrl+C 强制退出）')}\n`)
       return
     }
-    write(c.dim('\n再见。\n'))
-    runner.abortAll()
-    exitSoon(0)
+    // 空闲状态：第一次清空输入并提示，2 秒内再按一次才退出（与 Claude Code / Codex / pi 一致）
+    if (sigintPending) {
+      write(c.dim('\n再见。\n'))
+      runner.abortAll()
+      exitSoon(0)
+      return
+    }
+    sigintPending = true
+    clearEditorLine()
+    paintPanel(() => write('\r\x1b[2K'))
+    promptVisible = false
+    promptMode = ''
+    write(`${c.yellow('再按一次 Ctrl+C 退出；输入 /help 查看命令。')}\n`)
+    replPrompt()
+    // 2 秒后自动撤销确认状态
+    setTimeout(() => {
+      sigintPending = false
+    }, 2_000).unref?.()
   })
 
   rl.on('close', () => {
