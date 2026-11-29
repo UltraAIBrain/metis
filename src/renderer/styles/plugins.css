@@ -221,6 +221,8 @@
   align-items: center;
   gap: 5px;
   height: 26px;
+  /* 允许收缩：目录名是 nowrap 的，min-content 不放开就会把整行顶出输入框 */
+  min-width: 0;
   max-width: 190px;
   padding: 0 9px;
   border: 1px solid var(--border);

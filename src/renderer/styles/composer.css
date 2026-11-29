@@ -309,6 +309,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
+  /* 占满发送按钮左侧的剩余宽度：窄窗口由这一组 chip 自己收缩，而不是整行溢出 */
+  flex: 1 1 auto;
 }
 
 .composer-actions {
@@ -323,6 +325,7 @@
 .composer-box .model-chip,
 .composer-box .dir-chip {
   height: 26px;
+  min-width: 0;
   font-size: 12.5px;
   background: transparent;
   border-color: transparent;
@@ -336,6 +339,16 @@
 .trust-wrap {
   position: relative;
   display: inline-flex;
+  /* 包裹层必须能收缩：里面的 nowrap 文本会把 min-content 顶在整行外，
+     窄窗口下就能把 chip 挤到发送按钮下面去 */
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* 模型 / 思考 chip 的包裹层同理（.model-menu-wrap 的通用样式在 topbar.css） */
+.toolbar-left .model-menu-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 
 .trust-chip {
@@ -343,6 +356,7 @@
   align-items: center;
   gap: 4px;
   height: 26px;
+  min-width: 0;
   padding: 0 8px;
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -350,6 +364,20 @@
   color: var(--muted);
   font-size: 12px;
   cursor: pointer;
+  /* 中文可以逐字断行：不锁死在单行就会把 26px 的 chip 撑成竖排四行 */
+  white-space: nowrap;
+}
+
+.trust-chip > svg {
+  flex: none;
+}
+
+/* 收缩时走省略号，完整文案在 title 里 */
+.trust-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .trust-chip:hover {

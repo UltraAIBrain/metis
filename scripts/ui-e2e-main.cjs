@@ -884,6 +884,42 @@ async function run() {
     JSON.stringify(paneGeo)
   )
 
+  /* 8b. 输入框工具行：侧栏与右侧面板同时打开时主区很窄，
+     chip 必须收缩成省略号——竖排换行或压到发送按钮下面都算排版错乱。
+     把窗口缩到 1100（面板 360 + 侧栏 264，主区只剩 ~476）复现窄窗口。 */
+  win.setSize(1100, 840)
+  await sleep(400)
+  const toolbarGeo = await ev(`(() => {
+    const box = document.querySelector('.composer-box')
+    const bar = document.querySelector('.composer-toolbar')
+    const send = document.querySelector('.composer-actions .btn-send')
+    const trust = document.querySelector('.trust-chip')
+    if (!box || !bar || !send || !trust) return null
+    const b = box.getBoundingClientRect()
+    const s = send.getBoundingClientRect()
+    const t = trust.getBoundingClientRect()
+    const chips = [...document.querySelectorAll('.toolbar-left > *')].map((el) => el.getBoundingClientRect())
+    return {
+      chips: chips.length,
+      trustHeight: Math.round(t.height),
+      trustBottom: Math.round(t.bottom),
+      boxBottom: Math.round(b.bottom),
+      chipRight: Math.round(Math.max(...chips.map((r) => r.right))),
+      sendLeft: Math.round(s.left)
+    }
+  })()`)
+  check(
+    Boolean(toolbarGeo) &&
+      toolbarGeo.chips >= 4 &&
+      toolbarGeo.trustHeight <= 28 &&
+      toolbarGeo.trustBottom <= toolbarGeo.boxBottom + 1 &&
+      toolbarGeo.chipRight <= toolbarGeo.sendLeft + 1,
+    '输入框工具行 chip 不竖排、不压到发送按钮',
+    JSON.stringify(toolbarGeo)
+  )
+  win.setSize(1280, 840)
+  await sleep(400)
+
   /* 2c. 完整视图下聊天区（连同顶栏）会被隐藏：面板标签栏必须提供恢复侧栏的入口 */
   await ev(`(() => { document.querySelector('.brand-toggle').click(); return true })()`)
   await wait(
