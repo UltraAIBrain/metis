@@ -1,7 +1,7 @@
 import type { Block, Message, StopReason, ToolSpec, Usage } from '@shared/types'
 import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
-import { ensureOk, parseToolArgs, request, sseData } from './sse'
+import { ensureOk, parseToolArgs, readErrorBody, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
 import {
   classifyStreamError,
@@ -146,7 +146,8 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
         ? ['reasoning_effort', 'tool_choice', 'stream_options']
         : ['tool_choice', 'stream_options']
       for (let guard = 0; guard < 2 && !res.ok && res.status === 400; guard++) {
-        const text = await res.text()
+        // 有界读错误体：网关返回 400 头后挂住 body 时不能永久等
+        const text = await readErrorBody(res)
         if (!isUnsupportedParamError(text)) throw classifyHttp(res.status, text)
         // 先取 JSON 错误体里的 param 字段，取不到再用放宽正则（字段名不一定包引号）
         const named = extractUnsupportedParam(text)

@@ -77,8 +77,9 @@ export function withFileLock<T>(lockPath: string, fn: () => T, opts: FileLockOpt
           rmSync(lockPath, { recursive: true, force: true })
           continue
         }
-        // 持有者仍存活（或锁目录里没有可识别的 pid）时，才用 mtime 兜底
-        if (Date.now() - st.mtimeMs > staleMs) {
+        // 持有者仍存活时绝不抢锁（可能只是进程被挂起/断点，抢了会双写）；
+        // 只有「锁目录里没有可识别 pid」（崩溃在 mkdir 与写持有者记录之间）才用 mtime 兜底。
+        if (!owner && Date.now() - st.mtimeMs > staleMs) {
           // 双重确认：等待 50ms 后再查一次 mtime——避免两个等待者都看到旧锁、
           // 后到者把先到者刚建的新锁删掉（双持锁）
           const mtimeMs = st.mtimeMs

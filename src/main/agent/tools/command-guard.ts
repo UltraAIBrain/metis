@@ -398,7 +398,7 @@ const gitInlineConfig = (rest: string[]): boolean => {
     const t = rest[i]
     if (!t.startsWith('-')) return false // 走到子命令，全局区结束
     if (t === '--') return false
-    // -c 只有一个值：`-c key=value` 或紧贴的 `-ckey=value`（rest 已小写，-C 也落到这里）
+    // 只认小写 -c：`-C <目录>` 是切目录，不执行任何东西（rest 用原始大小写传入）
     if (t === '-c' || (t.startsWith('-c') && t.length > 2)) {
       const value = t === '-c' ? (rest[i + 1] ?? '') : t.slice(2)
       if (value.includes('!')) return true
@@ -443,7 +443,8 @@ function dangerousReason(tokens: string[]): Danger | null {
   if (head === 'git') {
     // -c 的值带 ! / core.pager 带 shell 元字符等价于内联执行，对齐 npx -c 的拦截方式；
     // 纯别名映射到普通子命令（git -c alias.co=checkout co main）不再误判成内联。
-    if (gitInlineConfig(rest)) return { head, reason: INLINE_REASON }
+    // 用原始大小写的参数判定：-C（切目录）与 -c（配置）在 lower 化后无法区分
+    if (gitInlineConfig(raw)) return { head, reason: INLINE_REASON }
     const { sub, after } = gitSubcommand(rest)
     // 兜底：全局值选项没被识别时 sub 会解成那个值（git --super-prefix x push -f 的 sub 是 x），
     // 整段 git 规则都会落空。子命令不可信就只做最保守的破坏性 token 检查，宁可误报不可漏报。

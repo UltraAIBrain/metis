@@ -221,6 +221,29 @@ function readConfig(file: string): Record<string, McpServerConfig> {
   }
 }
 
+/**
+ * 让 MCP 调用可被运行中止打断：中止时立刻以「已中止」返回，
+ * 底层请求仍由自身超时回收（结果被丢弃），避免 run 卡在工具调用上。
+ */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(new Error('已中止'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(new Error('已中止'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 /** 工具名段清洗：server / tool 里的非法字符统一替换成下划线，所有 mcp__ 生成名共用 */
 function sanitizeToolName(value: string): string {
   return value.replace(/[^a-zA-Z0-9_]/g, '_')
@@ -715,14 +738,19 @@ class McpHost {
       void this.refreshToolsOnChange(conn, msg.method)
       return
     }
-    if (typeof msg.id === 'number') {
-      const waiter = conn.pending.get(msg.id)
-      if (waiter) {
-        conn.pending.delete(msg.id)
-        clearTimeout(waiter.timer)
-        if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP error'))
-        else waiter.resolve(msg.result)
-        return
+    if (msg.id != null) {
+      // JSON-RPC 的 id 可以是数字或字符串：宽松实现会把请求的数字 id 回成 "7"，
+      // 只认 number 会让结果被丢弃、请求挂到超时
+      const numeric = typeof msg.id === 'number' ? msg.id : Number(msg.id)
+      if (Number.isFinite(numeric)) {
+        const waiter = conn.pending.get(numeric)
+        if (waiter) {
+          conn.pending.delete(numeric)
+          clearTimeout(waiter.timer)
+          if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP error'))
+          else waiter.resolve(msg.result)
+          return
+        }
       }
     }
     onResult?.(msg)
@@ -1370,9 +1398,11 @@ class McpHost {
           }
           return {
             spec,
-            run: async (input) => {
+            run: async (input, ctx) => {
               try {
-                const result = (await this.call(conn, tool.name, input)) as {
+                // 用户按 Esc / 删除会话时能立刻收尾：底层请求由它自己的超时回收，
+                // 不再让 run 卡在一次 MCP 调用上等满 15 分钟
+                const result = (await raceAbort(this.call(conn, tool.name, input), ctx?.signal)) as {
                   content?: { type?: string; text?: string }[]
                   isError?: boolean
                 }

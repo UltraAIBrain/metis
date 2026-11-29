@@ -1551,6 +1551,12 @@ export class AgentRunner {
               break
             }
           }
+          // 纯文本收尾也可能撞上用户按 Esc（流刚好结束、消息还没落盘）：
+          // 这里再判一次，避免 run_end 报 done 却按中止处理队列
+          if (run.abort.signal.aborted) {
+            status = 'aborted'
+            break
+          }
           if (run.queue.length === 0) break
         }
       }

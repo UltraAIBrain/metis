@@ -184,14 +184,37 @@ async function buildIndex(cwd: string, signal?: AbortSignal): Promise<RepoIndex>
   return { cwd, builtAt: Date.now(), files, deps, symbols }
 }
 
+/**
+ * 等待别人正在跑的索引构建时，用调用者自己的 signal 竞速：
+ * 构建者按 Esc 不该让等待者收到「已中止」，等待者自己中止也不该继续干等。
+ */
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError())
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
+
 async function getIndex(cwd: string, force: boolean, signal?: AbortSignal): Promise<RepoIndex> {
   const key = resolve(cwd)
   const cached = indexCache.get(key)
   if (cached && !force && Date.now() - cached.builtAt < INDEX_TTL_MS) return cached
   // 已有构建在跑就复用它的 Promise，避免并行子代理各建一份索引。
-  // 构建沿用首个调用者的 signal：它中止时同批等待者一起失败，下次调用会重建。
+  // 构建本身沿用首个调用者的 signal；等待者按自己的 signal 竞速（见 raceAbort 注释）。
   const inflight = indexInflight.get(key)
-  if (inflight) return inflight
+  if (inflight) return raceAbort(inflight, signal)
   const pending = (async () => {
     try {
       const idx = await buildIndex(key, signal)

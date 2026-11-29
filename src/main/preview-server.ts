@@ -175,7 +175,12 @@ function start(): Promise<PreviewServer> {
       }
       const srv: PreviewServer = {
         port,
-        url: (sessionId, rel) => `http://127.0.0.1:${port}/${sign(sessionId)}/${sessionId}/${rel}`,
+        // 相对路径逐段编码：文件名里的 # ? % 不能被当成 fragment / 查询串 / 转义
+        url: (sessionId, rel) =>
+          `http://127.0.0.1:${port}/${sign(sessionId)}/${sessionId}/${rel
+            .split('/')
+            .map((part) => encodeURIComponent(part))
+            .join('/')}`,
         close: () =>
           new Promise((done) => {
             server.close(() => done())

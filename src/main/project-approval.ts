@@ -113,7 +113,6 @@ export function hasProjectResources(dir: string | undefined): boolean {
     existsSync(join(dir, 'AGENTS.md')) ||
     existsSync(join(dir, '.metis', 'prompts')) ||
     existsSync(join(dir, '.metis', 'skills')) ||
-    existsSync(join(dir, '.metis', 'settings.json')) ||
     existsSync(join(dir, '.metis', 'mcp.json'))
   )
 }
@@ -126,7 +125,6 @@ export function describeProjectResources(dir: string | undefined): string[] {
   if (existsSync(join(dir, '.metis', 'mcp.json'))) out.push('.metis/mcp.json（启动其中配置的外部进程）')
   if (existsSync(join(dir, '.metis', 'prompts'))) out.push('.metis/prompts（提示模板）')
   if (existsSync(join(dir, '.metis', 'skills'))) out.push('.metis/skills（技能）')
-  if (existsSync(join(dir, '.metis', 'settings.json'))) out.push('.metis/settings.json')
   return out
 }
 

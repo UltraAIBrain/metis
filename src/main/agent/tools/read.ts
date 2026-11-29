@@ -14,7 +14,8 @@ export const readTool: AgentTool = {
     name: 'read',
     description:
       '读取工作目录内文件的内容，返回带行号的文本。' +
-      '大文件用 offset/limit 分段读取（offset 从 1 开始的行号，limit 为行数，默认 2000 行，最大 5000 行）。',
+      '大文件用 offset/limit 分段读取（offset 从 1 开始的行号，limit 为行数，默认 2000 行，最大 5000 行）。' +
+      '单次返回还有 256KB 字符上限：超出时会截断并在结果末尾说明（超长单行无法用 offset 续读，请改用 bash 分段）。',
     parameters: {
       type: 'object',
       properties: {
