@@ -1,20 +1,26 @@
 /* 会话区右侧的功能面板 */
 
-/* 面板默认宽 420px：文件视图要并排放下目录树与预览，太窄两侧都不可用 */
-.app.with-panel {
-  grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr) var(--panel-w, 420px);
+/* 面板默认宽度按窗口断点收敛到同一个变量：列宽与拖拽手柄都读它。
+   以前两处各写一份 420/360/320，收起侧栏后列宽用 420、手柄按 360/320 定位，
+   窄窗口下会错位 60~100px。 */
+.app {
+  --panel-default: 420px;
 }
 
 @media (max-width: 1100px) {
-  .app.with-panel {
-    grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr) var(--panel-w, 360px);
+  .app {
+    --panel-default: 360px;
   }
 }
 
 @media (max-width: 1000px) {
-  .app.with-panel {
-    grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr) var(--panel-w, 320px);
+  .app {
+    --panel-default: 320px;
   }
+}
+
+.app.with-panel {
+  grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr) var(--panel-w, var(--panel-default));
 }
 
 /* 完整视图：面板接管聊天区（放在媒体查询之后，同特异性覆盖三列布局） */
@@ -26,24 +32,45 @@
   grid-template-columns: var(--sidebar-w, 264px) minmax(0, 1fr);
 }
 
-/* 面板左缘拖拽手柄：right 偏移与上面三处面板列宽保持同步。
+/* 收起侧栏（顶栏/侧栏头部按钮切换）：列数随之减少，主区与面板各回退一列。
+   注意 `.app.sidebar-hidden` 与媒体查询里的 `.app.with-panel` 特异度相同（都是两个类），
+   它靠源码位置在后才生效——新增规则请放到这段之后，或改用三类的
+   `.app.with-panel.sidebar-hidden`，否则窄窗口会悄悄退回三列。 */
+.app.sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app.with-panel.sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr) var(--panel-w, var(--panel-default));
+}
+
+.app.with-panel.full-panel.sidebar-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.app.sidebar-hidden .sidebar,
+.app.sidebar-hidden .pane-split-sidebar {
+  display: none;
+}
+
+.app.sidebar-hidden .main {
+  grid-column: 1;
+}
+
+.app.with-panel.sidebar-hidden .side-panel {
+  grid-column: 2;
+}
+
+.app.with-panel.full-panel.sidebar-hidden .side-panel {
+  grid-column: 1;
+}
+
+/* 面板左缘拖拽手柄：right 偏移读同一份 --panel-default，与列宽不会再脱钩。
    手柄本身 9px 宽，right 要再向左让出半个宽度，才能让 ::after 的中心线
    正好压在 .side-panel 的 1px 左边框上；不要再叠加 translateX(-50%)。 */
 .pane-split-panel {
-  right: calc(var(--panel-w, 420px) - 4.5px);
+  right: calc(var(--panel-w, var(--panel-default)) - 4.5px);
   transform: none;
-}
-
-@media (max-width: 1100px) {
-  .pane-split-panel {
-    right: calc(var(--panel-w, 360px) - 4.5px);
-  }
-}
-
-@media (max-width: 1000px) {
-  .pane-split-panel {
-    right: calc(var(--panel-w, 320px) - 4.5px);
-  }
 }
 
 .app.with-panel.full-panel .side-panel {

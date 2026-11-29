@@ -59,6 +59,8 @@ export function App(): JSX.Element {
     const saved = Number(localStorage.getItem('metis.sidebarWidth'))
     return Number.isFinite(saved) && saved >= 180 && saved <= 480 ? saved : 264
   })
+  /** 侧栏是否收起（记忆在 localStorage）；收起后由顶栏左端的按钮恢复 */
+  const [sidebarHidden, setSidebarHidden] = useState<boolean>(() => localStorage.getItem('metis.sidebarHidden') === '1')
   /** 面板宽度（220–900px）；null = 未拖过，用 CSS 默认（420px，含媒体查询） */
   const [panelW, setPanelW] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem('metis.panelWidth'))
@@ -75,6 +77,17 @@ export function App(): JSX.Element {
   const panelWRef = useRef(panelW)
   sidebarWRef.current = sidebarW
   panelWRef.current = panelW
+  /** 收起侧栏后它不再占列，面板上限要按「侧栏宽 0」算，否则会白白少给面板空间 */
+  const sidebarHiddenRef = useRef(sidebarHidden)
+  sidebarHiddenRef.current = sidebarHidden
+  const effectiveSidebarW = (): number => (sidebarHiddenRef.current ? 0 : sidebarWRef.current)
+  const toggleSidebar = useCallback((): void => {
+    setSidebarHidden((prev) => {
+      const next = !prev
+      localStorage.setItem('metis.sidebarHidden', next ? '1' : '0')
+      return next
+    })
+  }, [])
   /** 面板此刻是否真的占着第三列：收起 / 完整视图时不占位，不必为聊天区让宽 */
   const panelVisible = Boolean(session && panelOpen && !panelFull)
   const panelVisibleRef = useRef(panelVisible)
@@ -159,7 +172,7 @@ export function App(): JSX.Element {
       fromLeft: false,
       fallback: 420,
       // 上限跟着窗口走：保证聊天区至少 CHAT_MIN_W 宽、面板手柄始终留在视口内
-      cap: () => panelCap(sidebarWRef.current)
+      cap: () => panelCap(effectiveSidebarW())
     }),
     []
   )
@@ -176,7 +189,7 @@ export function App(): JSX.Element {
         null
       if (current == null) return
       const measured = Math.floor(current)
-      const next = Math.max(PANEL_MIN_W, Math.min(measured, panelCap(sidebarWRef.current)))
+      const next = Math.max(PANEL_MIN_W, Math.min(measured, panelCap(effectiveSidebarW())))
       // 没超上限（含实测的亚像素取整）就不动，避免每次 resize 都写一遍 localStorage
       if (next >= measured) return
       // 先写 ref：渲染优先读实时值，只改 state 会被旧的 ref 覆盖回去
@@ -189,7 +202,7 @@ export function App(): JSX.Element {
     // 面板每次打开也收敛一次：收起期间窗口可能已经变窄
     onResize()
     return () => window.removeEventListener('resize', onResize)
-  }, [panelVisible])
+  }, [panelVisible, sidebarHidden])
 
   useEffect(() => {
     void store.init()
@@ -219,7 +232,7 @@ export function App(): JSX.Element {
   return (
     <div
       ref={appRef}
-      className={`app ${session && panelOpen ? 'with-panel' : ''} ${
+      className={`app ${sidebarHidden ? 'sidebar-hidden' : ''} ${session && panelOpen ? 'with-panel' : ''} ${
         session && panelOpen && panelFull ? 'full-panel' : ''
       }`}
       style={
@@ -237,10 +250,25 @@ export function App(): JSX.Element {
       {session && panelOpen && !panelFull && (
         <div className="pane-split pane-split-panel" onMouseDown={startPanelDrag} title="拖拽调整面板宽度" />
       )}
-      <Sidebar />
+      <Sidebar onCollapse={toggleSidebar} />
 
       <section className="main">
         <header className="topbar">
+          {/* 侧栏收起后，这里是唯一的恢复入口（侧栏里的收起按钮随之不可见） */}
+          {sidebarHidden && (
+            <button
+              className="pane-ghost-btn as-icon"
+              type="button"
+              onClick={toggleSidebar}
+              title="显示侧栏"
+              aria-label="显示侧栏"
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                <rect x="2" y="3" width="12" height="10" rx="1.2" />
+                <path d="M6 3v10" />
+              </svg>
+            </button>
+          )}
           <div className="topbar-title" title={session?.cwd}>
             {session ? session.title || '未命名会话' : '没有打开的项目'}
           </div>
@@ -305,7 +333,15 @@ export function App(): JSX.Element {
         )}
       </section>
 
-      {session && panelOpen && <SidePanel session={session} full={panelFull} onToggleFull={togglePanelFull} />}
+      {session && panelOpen && (
+        <SidePanel
+          session={session}
+          full={panelFull}
+          onToggleFull={togglePanelFull}
+          sidebarHidden={sidebarHidden}
+          onShowSidebar={toggleSidebar}
+        />
+      )}
 
       <StatusBar />
       <Toasts notices={notices} />

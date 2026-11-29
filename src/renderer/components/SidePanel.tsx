@@ -184,9 +184,19 @@ interface Props {
   /** 完整视图：面板接管聊天区，顶部多选项卡切换 */
   full: boolean
   onToggleFull: () => void
+  /** 左侧边栏是否收起：完整视图下聊天区（连同顶栏的恢复按钮）被隐藏，
+   *  这里是唯一能重新显示侧栏的入口 */
+  sidebarHidden?: boolean
+  onShowSidebar?: () => void
 }
 
-export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }: Props): JSX.Element {
+export const SidePanel = memo(function SidePanel({
+  session,
+  full,
+  onToggleFull,
+  sidebarHidden = false,
+  onShowSidebar
+}: Props): JSX.Element {
   const [changes, setChanges] = useState<ChangeList | null>(null)
   const [changesLoading, setChangesLoading] = useState(false)
   const [expanded, setExpanded] = useState<string | null>(null)
@@ -545,6 +555,12 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
           <button className="panel-tab-add" type="button" title="新建标签页" onClick={addMenuTab}>
             +
           </button>
+          {/* 完整视图下聊天区隐藏，顶栏的「显示侧栏」按钮不可见：在这里补一个入口 */}
+          {full && sidebarHidden && onShowSidebar && (
+            <button className="pane-win-btn" type="button" title="显示侧栏" aria-label="显示侧栏" onClick={onShowSidebar}>
+              <Icon name="sidebar" />
+            </button>
+          )}
           <button
             className="pane-win-btn"
             type="button"

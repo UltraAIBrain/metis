@@ -41,6 +41,32 @@
   letter-spacing: 0.2px;
 }
 
+/* 收起侧栏按钮：靠右、与 project-head-add 同一套幽灵按钮风格 */
+.brand-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.1s, color 0.1s;
+}
+
+.brand-toggle:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.brand-toggle svg {
+  display: block;
+}
+
 .new-session {
   margin: 0 12px 10px;
   height: 32px;

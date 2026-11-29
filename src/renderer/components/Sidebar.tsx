@@ -147,7 +147,7 @@ interface ProjectGroup {
   updatedAt: number
 }
 
-export const Sidebar = memo(function Sidebar(): JSX.Element {
+export const Sidebar = memo(function Sidebar({ onCollapse }: { onCollapse: () => void }): JSX.Element {
   const sessions = useSlice((s) => s.sessions)
   const projects = useSlice((s) => s.projects)
   const current = useSlice((s) => s.session)
@@ -257,6 +257,13 @@ export const Sidebar = memo(function Sidebar(): JSX.Element {
       <div className="brand">
         <span className="brand-mark">M</span>
         <span className="brand-text">Metis</span>
+        {/* 收起侧栏：图标与顶栏的面板开关同一家族（圆角矩形 + 分隔线） */}
+        <button className="brand-toggle" type="button" title="收起侧栏" aria-label="收起侧栏" onClick={onCollapse}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+            <rect x="2" y="3" width="12" height="10" rx="1.2" />
+            <path d="M10 3v10" />
+          </svg>
+        </button>
       </div>
 
       <div className="project-head">

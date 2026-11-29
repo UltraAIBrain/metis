@@ -461,6 +461,9 @@ function startMock() {
 
 const home = mkdtempSync(join(tmpdir(), 'metis-ui-'))
 process.env.METIS_HOME = home
+// localStorage（面板开合、侧栏收起、宽度偏好）落在 Chromium userData 里：
+// 不隔离就会读写开发者本机真实应用的界面状态，用例覆盖的分支也会随机器漂移
+app.setPath('userData', join(home, 'user-data'))
 mkdirSync(join(home, 'sessions'), { recursive: true })
 const projectDir = join(home, 'project')
 mkdirSync(projectDir, { recursive: true })
@@ -595,6 +598,61 @@ async function run() {
   await wait(async () => (await count('.composer textarea')) === 1, '输入区出现')
   await wait(() => has('.project-name', 'project'), '项目出现在侧栏')
   check((await count('.session-row')) === 0, '草稿会话不写入侧栏')
+
+  /* 2b. 侧栏收起 / 恢复：按钮在侧栏头部，收起后由顶栏左端按钮恢复。
+     收起状态持久化在 localStorage，先把状态归一到「展开」，保证用例可重复执行 */
+  await ev(`(() => {
+    const restore = document.querySelector('.topbar [aria-label="显示侧栏"]')
+    if (restore) restore.click()
+    return true
+  })()`)
+  const sidebarDisplay = async () =>
+    (await ev(`(() => {
+      const s = document.querySelector('.sidebar')
+      return s ? getComputedStyle(s).display : 'none'
+    })()`)) ?? 'none'
+  await wait(async () => (await sidebarDisplay()) !== 'none', '起始状态侧栏展开')
+  await ev(`(() => {
+    const b = document.querySelector('.brand-toggle')
+    if (!b) throw new Error('missing brand-toggle')
+    b.click()
+    return true
+  })()`)
+  await wait(async () => (await sidebarDisplay()) === 'none', '点击收起后侧栏隐藏')
+  check(
+    await ev(`(() => {
+      const app = document.querySelector('.app')
+      const restore = document.querySelector('.topbar [aria-label="显示侧栏"]')
+      const main = document.querySelector('.main')
+      if (!restore) return false
+      const r = restore.getBoundingClientRect()
+      // 按钮必须真的可见可点：display:none / 0×0 的元素 click() 也会成功，但用户点不到
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      return Boolean(
+        app?.classList.contains('sidebar-hidden') &&
+          r.width > 0 &&
+          r.height > 0 &&
+          (hit === restore || restore.contains(hit)) &&
+          main.getBoundingClientRect().left < 0.5
+      )
+    })()`),
+    '收起后主区补位、顶栏恢复按钮可见可点'
+  )
+  check(
+    (await ev(`(() => localStorage.getItem('metis.sidebarHidden'))()`)) === '1',
+    '收起状态写入 localStorage'
+  )
+  await ev(`(() => { document.querySelector('.topbar [aria-label="显示侧栏"]').click(); return true })()`)
+  await wait(async () => (await sidebarDisplay()) !== 'none', '点恢复后侧栏回来')
+  check(
+    await ev(`(() => {
+      const key = localStorage.getItem('metis.sidebarHidden')
+      return !document.querySelector('.app').classList.contains('sidebar-hidden') && key !== '1'
+    })()`),
+    '恢复后移除 sidebar-hidden 且持久化同步'
+  )
+
+  /* 2c 见下方「完整视图下侧栏恢复入口」：那时已有会话、面板已打开 */
 
   /* 2. 发送 → 流式 → 工具卡片 → 落盘 */
   await type('.composer textarea', 'WRITE-FILE 帮我写个文件')
@@ -824,6 +882,50 @@ async function run() {
     Boolean(paneGeo) && paneGeo.treeTop === paneGeo.fileTop && Math.abs(paneGeo.treeRight - paneGeo.fileLeft) <= 1 && paneGeo.fileWidth > 40,
     '目录树与预览左右并排',
     JSON.stringify(paneGeo)
+  )
+
+  /* 2c. 完整视图下聊天区（连同顶栏）会被隐藏：面板标签栏必须提供恢复侧栏的入口 */
+  await ev(`(() => { document.querySelector('.brand-toggle').click(); return true })()`)
+  await wait(
+    async () =>
+      (await ev(`(() => {
+        const s = document.querySelector('.sidebar')
+        return !s || getComputedStyle(s).display === 'none'
+      })()`)) === true,
+    '再次收起侧栏'
+  )
+  await ev(`(() => {
+    const b = document.querySelector('[title^="展开完整视图"]')
+    if (!b) throw new Error('missing 展开完整视图 button')
+    b.click()
+    return true
+  })()`)
+  await wait(
+    async () => (await ev(`(() => Boolean(document.querySelector('.app.full-panel')))()`)) === true,
+    '进入完整视图'
+  )
+  check(
+    await ev(`(() => {
+      const btn = document.querySelector('.panel-tabs-trail [aria-label="显示侧栏"]')
+      if (!btn) return false
+      const r = btn.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    })()`),
+    '完整视图下仍有可见的「显示侧栏」入口'
+  )
+  await ev(`(() => { document.querySelector('.panel-tabs-trail [aria-label="显示侧栏"]').click(); return true })()`)
+  await wait(
+    async () =>
+      (await ev(`(() => {
+        const s = document.querySelector('.sidebar')
+        return Boolean(s) && getComputedStyle(s).display !== 'none'
+      })()`)) === true,
+    '完整视图下点恢复后侧栏回来'
+  )
+  await ev(`(() => { document.querySelector('[title^="收起完整视图"]').click(); return true })()`)
+  await wait(
+    async () => (await ev(`(() => Boolean(document.querySelector('.app.full-panel')))()`)) === false,
+    '退出完整视图'
   )
   await openPane('打开终端')
   await wait(
