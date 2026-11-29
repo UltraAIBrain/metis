@@ -2637,11 +2637,12 @@ async function main(): Promise<void> {
     }, null, 2)
   )
   // spawnSync 会阻塞本进程，内部 mock HTTP 服务无法响应；无界面测试必须用异步 spawn。
-  const runHeadlessCli = (extra: string[]): Promise<{ out: string; code: number | null }> =>
+  const runHeadlessCli = (extra: string[], cwd?: string): Promise<{ out: string; code: number | null }> =>
     new Promise((resolveP) => {
       const { spawn } = require('node:child_process') as typeof import('node:child_process')
       const child = spawn(process.execPath, [cliEntry, '--home', headlessHome, ...extra], {
-        stdio: ['pipe', 'pipe', 'pipe']
+        stdio: ['pipe', 'pipe', 'pipe'],
+        cwd
       })
       let out = ''
       const deadline = setTimeout(() => {
@@ -2664,6 +2665,16 @@ async function main(): Promise<void> {
       !headlessText.out.includes('常用操作') &&
       !headlessText.out.includes('智能体运行中'),
     `code=${headlessText.code} ${headlessText.out.slice(0, 1200)}`
+  )
+  // 无头提示词里的 @路径 也要按会话工作目录展开成附件：脚本模式与交互模式结果必须一致
+  writeFileSync(join(headlessHome, 'headless-attach.txt'), 'HEADLESS-ATTACH-CONTENT', 'utf8')
+  const attachBefore = seenLastUserContent.length
+  const headlessAttach = await runHeadlessCli(['--print', 'HEADLESS-ATTACH @headless-attach.txt'], headlessHome)
+  check(
+    'CLI --print 把 @文件 展开成附件',
+    headlessAttach.code === 0 &&
+      seenLastUserContent.slice(attachBefore).some((c) => c.includes('HEADLESS-ATTACH-CONTENT')),
+    `code=${headlessAttach.code} ${headlessAttach.out.slice(0, 500)}`
   )
   const headlessJson = await runHeadlessCli(['--json', '--print', 'HEADLESS-JSON'])
   const jsonEvents = headlessJson.out

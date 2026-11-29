@@ -685,9 +685,13 @@ function renderEvent(e: AgentEvent): void {
       // 子任务进度：否则长任务只有一个 spinner，像卡死
       if (e.phase === 'start') write(`    ${c.dim(`↳ [${short(e.label, 40)}] ${short(e.name, 32)}…`)}\n`)
       break
-    case 'notice':
-      write(`  ${c.yellow('! ' + terminalSafe(e.text.replace(/\n/g, ' ')))}\n`)
+    case 'notice': {
+      // 与桌面一致按级别着色：error 级（如子代理崩溃、写盘失败）不能被当成普通提醒
+      const text = terminalSafe(e.text.replace(/\n/g, ' '))
+      const line = e.level === 'error' ? c.red(`! ${text}`) : e.level === 'warn' ? c.yellow(`! ${text}`) : c.dim(`! ${text}`)
+      write(`  ${line}\n`)
       break
+    }
     case 'run_end': {
       closeThinkingBlock()
       if (textOpen) {
@@ -788,6 +792,21 @@ const FILE_REF_RE = /(^|\s)@([^\s@]+)/g
 const FILE_REF_COMPLETER_RE = /(^|\s)@([^\s@]*)$/
 
 /**
+ * `@路径` 与 `/attach` 的相对路径基准：**会话工作目录**。
+ * 模型工具也按会话目录解析路径，而进程启动目录在 `--session` 恢复其他项目、
+ * `/new <目录>` 指定别处、`/switch` 切换后都可能不同——两者不一致时会把
+ * 启动目录下的同名文件当附件发出去，内容与模型看到的工作区错位。
+ */
+function fileRefRoot(): string {
+  try {
+    return sessions.meta(sessionId).cwd || process.cwd()
+  } catch {
+    // 会话元数据暂时读不到（理论上不会走到）：退回进程目录，至少不比旧行为更差
+    return process.cwd()
+  }
+}
+
+/**
  * Tab 补全行尾的 `@路径`：列当前目录（目录补 `/`）。
  * readline 的契约：候选是整行替换文本，第二项是传进来的整行（公共前缀在它的基础上续写）。
  */
@@ -802,7 +821,8 @@ function fileRefCompleter(line: string): [string[], string] {
   const prefix = typed.slice(base.length)
   let entries: string[]
   try {
-    entries = readdirSync(resolve(base || '.'))
+    // 相对路径按会话工作目录解析（与模型工具一致），绝对路径 resolve 会原样保留
+    entries = readdirSync(resolve(fileRefRoot(), base || '.'))
   } catch {
     return [[], line]
   }
@@ -814,7 +834,7 @@ function fileRefCompleter(line: string): [string[], string] {
     if (!prefix.startsWith('.') && name.startsWith('.')) continue
     let isDir = false
     try {
-      isDir = statSync(resolve(base || '.', name)).isDirectory()
+      isDir = statSync(resolve(fileRefRoot(), base || '.', name)).isDirectory()
     } catch {
       continue
     }
@@ -827,7 +847,8 @@ function fileRefCompleter(line: string): [string[], string] {
 /** 把 `@路径` 对应的文件暂存为附件；不存在 / 非普通文件 / 空文件 / 超限 / 不支持类型都返回 null。 */
 function stageFileRef(rawPath: string): Attachment | null {
   try {
-    const file = resolve(rawPath)
+    // 与 `@` 补全、模型工具一致：相对路径以会话工作目录为基准
+    const file = resolve(fileRefRoot(), rawPath)
     if (!existsSync(file)) return null
     const info = statSync(file)
     if (!info.isFile() || info.size === 0) return null
@@ -2437,7 +2458,8 @@ async function handleCommand(line: string): Promise<boolean> {
         write(`${c.red(`一条消息最多 ${MAX_ATTACHMENTS} 个附件，先发送或减少附件。`)}\n`)
         return true
       }
-      const file = resolve(arg)
+      // 相对路径同样按会话工作目录解析（见 fileRefRoot 的说明）
+      const file = resolve(fileRefRoot(), arg)
       if (!existsSync(file)) {
         write(`${c.red('文件不存在：' + file)}\n`)
         return true
@@ -2782,6 +2804,14 @@ async function handleCommand(line: string): Promise<boolean> {
     }
     case 'reload':
       reloadPromptTemplates(true)
+      // 插件启用状态由桌面设置页维护：重载后提示仍停用的数量，避免「装了却看不到工具」
+      pluginHost.reload()
+      {
+        const off = pluginHost.list().filter((p) => !p.enabled).length
+        write(
+          `  ${c.dim(`已重新加载插件${off ? `（${off} 个已安装但停用，请在桌面版设置 → 插件中启用）` : ''}`)}\n`
+        )
+      }
       return true
     case 'quit':
     case 'exit':
@@ -2848,7 +2878,19 @@ async function runHeadless(prompt: string, json: boolean): Promise<number> {
     }
 
     try {
-      runner.send(sessionId, prompt)
+      // 与交互模式一致：无头提示词里的 `@路径` 也按会话工作目录展开成附件
+      // （脚本里 `metis --print "看看 @src/a.ts"` 不该和交互式输入得到不同结果）
+      let attachments: Attachment[] | undefined
+      if (/@/.test(prompt)) {
+        const refs = collectFileRefs(prompt)
+        attachments = refs.attachments
+        if (refs.failed.length && !json) {
+          process.stderr.write(
+            `metis: 未作为附件（不存在、非普通文件、空文件或超过大小限制）：${refs.failed.join('、')}\n`
+          )
+        }
+      }
+      runner.send(sessionId, prompt, attachments)
     } catch (err) {
       if (json) process.stdout.write(`${JSON.stringify({ type: 'error', message: (err as Error).message })}\n`)
       else process.stderr.write(`metis: ${(err as Error).message}\n`)
