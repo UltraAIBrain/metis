@@ -23,7 +23,8 @@ export interface McpElicitRequest {
 }
 
 export interface McpElicitAnswer {
-  action: 'accept' | 'decline'
+  /** cancel 只出现在会话关闭/取消路径：消费方（context / repl）把它映射成 decline 回给 server */
+  action: 'accept' | 'decline' | 'cancel'
   content?: Record<string, string | number | boolean>
 }
 
@@ -85,17 +86,97 @@ export function answerMcpElicit(
 /**
  * run 结束 / 会话删除时统一切掉该会话的未决表单（对齐 ask 的 abort 语义）：
  * 表单由某次工具调用期间到达，run 已结束时再等用户答复只会挂到超时。
- * 注意不要先 delete 再 reject：reject 内部的 cleanup 以「条目还在」为准，
+ * 注意不要先 delete 再 resolve：resolve 内部的 cleanup 以「条目还在」为准，
  * 预先删除会让底层 promise 永远不被兑现。
  */
-export function cancelElicitsForSession(sessionId: string, reason: string): number {
+export function cancelElicitsForSession(sessionId: string, _reason: string): number {
   let n = 0
   for (const p of [...pending.values()]) {
     if (p.sessionId !== sessionId) continue
-    p.reject(new Error(reason))
+    // 以 { action: 'cancel' } 兑现而不是 reject：消费方把它映射成 decline，
+    // JSON-RPC 层回正常 result（decline 是合法结果）；reject 只会变成没人接的 error 响应。
+    // _reason 仅为兼容既有调用方签名保留，取消语义已不再携带错误文本
+    p.resolve({ action: 'cancel' })
     n++
   }
   return n
+}
+
+/** oneOf 单支提取出的选项：value 是要回传 server 的字面量，label 仅用于展示 */
+interface OneOfOption {
+  value: string
+  label: string
+}
+
+/** 从 oneOf 单支提取选项：支持「properties 单字段（const/enum）」「const」「enum」三种形态 */
+function oneOfBranchOption(branch: unknown): { fieldName?: string; option?: OneOfOption } {
+  if (!branch || typeof branch !== 'object') return {}
+  const b = branch as {
+    title?: unknown
+    const?: unknown
+    enum?: unknown
+    properties?: Record<string, unknown>
+  }
+  const title = typeof b.title === 'string' ? b.title : undefined
+  if (b.properties && typeof b.properties === 'object') {
+    const entries = Object.entries(b.properties)
+    if (entries.length !== 1) return {}
+    const [name, sub] = entries[0] as [string, { const?: unknown; enum?: unknown; description?: unknown }]
+    const value =
+      sub.const !== undefined
+        ? String(sub.const)
+        : Array.isArray(sub.enum) && sub.enum.length
+          ? String(sub.enum[0])
+          : undefined
+    if (value === undefined) return {}
+    const label = title ?? (typeof sub.description === 'string' ? sub.description : undefined) ?? value
+    return { fieldName: name, option: { value, label } }
+  }
+  if (b.const !== undefined) return { option: { value: String(b.const), label: title ?? String(b.const) } }
+  if (Array.isArray(b.enum) && b.enum.length) {
+    return { option: { value: String(b.enum[0]), label: title ?? String(b.enum[0]) } }
+  }
+  return {}
+}
+
+/** 整个 oneOf 映射成一个单选字段：字段名取分支自带的属性名（纯枚举支回退 value），选项按分支顺序 */
+function fieldFromOneOf(oneOf: unknown[]): McpElicitField | null {
+  let fieldName: string | undefined
+  /** 是否已从首个可映射分支记下字段名（undefined 也算一种取值，需用单独标记区分「还没记」） */
+  let named = false
+  /** 分支属性名是否不一致：不一致就放弃映射，不能拿首分支的名字去猜 */
+  let inconsistent = false
+  const options: string[] = []
+  const labels: string[] = []
+  for (const branch of oneOf) {
+    const { fieldName: name, option } = oneOfBranchOption(branch)
+    if (!option) continue
+    if (!named) {
+      fieldName = name
+      named = true
+    } else if (name !== fieldName) inconsistent = true
+    options.push(option.value)
+    labels.push(option.label)
+  }
+  if (!options.length) return null
+  // 回传只能带一个字段名：各分支属性名不同时（如 typing/clicking 各自一个属性）无法用单字段表达，
+  // 猜首分支会让 server 按错误字段名解析整个 oneOf 并报参数不合法——宁可不展示表单，也不要猜
+  if (inconsistent) return null
+  const capped = options.slice(0, MAX_OPTIONS)
+  // UI 的选项字符串会原样回传给 server，options 只能放 value；label 语义不同时在描述里给出对照
+  const description = labels
+    .slice(0, capped.length)
+    .some((label, i) => label !== capped[i])
+    ? capped.map((value, i) => (labels[i] === value ? value : `${labels[i]}（${value}）`)).join('；').slice(0, 300)
+    : undefined
+  return {
+    name: fieldName ?? 'value',
+    description,
+    options: capped,
+    // 单选枚举必须选一项：空表单会被 server 拒绝
+    required: true,
+    valueType: 'string'
+  }
 }
 
 /** 从 MCP requestedSchema 解析出表单字段（截断保护在转换层做，UI 不再关心 schema） */
@@ -105,10 +186,16 @@ export function fieldsFromSchema(
   const s = schema as
     | {
         properties?: Record<string, { enum?: unknown[]; description?: unknown; type?: unknown }>
+        oneOf?: unknown
         required?: unknown
       }
     | undefined
   const properties = s?.properties ?? {}
+  // 平铺 properties 优先；没有可用字段时尝试 oneOf 枚举型 schema（映射成一个单选字段）
+  if (!Object.keys(properties).length && Array.isArray(s?.oneOf)) {
+    const field = fieldFromOneOf(s.oneOf)
+    return field ? [field] : []
+  }
   const requiredList = Array.isArray(s?.required) ? s.required : []
   const requiredSet = new Set(requiredList.map((name) => String(name)))
   return Object.entries(properties)

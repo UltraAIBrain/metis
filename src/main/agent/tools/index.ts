@@ -88,7 +88,8 @@ export async function executeTool(
     return { content: `Error: 当前执行器未授权工具 ${name}。`, isError: true }
   }
   // 插件 PreToolUse 钩子链：deny 拦截、modify 改参（审计/风控类插件挂这里，fail-open）
-  const gate = pluginHost.runBeforeTool(name, input)
+  // 钩子链支持 async 插件（带 3 秒超时），这里必须 await
+  const gate = await pluginHost.runBeforeTool(name, input)
   if (gate.denied) {
     ctx.log('tool.hook_denied', { tool: name, reason: gate.denied })
     return { content: `Error: 本次 ${name} 调用被插件拦截：${gate.denied}`, isError: true }
@@ -101,8 +102,8 @@ export async function executeTool(
   }
   try {
     const result = await tool.run(effectiveInput, ctx)
-    // 后置钩子看到的是工具真实结果；改写后的 content 才参与后续 digest/budget 判断。
-    return pluginHost.runAfterTool(name, effectiveInput, result)
+    // 后置钩子看到的是工具真实结果；改写后的 content 才参与后续 digest/budget 判断（可能为 async）
+    return await pluginHost.runAfterTool(name, effectiveInput, result)
   } catch (err) {
     if (err instanceof ToolError) return { content: `Error: ${err.message}`, isError: true }
     const msg = err instanceof Error ? err.message : String(err)

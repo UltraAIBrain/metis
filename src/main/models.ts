@@ -200,10 +200,11 @@ export function canReuseCredentials(
   requestedBaseUrl: string
 ): boolean {
   if (savedProtocol !== requestedProtocol) return false
+  // 两边都能解析成 URL 时比 origin；解析不了退回字符串相等（与 config.ts 的语义保持一致）
   try {
     return new URL(savedBaseUrl).origin === new URL(requestedBaseUrl).origin
   } catch {
-    return false
+    return savedBaseUrl === requestedBaseUrl
   }
 }
 
@@ -233,7 +234,10 @@ export async function listModels(protocol: Protocol, baseUrl: string, apiKey: st
     try {
       payload = await getJson(url, headers)
     } catch (err) {
-      if (protocol === 'responses') {
+      // 仅 404 / bad_response 视为"后端没有公开 /models"，回退 Codex 候选；
+      // 401、超时等真实故障必须抛出去，静默回退会把配置错误掩盖成"列表为空"
+      const failure = err instanceof AgentFailure ? err : null
+      if (protocol === 'responses' && (failure?.status === 404 || failure?.kind === 'bad_response')) {
         // ChatGPT 后端没有公开 /models：给一份候选让用户选，参数由内置表补
         return CODEX_FALLBACK_MODELS.map((id) => withMeta(id, { id }, { contextWindow: undefined, maxOutput: undefined, inputs: undefined }))
       }

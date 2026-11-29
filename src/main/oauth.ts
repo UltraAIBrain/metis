@@ -107,14 +107,19 @@ async function tokenRequest(
   const text = await res.text()
   if (!res.ok) {
     let detail = text
+    let oauthError: string | undefined
     try {
       const parsed = JSON.parse(text) as Record<string, unknown>
       const v = parsed.error_description ?? parsed.error ?? text
       detail = typeof v === 'string' ? v : JSON.stringify(v)
+      // 记录 OAuth 标准错误码（如 invalid_grant），供刷新失败时判断「授权是否失效」
+      if (typeof parsed.error === 'string') oauthError = parsed.error
     } catch {
       /* 保留原文 */
     }
-    throw new Error(`token 接口返回 ${res.status}：${detail.slice(0, 200)}`)
+    const err = new Error(`token 接口返回 ${res.status}：${detail.slice(0, 200)}`) as Error & { oauthError?: string }
+    if (oauthError) err.oauthError = oauthError
+    throw err
   }
   try {
     return tokensFrom(JSON.parse(text) as Record<string, unknown>)
@@ -138,6 +143,13 @@ export function exchangeCode(
     code_verifier: verifier,
     redirect_uri: `http://localhost:${port}/auth/callback`
   })
+}
+
+/** 刷新失败是否为授权失效（invalid_grant）：refresh token 可能已被其他进程轮换，值得重读配置重试 */
+function isGrantInvalid(err: unknown): boolean {
+  const e = err as (Error & { oauthError?: string }) | null
+  if (e?.oauthError) return e.oauthError === 'invalid_grant'
+  return typeof e?.message === 'string' && e.message.includes('invalid_grant')
 }
 
 /** 用 refresh token 换新的 access token（refresh token 可能轮换，一并更新） */
@@ -188,21 +200,45 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
   let server: Server | null = null
   let timer: NodeJS.Timeout | null = null
   let settled = false
+  let codeHandled = false
   let failLogin: ((err: Error) => void) | null = null
 
-  const cleanup = (): void => {
+  /** 等待监听句柄真正释放：server.close() 走 libuv uv_close，端口异步释放，
+   *  不等它完成就 resolve/reject，调用方立刻用同端口发起下一次登录会撞 EADDRINUSE。
+   *  浏览器可能还挂着并发连接（刷新成功页、favicon），close 回调会延后甚至不触发，
+   *  所以先断开空闲连接，再用 2s 兜底，绝不让登录 promise 永久 pending。 */
+  const closeAndRelease = async (): Promise<void> => {
+    const srv = server
+    server = null
     if (timer) clearTimeout(timer)
     timer = null
-    server?.close()
-    server = null
+    if (!srv) return
+    try {
+      // 断掉 keep-alive 空闲连接，否则 close 回调要等它们自然超时
+      srv.closeIdleConnections?.()
+    } catch {
+      /* 老版本运行时没有该 API */
+    }
+    await Promise.race([
+      new Promise<void>((done) => srv.close(() => done())),
+      new Promise<void>((done) => {
+        const t = setTimeout(done, 2_000)
+        // 兜底计时器不该拖住进程退出（CLI 登录完成后要能立即退出）
+        t.unref()
+      })
+    ])
   }
 
   const promise = new Promise<OAuthTokens>((resolve, reject) => {
     const fail = (err: Error): void => {
       if (settled) return
       settled = true
-      cleanup()
-      reject(err)
+      // 与成功路径走同一关闭流程：先关监听并等端口释放再 reject，
+      // 这样取消后立刻重登不会撞 EADDRINUSE（也就不会出现误导性的“已有登录在进行”）。
+      void closeAndRelease().then(
+        () => reject(err),
+        () => reject(err)
+      )
     }
     failLogin = fail
 
@@ -219,6 +255,13 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
       if (backState !== state) {
         res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
         res.end('登录 state 不匹配，本次请求已忽略。')
+        return
+      }
+      // 首个合法 code 受理后服务即关闭；迟到的重复回调（如刷新成功页）一律 409 忽略，
+      // 避免二次换码失败把已经成功的登录 reject 掉。
+      if (codeHandled) {
+        res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' })
+        res.end('登录已受理，请回到 Metis 继续使用。')
         return
       }
       // 先给浏览器回话，再处理结果，用户不用等服务端
@@ -238,12 +281,20 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
         fail(new Error('回调缺少授权码'))
         return
       }
+      codeHandled = true
+      // 迟到的重复回调（如刷新成功页）由上方 409 拦截，不会再把已成功的登录 reject 掉。
+      // 成功路径等待端口真正释放后再 resolve：调用方（冒烟/CLI 连续登录）立刻用同端口
+      // 发起下一次登录，不等 uv_close 完成会撞 EADDRINUSE。
       exchangeCode(code, verifier, opts)
-        .then((tokens) => {
+        .then(async (tokens) => {
           if (settled) return
           settled = true
-          cleanup()
-          resolve(tokens)
+          // 关闭阶段哪怕出现意外也不能让 promise 永久 pending
+          try {
+            await closeAndRelease()
+          } finally {
+            resolve(tokens)
+          }
         })
         .catch(fail)
     })
@@ -268,9 +319,9 @@ export function startLogin(opts: OauthEndpoints = {}): LoginHandle {
     cancel: (reason) => {
       const message = reason ?? '用户取消登录'
       logger.info('oauth.login_cancelled', { reason: message })
-      // 只 cleanup 不 reject 会让调用方继续挂到超时；取消必须让 promise 立即失败。
+      // 取消必须让 promise 立即失败；同时要关掉监听并等端口释放，
+      // 否则用户马上重登会撞 EADDRINUSE（失败/取消统一走 fail）。
       failLogin?.(new Error(message))
-      cleanup()
     }
   }
 }
@@ -305,7 +356,26 @@ export async function resolveBearer(
           if (!flight) {
             const expectedRefresh = stored.refreshToken
             flight = (async (): Promise<OAuthTokens> => {
-              const refreshed = await refreshTokens(expectedRefresh, opts)
+              let refreshed: OAuthTokens
+              try {
+                refreshed = await refreshTokens(expectedRefresh, opts)
+              } catch (err) {
+                if (!isGrantInvalid(err)) throw err
+                // invalid_grant：refresh token 已失效。可能是另一进程（桌面/CLI）刚完成轮换——
+                // 重读磁盘配置，若 refreshToken 已变化，用新 token 重试一次；否则按原错误上抛。
+                config.loadFresh()
+                const latest = config.oauthFor(profile.id)
+                if (!latest?.refreshToken || latest.refreshToken === expectedRefresh) throw err
+                const rotatedRefresh = latest.refreshToken
+                const retried = await refreshTokens(rotatedRefresh, opts)
+                // 写回前再校验：另一进程刚写入的凭据不得被本次结果覆盖
+                const current = config.oauthFor(profile.id)
+                if (!current) throw new Error('登录状态已改变，已丢弃过期的刷新结果')
+                if (current.refreshToken !== rotatedRefresh) return current
+                config.setOAuth(profile.id, retried)
+                logger.info('oauth.token_refreshed', { profile: profile.id, account: retried.account, viaRotated: true })
+                return retried
+              }
               // 刷新期间用户可能已 logout 或重新登录：旧响应不得把凭据写回去。
               // 另一进程若已完成轮换，直接采用它写入的新 token。
               const current = config.oauthFor(profile.id)

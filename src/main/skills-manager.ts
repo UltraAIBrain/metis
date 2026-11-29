@@ -67,7 +67,8 @@ export function skillsRead(rawId: string): SkillDetail {
 export function skillsWrite(rawId: string, description: string, body: string): SkillInfo[] {
   const id = String(rawId ?? '').trim()
   if (!SKILL_ID_RE.test(id)) throw new Error('技能 id 只能是小写字母/数字/连字符（2–40 字符）')
-  const desc = String(description ?? '').trim().slice(0, MAX_DESC_CHARS)
+  // frontmatter 的 description 是单行字段：换行会破坏 --- 结构，先压成空格
+  const desc = String(description ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_DESC_CHARS)
   const content = String(body ?? '').trim()
   if (!desc) throw new Error('description 不能为空（一句话说明适用场景）')
   if (content.length > MAX_BODY_CHARS) throw new Error(`技能正文超过 ${MAX_BODY_CHARS} 字符上限，请精简。`)

@@ -1,9 +1,9 @@
 import type { Block, Message, StopReason, Usage } from '@shared/types'
-import { AgentFailure, classifyHttp } from '../errors'
+import { AgentFailure, classifyHttp, parseRetryAfterMs } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
-import { ensureOk, parseToolArgs, request, sseData } from './sse'
+import { ensureOk, parseToolArgs, readErrorBody, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
-import { isRenderable, isUnsupportedParamError, supportsAnthropicEffort, textOf } from './types'
+import { isRenderable, isUnsupportedParamError, mapEffort, supportsAnthropicEffort, textOf } from './types'
 
 type ABlock =
   | { type: 'text'; text: string }
@@ -101,9 +101,10 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
         }))
       }
 
-      // Claude 5.x 用 output_config.effort；老模型认不出来的话靠 400 兜底重试
+      // Claude 5.x 用 output_config.effort 控制思考深度；老模型认不出来的话靠 400 兜底重试。
+      // effort 只认 low/medium/high，`max` 原样透传会 400 后被当成"不支持"静默降级
       const wantsEffort = supportsAnthropicEffort(req.model)
-      if (wantsEffort) body.output_config = { effort: req.thinking }
+      if (wantsEffort) body.output_config = { effort: mapEffort(req.thinking) }
 
       const post = (payload: Record<string, unknown>): Promise<Response> =>
         request(url, {
@@ -119,13 +120,14 @@ export function createAnthropicProvider(baseUrl: string, apiKey: string, log?: P
 
       let res = await post(body)
       if (!res.ok && wantsEffort) {
-        const detail = await res.text()
+        // 读错误体要有界（10s 上限），限流/5xx 还要把 Retry-After 带给重试策略
+        const detail = await readErrorBody(res)
         if (res.status === 400 && isUnsupportedParamError(detail)) {
           log?.('provider.param_skipped', { model: req.model, param: 'output_config' })
           delete body.output_config
           res = await post(body)
         } else {
-          throw classifyHttp(res.status, detail)
+          throw classifyHttp(res.status, detail, parseRetryAfterMs(res.headers.get('retry-after')))
         }
       }
 

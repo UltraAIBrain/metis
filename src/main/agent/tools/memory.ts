@@ -93,7 +93,7 @@ export const memoryTool: AgentTool = {
             throw new ToolError(`用户画像已接近上限（${MAX_USER_CHARS} 字符）。请先用 action=rewrite 精简。`)
           }
           writeUser(`${current}${current && !current.endsWith('\n') ? '\n' : ''}- [${date}] ${flat}\n`)
-          noteMemoryWrite()
+          noteMemoryWrite(ctx.sessionId)
           ctx.log('tool.memory', { action, scope, chars: content.length })
           return { content: '已记入用户画像。', isError: false }
         })
@@ -105,7 +105,7 @@ export const memoryTool: AgentTool = {
         }
         return withMemoryWriteLock(() => {
           writeUser(`${content}\n`)
-          noteMemoryWrite()
+          noteMemoryWrite(ctx.sessionId)
           ctx.log('tool.memory', { action, scope, chars: content.length })
           return { content: '用户画像已重写。', isError: false }
         })
@@ -192,7 +192,7 @@ export const memoryTool: AgentTool = {
         } catch (err) {
           ctx.log('tool.memory.holo_failed', { id, message: (err as Error).message })
         }
-        noteMemoryWrite()
+        noteMemoryWrite(ctx.sessionId)
         ctx.log('tool.memory', { action, id, chars: content.length })
         return { content: `已记入 (${id})。后续可用 ids="${id} mY" 关联其他记忆。`, isError: false }
       })
@@ -209,6 +209,13 @@ export const memoryTool: AgentTool = {
         const keep = new Set(kept.map((e) => e.id))
         const holo = loadHolo()
         const graph = loadGraph()
+        graph.edges = graph.edges.filter((e) => keep.has(e.a) && keep.has(e.b))
+        // 模型可能在 rewrite 内容里手写 id：nextId 必须超过文件里的最大 id，否则 append 会撞号
+        const maxKept = kept.reduce((n, e) => Math.max(n, Number(e.id.slice(1)) || 0), 0)
+        if (graph.nextId <= maxKept) graph.nextId = maxKept + 1
+        // 写顺序与 append 一致：先推进图（消耗 id / 清理边），再写记忆文件——
+        // 反过来若文件写成功而图写失败，nextId 会回退导致后续 append 撞号。
+        saveGraph(graph)
         writeMemory(`${content}\n`)
         // 清理失效 id 的元数据：rewrite 之后不在文件里的条目，其全息与边一并删除
         for (const id of Object.keys(holo)) {
@@ -219,12 +226,7 @@ export const memoryTool: AgentTool = {
         } catch (err) {
           ctx.log('tool.memory.holo_failed', { message: (err as Error).message })
         }
-        graph.edges = graph.edges.filter((e) => keep.has(e.a) && keep.has(e.b))
-        // 模型可能在 rewrite 内容里手写 id：nextId 必须超过文件里的最大 id，否则 append 会撞号
-        const maxKept = kept.reduce((n, e) => Math.max(n, Number(e.id.slice(1)) || 0), 0)
-        if (graph.nextId <= maxKept) graph.nextId = maxKept + 1
-        saveGraph(graph)
-        noteMemoryWrite()
+        noteMemoryWrite(ctx.sessionId)
         ctx.log('tool.memory', { action, chars: content.length })
         return { content: '记忆已重写。', isError: false }
       })

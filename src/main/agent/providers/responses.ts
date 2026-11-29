@@ -3,7 +3,15 @@ import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
 import { ensureOk, parseToolArgs, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
-import { isRenderable, isUnsupportedParamError, supportsEffort, textOf } from './types'
+import {
+  classifyStreamError,
+  extractUnsupportedParam,
+  isRenderable,
+  isUnsupportedParamError,
+  mapEffort,
+  supportsEffort,
+  textOf
+} from './types'
 
 /**
  * OpenAI Responses API（ChatGPT 登录后的 codex 后端）。
@@ -91,8 +99,8 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
       }
       if (!supportsEffort(req.model)) body.temperature = req.temperature
       if (req.maxTokens && req.maxTokens > 0) body.max_output_tokens = req.maxTokens
-      // Responses API 的思考强度取 low/medium/high；max 映射为 high
-      if (wantsEffort) body.reasoning = { effort: req.thinking === 'low' ? 'low' : 'high' }
+      // Responses API 的思考强度取 low/medium/high；`max` 原样传会 400，统一映射为 high，其余透传
+      if (wantsEffort) body.reasoning = { effort: mapEffort(req.thinking) }
 
       const post = (payload: Record<string, unknown>): Promise<Response> =>
         request(url, {
@@ -111,7 +119,8 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
       for (let guard = 0; guard < 2 && !res.ok && res.status === 400; guard++) {
         const text = await res.text()
         if (!isUnsupportedParamError(text)) throw classifyHttp(res.status, text)
-        const named = text.match(/(?:unknown field|unrecognized|unsupported|invalid)[^'"]*['"](\w+)['"]/)?.[1]
+        // 先取 JSON 错误体里的 param 字段，取不到再用放宽正则（字段名不一定包引号）
+        const named = extractUnsupportedParam(text)
         const candidates = named && droppable.includes(named) ? [named, ...droppable.filter((p) => p !== named)] : droppable
         const param = candidates.find((p) => p in body)
         if (!param) throw classifyHttp(res.status, text)
@@ -143,9 +152,13 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
 
         if (type === 'error' || type === 'response.failed') {
           const errObj = (json.error ?? (json.response as Record<string, unknown> | undefined)?.error) as
-            | { message?: string }
+            | { message?: string; type?: string; code?: string }
             | undefined
-          throw new AgentFailure('bad_response', `模型服务错误：${errObj?.message ?? payload.slice(0, 200)}`)
+          // 按报错的 type/code 分类：限流/过载可重试，服务端/超时按 server，其余才是坏响应
+          throw new AgentFailure(
+            classifyStreamError(errObj),
+            `模型服务错误：${errObj?.message ?? payload.slice(0, 200)}`
+          )
         }
 
         if (type === 'response.output_text.delta' && typeof json.delta === 'string') {
@@ -191,8 +204,19 @@ export function createResponsesProvider(baseUrl: string, apiKey: string, log?: P
         if (type === 'response.completed' || type === 'response.incomplete') {
           finish = type === 'response.completed' ? 'completed' : 'incomplete'
           const response = json.response as Record<string, unknown> | undefined
-          const rawUsage = response?.usage as { input_tokens?: number; output_tokens?: number } | undefined
-          if (rawUsage) usage = { input: rawUsage.input_tokens ?? 0, output: rawUsage.output_tokens ?? 0 }
+          const rawUsage = response?.usage as
+            | {
+                input_tokens?: number
+                output_tokens?: number
+                input_tokens_details?: { cached_tokens?: number }
+              }
+            | undefined
+          if (rawUsage)
+            usage = {
+              input: rawUsage.input_tokens ?? 0,
+              output: rawUsage.output_tokens ?? 0,
+              cachedInput: rawUsage.input_tokens_details?.cached_tokens
+            }
           const details = response?.incomplete_details as { reason?: string } | undefined
           if (details?.reason) incompleteReason = details.reason
           continue

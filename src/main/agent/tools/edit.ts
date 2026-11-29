@@ -57,22 +57,21 @@ export const editTool: AgentTool = {
     const oldView = oldStr.replace(/\r\n/g, '\n')
     const newView = newStr.replace(/\r\n/g, '\n')
 
-    const occurrences: number[] = []
-    let idx = beforeView.indexOf(oldView)
-    while (idx !== -1 && occurrences.length < 50) {
-      occurrences.push(idx)
-      idx = beforeView.indexOf(oldView, idx + oldView.length)
+    // 匹配总数独立累加（不设收集上限）：报错文案与 replaceAll 摘要都要真实数字
+    let occurrences = 0
+    for (let idx = beforeView.indexOf(oldView); idx !== -1; idx = beforeView.indexOf(oldView, idx + oldView.length)) {
+      occurrences++
     }
 
-    if (occurrences.length === 0) {
+    if (occurrences === 0) {
       return {
         content: `Error: 在 ${rel} 中找不到 old_string。请先用 read 查看当前内容，逐字符核对（注意缩进与换行）。`,
         isError: true
       }
     }
-    if (occurrences.length > 1 && !replaceAll) {
+    if (occurrences > 1 && !replaceAll) {
       return {
-        content: `Error: old_string 在 ${rel} 中匹配到 ${occurrences.length} 处。请提供更长、唯一的上下文，或传 replace_all=true。`,
+        content: `Error: old_string 在 ${rel} 中匹配到 ${occurrences} 处。请提供更长、唯一的上下文，或传 replace_all=true。`,
         isError: true
       }
     }
@@ -84,7 +83,7 @@ export const editTool: AgentTool = {
     atomicWriteFile(abs, after)
 
     const diff = diffText(before, after, rel)
-    const summary = `已修改 ${rel}（+${diff.additions} −${diff.removals}${replaceAll && occurrences.length > 1 ? `，共 ${occurrences.length} 处` : ''}）`
+    const summary = `已修改 ${rel}（+${diff.additions} −${diff.removals}${replaceAll && occurrences > 1 ? `，共 ${occurrences} 处` : ''}）`
     const body = diff.text.length > MAX_RESULT_CHARS ? `${diff.text.slice(0, MAX_RESULT_CHARS)}\n… diff 已截断` : diff.text
 
     ctx.log('tool.edit', { path: abs, additions: diff.additions, removals: diff.removals })

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ShellKind } from '@shared/types'
@@ -20,10 +21,30 @@ const DENY = '拒绝'
 /** 提问卡片能完整展示的命令长度上限：截断后的命令里可能正藏着危险的那一段，不给一键批准 */
 const MAX_APPROVAL_CHARS = 2000
 
+/** fullOutput 临时日志登记表：文件在整个进程存活期内供 UI / codemode 读取，进程退出时统一删除 */
+const fullOutputFiles = new Set<string>()
+let fullOutputCleanupHooked = false
+function hookFullOutputCleanup(): void {
+  if (fullOutputCleanupHooked) return
+  fullOutputCleanupHooked = true
+  // exit 钩子里只能用同步 API
+  process.once('exit', () => {
+    for (const file of fullOutputFiles) {
+      try {
+        unlinkSync(file)
+      } catch {
+        /* 已不存在 */
+      }
+    }
+  })
+}
+
 interface ShellPlan {
   mode: 'encoded' | 'shell' | 'argv'
   file: string
   args: string[]
+  /** shell 模式实际执行的命令串（cmd 模式包一层 chcp 65001；其余为空） */
+  command?: string
 }
 
 function systemPowerShell(): string | null {
@@ -64,7 +85,13 @@ function planFor(kind: ShellKind, command: string): ShellPlan {
 
   if (resolved === 'cmd') {
     if (!isWin) throw new ToolError('cmd 仅在 Windows 可用')
-    return { mode: 'shell', file: 'cmd.exe', args: [] }
+    // cmd.exe 默认按 OEM 代码页（中文系统是 GBK）输出，中文会乱码：把命令包一层
+    // `chcp 65001>nul&`，先把当前 cmd 会话切到 UTF-8 再跑原命令（>nul 吞掉切换提示）。
+    // spawn 的 shell 模式最终拼成 `cmd.exe /d /s /c "<整串>"`，/s 规则剥掉的是最外层引号，
+    // 原命令自身的引号语义不受影响。这里用单 & 而不是 &&：个别环境（受限控制台 / 重定向）
+    // 里 chcp 会返回非 0，`&&` 短路会让原命令根本没跑却报 exit 1，模型误以为命令本身失败而反复重试；
+    // 单 & 顺序执行，退出码归属最后一条命令，仍是原命令自己的退出码。
+    return { mode: 'shell', file: 'cmd.exe', args: [], command: `chcp 65001>nul&${command}` }
   }
 
   // bash 必须直接走 argv；Windows 的通用 shell 路径会按 cmd.exe 规则拼 /d /s /c。
@@ -113,7 +140,7 @@ function killTree(child: ChildProcess): void {
   }
 }
 
-export const bashTool: AgentTool & { lastDenied?: string } = {
+export const bashTool: AgentTool = {
   spec: {
     name: 'bash',
     description:
@@ -144,7 +171,6 @@ export const bashTool: AgentTool & { lastDenied?: string } = {
     const remembered = !scan.opaque && Boolean(head) && readAllowlist(ctx.workspace).has(head)
     if (approvalDecision(mode, scan, remembered) === 'ask') {
       if (command.length > MAX_APPROVAL_CHARS) {
-        this.lastDenied = command
         return {
           content:
             `Error: 命令命中危险模式（${scan.dangerous}）且过长（${command.length} 字符，上限 ${MAX_APPROVAL_CHARS}），` +
@@ -169,7 +195,6 @@ export const bashTool: AgentTool & { lastDenied?: string } = {
       const picked = answer.structured as { choice?: number } | undefined
       const label = typeof picked?.choice === 'number' ? options[picked.choice] : undefined
       if (label !== ALLOW_ONCE && label !== ALLOW_REMEMBER) {
-        this.lastDenied = command
         return { content: `用户拒绝了这条命令，未执行：${command}`, isError: true }
       }
       if (label === ALLOW_REMEMBER && head) addAllowlistEntry(ctx.workspace, head)
@@ -185,7 +210,7 @@ export const bashTool: AgentTool & { lastDenied?: string } = {
         child =
           plan.mode === 'encoded' || plan.mode === 'argv'
             ? spawn(plan.file, plan.args, { cwd: ctx.workspace, windowsHide: true, env: shellEnv(), detached })
-            : spawn(command, { cwd: ctx.workspace, shell: plan.file, windowsHide: true, env: shellEnv() })
+            : spawn(plan.command ?? command, { cwd: ctx.workspace, shell: plan.file, windowsHide: true, env: shellEnv() })
       } catch (err) {
         resolve({ content: `Error: 无法启动 shell：${(err as Error).message}`, isError: true })
         return
@@ -280,12 +305,22 @@ export const bashTool: AgentTool & { lastDenied?: string } = {
         // 模型只看到 200KB 截断文本；更长的完整输出写到临时文件，供 UI / codemode 读取。
         let fullOutputPath: string | undefined
         if (fullBytes > MAX_OUTPUT_BYTES) {
+          // tmpdir 是共享目录：固定名可被预测/抢占，文件名带 randomBytes 随机后缀
+          const file = join(tmpdir(), `metis-bash-${Date.now()}-${process.pid}-${randomBytes(6).toString('hex')}.log`)
           try {
-            fullOutputPath = join(tmpdir(), `metis-bash-${Date.now()}-${process.pid}.log`)
-            writeFileSync(fullOutputPath, Buffer.concat(fullChunks))
-            footerParts.push(`完整输出：${fullOutputPath}`)
+            writeFileSync(file, Buffer.concat(fullChunks))
+            fullOutputPath = file
+            fullOutputFiles.add(file)
+            hookFullOutputCleanup()
+            footerParts.push(`完整输出：${file}`)
           } catch {
             fullOutputPath = undefined
+            // 失败也清理：写失败可能留下部分内容的残留文件
+            try {
+              unlinkSync(file)
+            } catch {
+              /* 文件不存在 */
+            }
           }
         }
         ctx.log('tool.bash', { cmd: command.slice(0, 200), code, durationMs, truncated, timedOut, aborted })

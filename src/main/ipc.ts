@@ -1,4 +1,4 @@
-import { BrowserWindow, app, dialog, ipcMain, shell, type IpcMainInvokeEvent, type OpenDialogOptions } from 'electron'
+import { BrowserWindow, app, dialog, ipcMain, shell, type IpcMainInvokeEvent, type MessageBoxOptions, type OpenDialogOptions } from 'electron'
 import { existsSync, statSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -30,7 +30,7 @@ import { getDataDir, paths } from './paths'
 import { canReuseCredentials, listModels } from './models'
 import { resolveBearer, startLogin, type LoginHandle } from './oauth'
 import { pluginHost } from './plugins'
-import { getProjectApproval, projectResourcesAllowed, hasProjectResources, setProjectApproval } from './project-approval'
+import { getProjectApproval, hasProjectApproval, projectResourcesAllowed, hasProjectResources, setProjectApproval } from './project-approval'
 import { mcpHost } from './mcp'
 import { describeFailure } from './agent/errors'
 import { assertSessionId } from './agent/session'
@@ -56,6 +56,19 @@ function validatePatch(raw: unknown): ConfigPatch {
   if (!raw || typeof raw !== 'object') throw new Error('无效的配置参数')
   return raw as ConfigPatch
 }
+
+/** thinking 白名单：sessionNew / sessionThinking 共用，非法值一律忽略（与 config.load 同一集合） */
+const THINKING_LEVELS: ThinkingEffort[] = ['low', 'high', 'max']
+
+function validThinking(value: unknown): ThinkingEffort | undefined {
+  return THINKING_LEVELS.includes(value as ThinkingEffort) ? (value as ThinkingEffort) : undefined
+}
+
+/**
+ * 用户在「启用完全访问」原生确认框里点取消时的固定 message：
+ * IPC 只透传 message，渲染层靠这句识别「取消」而不是「失败」（见 store.setProjectApproval）。
+ */
+const APPROVAL_CANCEL_MESSAGE = '已取消启用完全访问模式'
 
 /** 弹系统目录选择框；取消返回 null，调用方据此决定"什么都不做"。 */
 async function pickDirectory(win: BrowserWindow | null, defaultPath?: string): Promise<string | null> {
@@ -222,7 +235,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
         model,
         projectId: owned?.id
       })
-      if (preset?.thinking) ctx.sessions.setThinking(meta.id, preset.thinking)
+      // 与 sessionThinking 同一白名单：渲染层传入的 preset.thinking 未校验不能直接落盘
+      const thinking = validThinking(preset?.thinking)
+      if (thinking) ctx.sessions.setThinking(meta.id, thinking)
       if (dir) ctx.config.setLastCwd(dir)
       ctx.config.setLastSession(meta.id)
       logger.info('session.created', { id: meta.id, cwd: dir || '(lazy)', projectId: owned?.id })
@@ -307,9 +322,7 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   trustedHandle(IPC.sessionThinking, (_e, rawId: string, thinking: string | null): SessionView => {
     const id = assertSessionId(rawId)
-    const value = (['low', 'high', 'max'] as ThinkingEffort[]).includes(thinking as ThinkingEffort)
-      ? (thinking as ThinkingEffort)
-      : undefined
+    const value = validThinking(thinking)
     ctx.sessions.setThinking(id, value)
     logger.info('session.thinking_changed', { id, thinking: value ?? '(global)' })
     return ctx.sessions.view(id)
@@ -416,6 +429,25 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
       const mode =
         rawMode === 'manual' || rawMode === 'auto' || rawMode === 'full' ? rawMode : null
       if (!mode) throw new Error('无效的审批模式')
+      // 切到 full 后命令不再逐条询问审批，属于高危降级：主进程侧必须有原生用户手势，
+      // 不能只信渲染层的一次点击。没保存过模式的项目（默认值虽是 full）同样按“当前不是 full”处理。
+      const current = hasProjectApproval(cwd) ? getProjectApproval(cwd) : undefined
+      if (mode === 'full' && current !== 'full') {
+        const win = getWindow()
+        const box: MessageBoxOptions = {
+          type: 'warning',
+          title: '启用完全访问模式',
+          message: '完全访问模式下，Agent 执行命令不再逐条询问审批。',
+          detail: `项目目录：${cwd}\n请确认你信任这个目录里的项目级配置与代码。`,
+          buttons: ['启用完全访问', '取消'],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true
+        }
+        const result = win ? await dialog.showMessageBox(win, box) : await dialog.showMessageBox(box)
+        // 用户点「取消」是正常结果，不是故障：IPC 只透传 message，所以用这句固定文案让渲染层识别
+        if (result.response !== 0) throw new Error(APPROVAL_CANCEL_MESSAGE)
+      }
       setProjectApproval(cwd, mode)
       // 任一显式模式即视为信任项目：立即加载项目级 MCP（失败只降级该 server）
       await mcpHost.reload(cwd, true, id)
@@ -438,13 +470,14 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   })
 
-  const mcpStatus = async (id: string): Promise<McpServerStatus[]> => {
+  const mcpStatus = async (id: string, force = false): Promise<McpServerStatus[]> => {
     const cwd = ctx.sessions.meta(id).cwd
-    await mcpHost.reload(cwd, projectResourcesAllowed(cwd), id)
+    // force：用户手动重载 / 刚完成授权，绕过失败退避立刻重试
+    await mcpHost.reload(cwd, projectResourcesAllowed(cwd), id, force)
     return mcpHost.status()
   }
   trustedHandle(IPC.mcpStatus, globalScoped((_e, id: string) => mcpStatus(id)))
-  trustedHandle(IPC.mcpReload, globalScoped((_e, id: string) => mcpStatus(id)))
+  trustedHandle(IPC.mcpReload, globalScoped((_e, id: string) => mcpStatus(id, true)))
   // 技能管理（与 agent 的 skills 工具读写同一批文件，格式互相兼容）
   trustedHandle(IPC.skillsList, (): SkillInfo[] => skillsList())
   trustedHandle(IPC.skillsRead, (_e, rawId: string): SkillDetail => skillsRead(String(rawId ?? '')))
@@ -460,7 +493,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     const id = assertSessionId(rawId)
     const name = String(rawName ?? '')
     const ok = await mcpHost.authorizeByName(name)
-    if (ok) await mcpStatus(id)
+    // 授权刚完成：这是一次明确的用户操作，绕过失败退避立刻重连
+    if (ok) await mcpStatus(id, true)
     return ok
   })
 

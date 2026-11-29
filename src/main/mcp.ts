@@ -178,6 +178,15 @@ interface Pending {
   timer: NodeJS.Timeout
 }
 
+/** JSON-RPC 消息的公共形态：server→client 请求 / 通知 / 响应都按它分派（见 dispatchMessage） */
+interface RpcMessage {
+  id?: number | string
+  method?: string
+  params?: Record<string, unknown>
+  result?: unknown
+  error?: { message?: string }
+}
+
 interface Connection {
   name: string
   /** 发起本次连接的会话：sampling/elicitation 反向请求按它投递，不再猜 runningIds[0] */
@@ -205,39 +214,65 @@ function readConfig(file: string): Record<string, McpServerConfig> {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers?: Record<string, McpServerConfig> }
     return raw.mcpServers && typeof raw.mcpServers === 'object' ? raw.mcpServers : {}
   } catch (err) {
-    logger.warn('mcp.config_failed', { file, message: (err as Error).message })
+    const e = err as Error
+    // 只记错误名与解析位置，不记 message：JSON.parse 的报错文本含源码片段，可能带出 mcp.json 里的密钥
+    logger.warn('mcp.config_failed', { file, name: e.name, position: /position (\d+)/i.exec(e.message)?.[1] })
     return {}
   }
 }
 
-function toolName(server: string, tool: string): string {
-  return `mcp__${server.replace(/[^a-zA-Z0-9_]/g, '_')}__${tool.replace(/[^a-zA-Z0-9_]/g, '_')}`
+/** 工具名段清洗：server / tool 里的非法字符统一替换成下划线，所有 mcp__ 生成名共用 */
+function sanitizeToolName(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_]/g, '_')
 }
 
-/** MCP 子进程环境：剔除凭据特征变量（与 bash 工具同规则），再叠加配置显式声明项。 */
+function toolName(server: string, tool: string): string {
+  return `mcp__${sanitizeToolName(server)}__${sanitizeToolName(tool)}`
+}
+
+/**
+ * MCP 子进程环境白名单：第三方 server 只拿到基础系统变量（cmd.exe / npx 等依赖这些），
+ * 其余进程环境（可能含凭据、内部地址）一律不外传；配置 env 的显式声明项最后叠加（优先级最高）。
+ */
+const CHILD_ENV_ALLOW = new Set(
+  [
+    'PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMFILES', 'SYSTEMROOT',
+    'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'TZ', 'SHELL',
+    'OS', 'USERNAME', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+    // 需要出网或 TLS 的 server（npx / uvx 拉包、企业代理后的 HTTP server）依赖这些：
+    // 缺了代理或自签 CA 会直接连不上，而它们本身不含凭据
+    'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy',
+    'NODE_EXTRA_CA_CERTS',
+    // 安装器 / 运行时定位自身目录用（ProgramFiles(x86) 与 ProgramData 在部分环境是唯一来源）
+    'PROGRAMDATA', 'SYSTEMDRIVE', 'HOMEDRIVE', 'HOMEPATH', 'PROGRAMFILES(X86)',
+    'PROCESSOR_ARCHITEW6432'
+  ].map((k) => k.toLowerCase())
+)
+
 function childEnv(config: McpServerConfig): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) {
-    if (/KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(k)) continue
-    env[k] = v as string
+    // Windows 环境变量名大小写不敏感（Path / SystemRoot 等），统一按小写比对
+    if (!CHILD_ENV_ALLOW.has(k.toLowerCase()) || v === undefined) continue
+    env[k] = v
   }
   Object.assign(env, config.env ?? {})
   return env
 }
 
 /**
- * Windows 上 npx/uvx 等实为 .cmd 脚本，CreateProcess 只解析 .exe。
- * 纯 fs 探测 PATH：命中 .cmd 而无同名 .exe 时给出明确修复指引，
- * 而不是让 spawn 报一个莫名的 ENOENT。
+ * Windows 上 npx/uvx 等实为 .cmd 脚本，CreateProcess 只解析 .exe：Node ≥20.12.2 对无 shell
+ * 启动 .cmd/.bat 直接抛 EINVAL。命中「命令以 .cmd/.bat 结尾」或「PATH 只有 .cmd 没有同名 .exe」
+ * 时返回 true，由 connect 内部改用 cmd.exe 包装启动（逐 token 引号，见 connect 注释）。
  */
-function windowsCmdHint(command: string): string | null {
-  if (process.platform !== 'win32' || /\.(exe|cmd|bat|com)$/i.test(command)) return null
+function needsCmdWrapper(command: string): boolean {
+  if (process.platform !== 'win32') return false
+  if (/\.(cmd|bat)$/i.test(command)) return true
+  if (/\.(exe|com)$/i.test(command)) return false
   const pathDirs = (process.env.PATH ?? '').split(';').filter(Boolean)
   const foundCmd = pathDirs.some((dir) => existsSync(join(dir, `${command}.cmd`)))
   const foundExe = pathDirs.some((dir) => existsSync(join(dir, `${command}.exe`)))
   return foundCmd && !foundExe
-    ? `Windows 上 ${command} 是 .cmd 脚本，直接启动会 ENOENT；请在 mcp.json 里把 command 写成 ${command}.cmd`
-    : null
 }
 
 /**
@@ -281,6 +316,8 @@ class McpAuthRequiredError extends Error {
 class McpHost {
   private connections = new Map<string, Connection>()
   private errors = new Map<string, { message: string; authUrl?: string }>()
+  /** 失败退避：崩溃/连不上的 server 不要在每个 run 启动时同步重试（否则每次发消息都要等握手超时） */
+  private connectBackoff = new Map<string, { at: number; count: number }>()
   private loadedKey = ''
   /** reload 串行化：5 个调用方（启动/每 run/ipc/cli）可能并发，交错会互相覆盖连接 */
   private reloadChain: Promise<void> = Promise.resolve()
@@ -294,52 +331,98 @@ class McpHost {
   /** token 每次落库 +1：连接注册表据此识别陈旧连接（对齐 Codex 的 auth generation） */
   private authGeneration = 0
 
-  reload(cwd: string | undefined, trusted: boolean, ownerSessionId?: string): Promise<void> {
-    const run = this.reloadChain.then(() => this.doReload(cwd, trusted, ownerSessionId))
+  reload(cwd: string | undefined, trusted: boolean, ownerSessionId?: string, force = false): Promise<void> {
+    const run = this.reloadChain.then(() => this.doReload(cwd, trusted, ownerSessionId, force))
     this.reloadChain = run.catch(() => {})
     return run
   }
 
-  private async doReload(cwd: string | undefined, trusted: boolean, ownerSessionId?: string): Promise<void> {
+  /**
+   * 失败退避窗口：30s → 60s → 120s … 上限 5 分钟。
+   * 只影响「配置没变时的自动补连」，用户手动重载（force）不受限。
+   */
+  private inBackoff(name: string): boolean {
+    const fail = this.connectBackoff.get(name)
+    if (!fail) return false
+    const wait = Math.min(30_000 * 2 ** Math.max(0, fail.count - 1), 300_000)
+    return Date.now() - fail.at < wait
+  }
+
+  private noteConnectFailure(name: string): void {
+    const prev = this.connectBackoff.get(name)
+    this.connectBackoff.set(name, { at: Date.now(), count: (prev?.count ?? 0) + 1 })
+  }
+
+  private async doReload(
+    cwd: string | undefined,
+    trusted: boolean,
+    ownerSessionId?: string,
+    force = false
+  ): Promise<void> {
     const user = readConfig(join(getDataDir(), 'mcp.json'))
     const project = trusted && cwd ? readConfig(join(cwd, '.metis', 'mcp.json')) : {}
     const servers = { ...user, ...project }
     const key = JSON.stringify(servers)
-    if (key === this.loadedKey && this.connections.size) {
+    if (key === this.loadedKey) {
       // 配置没变也要刷新归属：sampling/elicitation 的反向请求按它投递会话
       if (ownerSessionId) for (const conn of this.connections.values()) conn.ownerSessionId = ownerSessionId
+      // 补齐连接表：崩溃退出的 stdio server 已被摘除、授权完成后待重连的 HTTP server 也不在表里，
+      // 缺失者逐一补连（失败记回 errors），其余连接保持不动。
+      // 但补连不能每轮都同步重跑：坏 server 的握手超时可达几十秒，会让每次发消息都卡在建连上，
+      // 因此失败过的 server 按指数退避跳过（最长 5 分钟），到点或用户手动重载（force）再试。
+      // 全部 server 都失败时这里同样生效——不会每个 run 重跑一遍全量握手。
+      for (const [name, config] of Object.entries(servers)) {
+        if (this.connections.has(name)) continue
+        if (!force && this.inBackoff(name)) continue
+        await this.connectOne(name, config, cwd, ownerSessionId)
+      }
       return
     }
     this.loadedKey = key
     this.closeAll()
     this.errors.clear()
+    // 配置变了通常是用户刚改过配置：清掉退避让新配置立即生效
+    this.connectBackoff.clear()
     for (const [name, config] of Object.entries(servers)) {
-      try {
-        const conn = config.command
-          ? await this.connect(name, config, cwd ?? process.cwd())
-          : config.url
-            ? config.transport === 'sse'
-              ? await this.connectSse(name, config)
-              : await this.connectHttp(name, config)
-            : null
-        if (!conn) {
-          this.errors.set(name, { message: '配置无效：需要 command（stdio）或 url（HTTP/SSE）' })
-          continue
-        }
-        conn.ownerSessionId = ownerSessionId
-        this.connections.set(name, conn)
-        logger.info('mcp.connected', {
-          server: name,
-          transport: conn.http?.mode === 'sse' ? 'sse' : conn.http ? 'http' : 'stdio',
-          tools: conn.tools.length,
-          resources: conn.resources.length,
-          prompts: conn.prompts.length
-        })
-      } catch (err) {
-        const message = (err as Error).message
-        this.errors.set(name, { message, authUrl: (err as Error & { authUrl?: string }).authUrl })
-        logger.warn('mcp.connect_failed', { server: name, message })
+      await this.connectOne(name, config, cwd, ownerSessionId)
+    }
+  }
+
+  /** 建立单个 server 的连接：成功入表并清掉旧错误，失败记入 errors（含 OAuth 引导地址）。 */
+  private async connectOne(
+    name: string,
+    config: McpServerConfig,
+    cwd: string | undefined,
+    ownerSessionId?: string
+  ): Promise<void> {
+    try {
+      const conn = config.command
+        ? await this.connect(name, config, cwd ?? process.cwd())
+        : config.url
+          ? config.transport === 'sse'
+            ? await this.connectSse(name, config)
+            : await this.connectHttp(name, config)
+          : null
+      if (!conn) {
+        this.errors.set(name, { message: '配置无效：需要 command（stdio）或 url（HTTP/SSE）' })
+        return
       }
+      conn.ownerSessionId = ownerSessionId
+      this.connections.set(name, conn)
+      this.errors.delete(name)
+      this.connectBackoff.delete(name)
+      logger.info('mcp.connected', {
+        server: name,
+        transport: conn.http?.mode === 'sse' ? 'sse' : conn.http ? 'http' : 'stdio',
+        tools: conn.tools.length,
+        resources: conn.resources.length,
+        prompts: conn.prompts.length
+      })
+    } catch (err) {
+      const message = (err as Error).message
+      this.errors.set(name, { message, authUrl: (err as Error & { authUrl?: string }).authUrl })
+      this.noteConnectFailure(name)
+      logger.warn('mcp.connect_failed', { server: name, message })
     }
   }
 
@@ -371,44 +454,42 @@ class McpHost {
   private connect(name: string, config: McpServerConfig, cwd: string): Promise<Connection> {
     const command = config.command
     if (!command) return Promise.reject(new Error('stdio 配置缺少 command'))
-    const cmdHint = windowsCmdHint(command)
-    if (cmdHint) return Promise.reject(new Error(cmdHint))
+    const useCmd = needsCmdWrapper(command)
     return new Promise((resolve, reject) => {
-      const child = spawn(command, config.args ?? [], {
-        cwd,
-        env: childEnv(config),
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-        // 独立进程组：closeAll 时才能整棵树一起终止（见 killTree）
-        detached: process.platform !== 'win32'
-      })
+      // Windows 上 .cmd/.bat 不能被 CreateProcess 直接启动（Node ≥20.12.2 抛 EINVAL）。
+      // 这里手写 cmd.exe 包装而不是用 spawn({ shell: true })：后者只是用空格把命令与参数拼起来、
+      // 完全不做转义（Node 还会打 DEP0190 警告），命令路径含空格（C:\Program Files\...\npx.cmd、
+      // 用户名带空格）会被 cmd 拆成两截。改为「逐 token 加引号 + 外层再包一层引号」配合 /s：
+      //   cmd /d /s /c ""C:\pa th\x.cmd" "arg with space" "a&b""
+      // /s 只剥最外层引号，引号内的 & | ^ < > 都被当字面量，参数原样到达。
+      // child 指向 cmd.exe，killTree 的 taskkill /T 仍能连同真正的 server 一起终止。
+      // 已知限制：引号内的 %VAR% 仍会被 cmd 展开（cmd 没有可靠的命令行转义手段），
+      // 需要字面量 % 时请在 mcp.json 的 env 里间接提供。
+      const cmdLine = useCmd
+        ? `"${[command, ...(config.args ?? [])].map((part) => `"${part.replace(/"/g, '""')}"`).join(' ')}"`
+        : ''
+      const child = useCmd
+        ? spawn(process.env.ComSpec ?? 'cmd.exe', ['/d', '/s', '/c', cmdLine], {
+            cwd,
+            env: childEnv(config),
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            detached: false,
+            // 命令行已自行完成引号与转义，不能再让 Node 二次加引号
+            windowsVerbatimArguments: true
+          })
+        : spawn(command, config.args ?? [], {
+            cwd,
+            env: childEnv(config),
+            stdio: ['pipe', 'pipe', 'pipe'],
+            windowsHide: true,
+            // 独立进程组：closeAll 时才能整棵树一起终止（见 killTree）；Windows 上不支持负 pid 语义，保持 false
+            detached: process.platform !== 'win32'
+          })
       const pending = new Map<number, Pending>()
       const conn: Connection = { name, child, pending, nextId: 0, tools: [], resources: [], prompts: [] }
       const rl = createInterface({ input: child.stdout, terminal: false })
-      const onMessage = (raw: string): void => {
-        try {
-          const msg = JSON.parse(raw) as {
-            id?: number
-            method?: string
-            params?: Record<string, unknown>
-            result?: unknown
-            error?: { message?: string }
-          }
-          if (msg.method && typeof msg.id === 'number') {
-            void this.handleServerRequest(conn, msg)
-            return
-          }
-          if (typeof msg.id !== 'number') return
-          const waiter = pending.get(msg.id)
-          if (!waiter) return
-          pending.delete(msg.id)
-          clearTimeout(waiter.timer)
-          if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP error'))
-          else waiter.resolve(msg.result)
-        } catch {
-          /* 非 JSON 行忽略 */
-        }
-      }
+      const onMessage = (raw: string): void => this.dispatchMessage(conn, raw)
 
       const send = (method: string, params: unknown, id?: number, timeoutMs = 120_000): Promise<unknown> => {
         const requestId = id ?? ++conn.nextId
@@ -448,7 +529,11 @@ class McpHost {
       child.on('exit', (code) => {
         logger.warn('mcp.exited', { server: name, code })
         failAll(new Error(`MCP ${name} 已退出`))
-        if (this.connections.get(name) === conn) this.connections.delete(name)
+        if (this.connections.get(name) === conn) {
+          this.connections.delete(name)
+          // 记入 errors：status 能展示退出原因，下次 reload 的早退校验发现缺失后会自动重连
+          this.errors.set(name, { message: `MCP ${name} 已退出（code ${code ?? '?'}）` })
+        }
         if (!settled) fail(new Error(`MCP ${name} 握手期间退出（code ${code ?? '?'}）`))
       })
       child.on('error', (err) => fail(err))
@@ -511,13 +596,20 @@ class McpHost {
       endpointReject = reject
     })
     void this.pumpSse(conn, res.body.getReader(), endpointResolve, endpointReject)
-    const endpointUrl = await Promise.race([
-      endpoint,
-      new Promise<string>((_, reject) =>
-        setTimeout(() => reject(new Error('SSE endpoint 发现超时')), 20_000)
-      )
-    ])
-    http.endpoint = new URL(endpointUrl, http.url).toString()
+    let endpointTimer: NodeJS.Timeout | undefined
+    try {
+      const endpointUrl = await Promise.race([
+        endpoint,
+        new Promise<string>((_, reject) => {
+          endpointTimer = setTimeout(() => reject(new Error('SSE endpoint 发现超时')), 20_000)
+          endpointTimer.unref()
+        })
+      ])
+      http.endpoint = new URL(endpointUrl, http.url).toString()
+    } finally {
+      // 竞速结束（成功或超时）都清掉定时器；超时走外层 catch 中止事件流
+      clearTimeout(endpointTimer)
+    }
       const send = (method: string, params: unknown, id?: number, timeoutMs?: number): Promise<unknown> =>
         this.request(conn, method, params, id, timeoutMs)
       await send('initialize', {
@@ -550,7 +642,7 @@ class McpHost {
     const flush = (): void => {
       const payload = data.join('\n').trim()
       if (event === 'endpoint' && payload) endpointResolve(payload)
-      else if (payload) this.dispatchSseMessage(conn, payload)
+      else if (payload) this.dispatchMessage(conn, payload)
       event = ''
       data = []
     }
@@ -580,7 +672,10 @@ class McpHost {
     }
   }
 
-  /** SSE 事件流终结（正常关闭或异常）：挂起请求全部拒绝、连接摘除，防后续调用挂满 120s。 */
+  /**
+   * SSE 事件流终结（正常关闭或异常）：挂起请求全部拒绝、连接摘除，防后续调用挂满 120s。
+   * 摘除后该 server 不在连接表里：下次 reload 的早退校验（doReload）发现缺失会自动重连。
+   */
   private failSseConnection(conn: Connection, err: Error): void {
     for (const waiter of conn.pending.values()) {
       clearTimeout(waiter.timer)
@@ -593,29 +688,44 @@ class McpHost {
     }
   }
 
-  private dispatchSseMessage(conn: Connection, raw: string): void {
-    try {
-      const msg = JSON.parse(raw) as {
-        id?: number
-        method?: string
-        params?: Record<string, unknown>
-        result?: unknown
-        error?: { message?: string }
+  /**
+   * server→client 消息分派：stdio 行、SSE 事件流、POST 流式响应三处共用同一套判断。
+   * - 带 method + id：反向请求（sampling / elicitation），id 按 JSON-RPC 可以是数字或字符串
+   * - 只带 method：通知（只关心 tools/list_changed）
+   * - 其余：按 id 兑现挂起请求；onResult 交给调用方处理「不在 pending 登记表里」的响应（POST 流式响应即如此）
+   */
+  private dispatchMessage(
+    conn: Connection,
+    raw: string | RpcMessage,
+    onResult?: (msg: RpcMessage) => void
+  ): void {
+    let msg: RpcMessage
+    if (typeof raw === 'string') {
+      try {
+        msg = JSON.parse(raw) as RpcMessage
+      } catch {
+        return // 非 JSON 行 / 事件忽略
       }
-      if (msg.method && typeof msg.id === 'number') {
-        void this.handleServerRequest(conn, msg)
+    } else msg = raw
+    if (msg.method && msg.id != null) {
+      void this.handleServerRequest(conn, msg)
+      return
+    }
+    if (msg.method) {
+      void this.refreshToolsOnChange(conn, msg.method)
+      return
+    }
+    if (typeof msg.id === 'number') {
+      const waiter = conn.pending.get(msg.id)
+      if (waiter) {
+        conn.pending.delete(msg.id)
+        clearTimeout(waiter.timer)
+        if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP error'))
+        else waiter.resolve(msg.result)
         return
       }
-      if (typeof msg.id !== 'number') return
-      const waiter = conn.pending.get(msg.id)
-      if (!waiter) return
-      conn.pending.delete(msg.id)
-      clearTimeout(waiter.timer)
-      if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP error'))
-      else waiter.resolve(msg.result)
-    } catch {
-      /* 忽略非 JSON 事件 */
     }
+    onResult?.(msg)
   }
 
   private samplingHandler?: (
@@ -644,10 +754,10 @@ class McpHost {
 
   private async handleServerRequest(
     conn: Connection,
-    msg: { id?: number; method?: string; params?: Record<string, unknown> }
+    msg: { id?: number | string; method?: string; params?: Record<string, unknown> }
   ): Promise<void> {
     const id = msg.id
-    if (typeof id !== 'number') return
+    if (typeof id !== 'number' && typeof id !== 'string') return
     if (this.activeServerRequests >= 3) {
       await this.respond(conn, id, undefined, 'MCP 反向请求过多，请稍后重试')
       return
@@ -683,14 +793,29 @@ class McpHost {
     }
   }
 
-  private withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-    return Promise.race([
-      promise,
-      new Promise<T>((_, reject) => setTimeout(() => reject(new Error('MCP 反向请求超时')), ms))
-    ])
+  /** server→client 通知处理：tools/list_changed 时重新拉取工具清单，其余通知忽略 */
+  private async refreshToolsOnChange(conn: Connection, method: string): Promise<void> {
+    if (method !== 'notifications/tools/list_changed') return
+    try {
+      conn.tools = await this.listTools((m, p, reqId?, timeoutMs?) => this.request(conn, m, p, reqId, timeoutMs))
+      logger.info('mcp.tools_refreshed', { server: conn.name, tools: conn.tools.length })
+    } catch (err) {
+      logger.warn('mcp.tools_refresh_failed', { server: conn.name, message: (err as Error).message })
+    }
   }
 
-  private async respond(conn: Connection, id: number, result?: unknown, error?: string): Promise<void> {
+  private withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+    let timer: NodeJS.Timeout | undefined
+    return Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('MCP 反向请求超时')), ms)
+        timer.unref()
+      })
+    ]).finally(() => clearTimeout(timer))
+  }
+
+  private async respond(conn: Connection, id: number | string, result?: unknown, error?: string): Promise<void> {
     const payload = error
       ? { jsonrpc: '2.0', id, error: { code: -32603, message: error } }
       : { jsonrpc: '2.0', id, result }
@@ -739,14 +864,27 @@ class McpHost {
     return conn
   }
 
+  /**
+   * 按 method 分级的请求超时（调用方显式传 timeoutMs 时以调用方为准）：
+   * - tools/call 是用户可见的长操作（大文件处理、远端抓取），120s 会把仍在正常执行的结果掐断，给 15 分钟；
+   * - resources/list、prompts/list 不实现的 server 很常见，保持 10s 短超时，避免拖慢连接；
+   * - 其余（initialize、tools/list 等握手/列举）沿用默认 120s。
+   */
+  private timeoutFor(method: string): number {
+    if (method === 'tools/call') return 15 * 60_000
+    if (method === 'resources/list' || method === 'prompts/list') return 10_000
+    return 120_000
+  }
+
   private async request(
     conn: Connection,
     method: string,
     params: unknown,
     id?: number,
-    timeoutMs = 120_000
+    timeoutMs?: number
   ): Promise<unknown> {
-    if (conn.http) return this.httpRequest(conn, method, params, id)
+    const ms = timeoutMs ?? this.timeoutFor(method)
+    if (conn.http) return this.httpRequest(conn, method, params, id, ms)
     const child = conn.child
     if (!child) throw new Error(`MCP ${conn.name} 没有可用传输`)
     const requestId = id ?? ++conn.nextId
@@ -758,7 +896,7 @@ class McpHost {
       const timer = setTimeout(() => {
         conn.pending.delete(requestId)
         rejectP(new Error(`MCP ${conn.name} 请求超时：${method}`))
-      }, timeoutMs)
+      }, ms)
       conn.pending.set(requestId, { resolve: resolveP, reject: rejectP, timer })
     })
   }
@@ -910,7 +1048,7 @@ class McpHost {
           tokenEndpoint: asMeta.token_endpoint
         })
         this.authGeneration++
-        this.errors.delete(http.url)
+        this.errors.delete(serverName)
       })()
     }
     session.complete.catch(() => {}).finally(() => {
@@ -924,7 +1062,8 @@ class McpHost {
     })
     this.authSessions.set(http.url, session)
     this.authSessionNames.set(serverName, http.url)
-    this.errors.set(http.url, { message: '等待浏览器授权…', authUrl: authUrl.toString() })
+    // errors 一律按 server 名记（与 status/重连逻辑对齐），不再按 URL 记一份
+    this.errors.set(serverName, { message: '等待浏览器授权…', authUrl: authUrl.toString() })
     void openExternal(authUrl.toString())
   }
 
@@ -991,7 +1130,8 @@ class McpHost {
     conn: Connection,
     method: string,
     params: unknown,
-    id?: number
+    id: number | undefined,
+    timeoutMs: number
   ): Promise<unknown> {
     const http = conn.http
     if (!http) throw new Error(`MCP ${conn.name} 不是 HTTP 传输`)
@@ -1010,17 +1150,19 @@ class McpHost {
               const timer = setTimeout(() => {
                 conn.pending.delete(requestId)
                 rejectP(new Error(`MCP ${conn.name} 请求超时：${method}`))
-              }, 120_000)
+              }, timeoutMs)
               conn.pending.set(requestId, { resolve: resolveP, reject: rejectP, timer })
             })
           : Promise.resolve(undefined)
-      // fetch 失败时 waiter 会成为孤儿，120s 后的 reject 无人接管 → unhandledRejection
+      // fetch 失败时 waiter 会成为孤儿，超时后的 reject 无人接管 → unhandledRejection
       waiting.catch(() => {})
       try {
+        // 响应经长驻 GET 事件流回来，POST 本身用 timeoutMs 兜底防挂死
         const res = await fetch(http.endpoint, {
           method: 'POST',
           headers,
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(timeoutMs)
         })
         if (!res.ok) throw new Error(`SSE POST 失败：HTTP ${res.status}`)
       } catch (err) {
@@ -1034,51 +1176,137 @@ class McpHost {
       }
       return waiting
     }
-    let headers: Record<string, string> = {
-      'content-type': 'application/json',
-      accept: 'application/json, text/event-stream',
-      ...(await this.httpHeaders(http))
+    // 超时覆盖「等响应头 + 读非流式响应体」（resources/list 的 10s 短超时由此生效）；
+    // text/event-stream 响应另行豁免（见下），避免把仍在推送结果的长操作流中途掐断。
+    // 每次尝试（含 401 后的重发）都必须重建 controller 与定时器：复用同一个 signal 会让重试
+    // 继承第一次尝试剩余的时间，甚至因第一次已 abort 而立刻以「超时」失败。
+    let abort = new AbortController()
+    const armTimeout = (): NodeJS.Timeout => {
+      const t = setTimeout(() => abort.abort(new Error(`MCP ${conn.name} 请求超时：${method}`)), timeoutMs)
+      t.unref()
+      return t
     }
-    if (http.sessionId) headers['mcp-session-id'] = http.sessionId
-    const payload: Record<string, unknown> = { jsonrpc: '2.0', method, params }
-    if (requestId >= 0) payload.id = requestId
-    let res = await fetch(http.url, { method: 'POST', headers, body: JSON.stringify(payload) })
-    if (res.status === 401) {
-      await this.recoverFrom401(http, conn.name, res.headers.get('www-authenticate') ?? '')
-      headers = {
+    let timer = armTimeout()
+    try {
+      let headers: Record<string, string> = {
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
         ...(await this.httpHeaders(http))
       }
       if (http.sessionId) headers['mcp-session-id'] = http.sessionId
-      res = await fetch(http.url, { method: 'POST', headers, body: JSON.stringify(payload) })
-    }
-    const sessionId = res.headers.get('mcp-session-id')
-    if (sessionId) http.sessionId = sessionId
-    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
-    if (requestId < 0 || res.status === 202) return undefined
-    const text = await res.text()
-    let message: { result?: unknown; error?: { message?: string } } | undefined
-    if ((res.headers.get('content-type') ?? '').includes('text/event-stream')) {
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.startsWith('data:')) continue
-        try {
-          const parsed = JSON.parse(line.slice(5).trim()) as typeof message
-          if (parsed && (parsed.result !== undefined || parsed.error)) message = parsed
-        } catch {
-          /* 忽略非 JSON SSE 事件 */
+      const payload: Record<string, unknown> = { jsonrpc: '2.0', method, params }
+      if (requestId >= 0) payload.id = requestId
+      let res = await fetch(http.url, { method: 'POST', headers, body: JSON.stringify(payload), signal: abort.signal })
+      if (res.status === 401) {
+        await this.recoverFrom401(http, conn.name, res.headers.get('www-authenticate') ?? '')
+        clearTimeout(timer)
+        abort = new AbortController()
+        timer = armTimeout()
+        headers = {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          ...(await this.httpHeaders(http))
         }
+        if (http.sessionId) headers['mcp-session-id'] = http.sessionId
+        res = await fetch(http.url, { method: 'POST', headers, body: JSON.stringify(payload), signal: abort.signal })
       }
-    } else {
-      message = JSON.parse(text) as typeof message
+      const sessionId = res.headers.get('mcp-session-id')
+      if (sessionId) http.sessionId = sessionId
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
+      if (requestId < 0 || res.status === 202) return undefined
+      if ((res.headers.get('content-type') ?? '').includes('text/event-stream')) {
+        // 流式响应撤掉请求级定时器、改由 readHttpSseResponse 内部的 watchdog 按同一 timeoutMs 兜底：
+        // 请求级 abort 会在响应头到达后就掐断整条流，而 watchdog 只在「迟迟读不到匹配 id 的结果」时生效
+        clearTimeout(timer)
+        return await this.readHttpSseResponse(conn, res, requestId, method, timeoutMs)
+      }
+      const message = JSON.parse(await res.text()) as { result?: unknown; error?: { message?: string } }
+      if (message.error) throw new Error(message.error.message ?? 'MCP error')
+      return message.result
+    } finally {
+      clearTimeout(timer)
     }
-    if (!message) throw new Error('MCP HTTP 响应没有 JSON-RPC 结果')
-    if (message.error) throw new Error(message.error.message ?? 'MCP error')
-    return message.result
+  }
+
+  /**
+   * 解析 POST 响应的 text/event-stream（服务器保持流打开时 res.text() 会永久挂起，必须逐行读）：
+   * 读到与本次请求 id 匹配的 result/error 即完成返回并 cancel reader；
+   * 流中的 server→client 请求（如 elicitation/create）交给 handleServerRequest，
+   * 结果由 respond 以独立 POST 写回服务器，不再静默丢弃。
+   * 请求级定时器在进入本函数前已被撤销，因此这里自带 watchdog：超过 timeoutMs 仍没读到匹配 id 的
+   * result/error 就结束流并抛可读超时错误，避免服务器只发心跳时无限挂起（定时器在 finish 中清理）。
+   */
+  private readHttpSseResponse(
+    conn: Connection,
+    res: Response,
+    requestId: number,
+    method: string,
+    timeoutMs: number
+  ): Promise<unknown> {
+    const reader = res.body?.getReader()
+    if (!reader) return Promise.reject(new Error('MCP HTTP 响应缺少可读流'))
+    return new Promise<unknown>((resolveP, rejectP) => {
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let data: string[] = []
+      let finished = false
+      let watchdog: NodeJS.Timeout | undefined
+      const finish = (settle: () => void): void => {
+        if (finished) return
+        finished = true
+        clearTimeout(watchdog)
+        // 结果已到手就主动断流：请求级响应无需读到 EOF
+        void reader.cancel().catch(() => {})
+        settle()
+      }
+      const flush = (): void => {
+        const payload = data.join('\n').trim()
+        data = []
+        if (!payload) return
+        let msg: RpcMessage
+        try {
+          msg = JSON.parse(payload) as RpcMessage
+        } catch {
+          return
+        }
+        // 与 stdio / SSE 事件流共用分派逻辑；POST 响应不在 conn.pending 登记，故由 onResult 收尾
+        this.dispatchMessage(conn, msg, (reply) => {
+          if (reply.id !== requestId) return
+          const error = reply.error
+          if (error) finish(() => rejectP(new Error(error.message ?? 'MCP error')))
+          else if (reply.result !== undefined) finish(() => resolveP(reply.result))
+        })
+      }
+      watchdog = setTimeout(() => {
+        finish(() =>
+          rejectP(new Error(`MCP ${conn.name} 流式响应超时（${Math.round(timeoutMs / 1000)}s）：${method}`))
+        )
+      }, timeoutMs)
+      watchdog.unref()
+      void (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            buffer += decoder.decode(value, { stream: true })
+            const lines = buffer.split(/\r?\n/)
+            buffer = lines.pop() ?? ''
+            for (const line of lines) {
+              if (!line) flush()
+              else if (line.startsWith('data:')) data.push(line.slice(5).trimStart())
+            }
+          }
+          flush()
+          finish(() => rejectP(new Error(`MCP ${conn.name} 流式响应在返回结果前结束：${method}`)))
+        } catch (err) {
+          finish(() => rejectP(err as Error))
+        }
+      })()
+    })
   }
 
   private async listTools(
-    send: (method: string, params: unknown, id?: number) => Promise<unknown>
+    send: (method: string, params: unknown, id?: number, timeoutMs?: number) => Promise<unknown>
   ): Promise<McpTool[]> {
     const out: McpTool[] = []
     let cursor: string | undefined
@@ -1120,113 +1348,122 @@ class McpHost {
 
   tools(): AgentTool[] {
     const out: AgentTool[] = []
+    const seen = new Set<string>()
+    // 清洗后的生成名可能撞车（server/tool 名只含不同的非法字符、或与内置扩展同名）：
+    // 去重保先到者，撞名只警告不中断
+    const addTool = (name: string, origin: string, build: () => AgentTool): void => {
+      if (seen.has(name)) {
+        logger.warn('mcp.tool_name_duplicated', { name, origin })
+        return
+      }
+      seen.add(name)
+      out.push(build())
+    }
     for (const conn of this.connections.values()) {
       for (const tool of conn.tools) {
         const name = toolName(conn.name, tool.name)
-        const spec: ToolSpec = {
-          name,
-          description: tool.description ?? `MCP tool ${conn.name}/${tool.name}`,
-          parameters: (tool.inputSchema as ToolSpec['parameters']) ?? { type: 'object', properties: {} }
-        }
-        out.push({
-          spec,
-          run: async (input) => {
-            try {
-              const result = (await this.call(conn, tool.name, input)) as {
-                content?: { type?: string; text?: string }[]
-                isError?: boolean
+        addTool(name, `${conn.name}/${tool.name}`, () => {
+          const spec: ToolSpec = {
+            name,
+            description: tool.description ?? `MCP tool ${conn.name}/${tool.name}`,
+            parameters: (tool.inputSchema as ToolSpec['parameters']) ?? { type: 'object', properties: {} }
+          }
+          return {
+            spec,
+            run: async (input) => {
+              try {
+                const result = (await this.call(conn, tool.name, input)) as {
+                  content?: { type?: string; text?: string }[]
+                  isError?: boolean
+                }
+                const text = (result.content ?? [])
+                  .map((part) => (part.type === 'text' ? part.text ?? '' : `[${part.type ?? 'content'}]`))
+                  .join('\n')
+                return { content: text || '（MCP 工具没有返回文本内容）', isError: Boolean(result.isError), structured: result }
+              } catch (err) {
+                return { content: `MCP 工具失败：${(err as Error).message}`, isError: true }
               }
-              const text = (result.content ?? [])
-                .map((part) => (part.type === 'text' ? part.text ?? '' : `[${part.type ?? 'content'}]`))
-                .join('\n')
-              return { content: text || '（MCP 工具没有返回文本内容）', isError: Boolean(result.isError), structured: result }
-            } catch (err) {
-              return { content: `MCP 工具失败：${(err as Error).message}`, isError: true }
             }
           }
         })
       }
       if (conn.resources.length) {
-        out.push(
-          {
-            spec: {
-              name: `mcp__${conn.name}__list_resources`,
-              description: `List MCP resources exposed by ${conn.name}`,
-              parameters: { type: 'object', properties: {} }
-            },
-            run: async () => {
-              try {
-                const result = await this.request(conn, 'resources/list', {})
-                return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
-              } catch (err) {
-                return { content: `MCP 资源列表失败：${(err as Error).message}`, isError: true }
-              }
-            }
+        addTool(toolName(conn.name, 'list_resources'), conn.name, () => ({
+          spec: {
+            name: toolName(conn.name, 'list_resources'),
+            description: `List MCP resources exposed by ${conn.name}`,
+            parameters: { type: 'object', properties: {} }
           },
-          {
-            spec: {
-              name: `mcp__${conn.name}__read_resource`,
-              description: `Read an MCP resource by URI from ${conn.name}`,
-              parameters: {
-                type: 'object',
-                properties: { uri: { type: 'string', description: 'Resource URI' } },
-                required: ['uri']
-              }
-            },
-            run: async (input) => {
-              try {
-                const result = await this.request(conn, 'resources/read', { uri: input.uri })
-                return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
-              } catch (err) {
-                return { content: `MCP 资源读取失败：${(err as Error).message}`, isError: true }
-              }
+          run: async () => {
+            try {
+              const result = await this.request(conn, 'resources/list', {})
+              return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
+            } catch (err) {
+              return { content: `MCP 资源列表失败：${(err as Error).message}`, isError: true }
             }
           }
-        )
+        }))
+        addTool(toolName(conn.name, 'read_resource'), conn.name, () => ({
+          spec: {
+            name: toolName(conn.name, 'read_resource'),
+            description: `Read an MCP resource by URI from ${conn.name}`,
+            parameters: {
+              type: 'object',
+              properties: { uri: { type: 'string', description: 'Resource URI' } },
+              required: ['uri']
+            }
+          },
+          run: async (input) => {
+            try {
+              const result = await this.request(conn, 'resources/read', { uri: input.uri })
+              return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
+            } catch (err) {
+              return { content: `MCP 资源读取失败：${(err as Error).message}`, isError: true }
+            }
+          }
+        }))
       }
       if (conn.prompts.length) {
-        out.push(
-          {
-            spec: {
-              name: `mcp__${conn.name}__list_prompts`,
-              description: `List MCP prompts exposed by ${conn.name}`,
-              parameters: { type: 'object', properties: {} }
-            },
-            run: async () => {
-              try {
-                const result = await this.request(conn, 'prompts/list', {})
-                return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
-              } catch (err) {
-                return { content: `MCP 提示词列表失败：${(err as Error).message}`, isError: true }
-              }
-            }
+        addTool(toolName(conn.name, 'list_prompts'), conn.name, () => ({
+          spec: {
+            name: toolName(conn.name, 'list_prompts'),
+            description: `List MCP prompts exposed by ${conn.name}`,
+            parameters: { type: 'object', properties: {} }
           },
-          {
-            spec: {
-              name: `mcp__${conn.name}__get_prompt`,
-              description: `Get an MCP prompt from ${conn.name}`,
-              parameters: {
-                type: 'object',
-                properties: {
-                  name: { type: 'string', description: 'Prompt name' },
-                  arguments: { type: 'object', description: 'Prompt arguments' }
-                },
-                required: ['name']
-              }
-            },
-            run: async (input) => {
-              try {
-                const result = await this.request(conn, 'prompts/get', {
-                  name: input.name,
-                  arguments: input.arguments ?? {}
-                })
-                return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
-              } catch (err) {
-                return { content: `MCP 提示词获取失败：${(err as Error).message}`, isError: true }
-              }
+          run: async () => {
+            try {
+              const result = await this.request(conn, 'prompts/list', {})
+              return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
+            } catch (err) {
+              return { content: `MCP 提示词列表失败：${(err as Error).message}`, isError: true }
             }
           }
-        )
+        }))
+        addTool(toolName(conn.name, 'get_prompt'), conn.name, () => ({
+          spec: {
+            name: toolName(conn.name, 'get_prompt'),
+            description: `Get an MCP prompt from ${conn.name}`,
+            parameters: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Prompt name' },
+                arguments: { type: 'object', description: 'Prompt arguments' }
+              },
+              required: ['name']
+            }
+          },
+          run: async (input) => {
+            try {
+              const result = await this.request(conn, 'prompts/get', {
+                name: input.name,
+                arguments: input.arguments ?? {}
+              })
+              return { content: JSON.stringify(result, null, 2), isError: false, structured: result }
+            } catch (err) {
+              return { content: `MCP 提示词获取失败：${(err as Error).message}`, isError: true }
+            }
+          }
+        }))
       }
     }
     return out

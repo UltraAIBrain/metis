@@ -37,7 +37,12 @@ function isPrivateIp(ip: string): boolean {
   return false
 }
 
-/** DNS 解析目标主机并拒绝私网地址；DNS 失败按拒绝处理（fail-closed）。 */
+/** URL.hostname 对 IPv6 字面量带方括号（如 [::1]），交给 dns.lookup 前要先去掉，否则必 ENOTFOUND 误拒 */
+function dnsHostname(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+}
+
+/** DNS 解析目标主机并拒绝私网地址（lookup all:true 校验全部返回地址）；DNS 失败按拒绝处理（fail-closed）。 */
 async function assertPublicHost(hostname: string): Promise<void> {
   let addresses: { address: string }[]
   try {
@@ -141,13 +146,25 @@ export const fetchTool: AgentTool = {
       let target = parsed.toString()
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
         const hopUrl = new URL(target)
-        await assertPublicHost(hopUrl.hostname)
+        await assertPublicHost(dnsHostname(hopUrl.hostname))
         const current = await fetch(target, {
           method: 'GET',
           redirect: 'manual',
           signal,
           headers: { 'user-agent': 'Mozilla/5.0 (compatible; MetisAgent/1.0)' }
         })
+        // DNS rebinding 第二道校验：请求前与响应头到达之间主机可能已被切到私网，
+        // 重新 lookup 一次，一旦出现私网地址立即中止响应体，不读取任何内容
+        try {
+          await assertPublicHost(dnsHostname(new URL(current.url || target).hostname))
+        } catch (err) {
+          try {
+            await current.body?.cancel()
+          } catch {
+            /* 连接已断开 */
+          }
+          throw err
+        }
         const location = current.headers.get('location')
         if (hop < MAX_REDIRECTS && current.status >= 300 && current.status < 400 && location) {
           target = new URL(location, target).toString()

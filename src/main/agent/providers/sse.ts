@@ -107,19 +107,63 @@ export async function* sseData(res: Response, opts: SseOptions = {}): AsyncGener
   }
 }
 
+/**
+ * 有界读错误响应体：服务器返回错误状态后挂起不发体时，不能永久等（默认 10s 上限）。
+ * 超时/读取失败返回空串；超时会 cancel 掉 reader 释放连接。
+ * 自己读流而不调 res.text()：res.text() 会把 body 锁住并消费完，超时后再 cancel 只会抛
+ * TypeError，注释宣称的「释放连接」根本不会发生。
+ */
+export async function readErrorBody(res: Response, timeoutMs = 10_000): Promise<string> {
+  // body 已被别处消费/锁定（getReader 会直接抛 TypeError）：按「读不到内容」处理，保持返回空串的语义
+  if (!res.body || res.body.locked) return ''
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let text = ''
+  const readOnce = (): Promise<{ done: boolean; value?: Uint8Array }> =>
+    new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('读取错误响应体超时')), timeoutMs)
+      reader.read().then(
+        (r) => {
+          clearTimeout(timer)
+          resolve(r)
+        },
+        (e) => {
+          clearTimeout(timer)
+          reject(e)
+        }
+      )
+    })
+  try {
+    for (;;) {
+      const { done, value } = await readOnce()
+      if (done) break
+      text += decoder.decode(value, { stream: true })
+    }
+    text += decoder.decode()
+    return text
+  } catch {
+    // 超时或读取失败：cancel 会顺带释放锁，挂起的连接随之断开
+    try {
+      await reader.cancel()
+    } catch {
+      /* 已关闭 */
+    }
+    return ''
+  } finally {
+    if (timer) clearTimeout(timer)
+    try {
+      reader.releaseLock()
+    } catch {
+      /* cancel 已释放 */
+    }
+  }
+}
+
 /** 非 2xx 统一转成可分类错误；限流/5xx 会把 Retry-After 带下去给重试策略。 */
 export async function ensureOk(res: Response): Promise<void> {
   if (res.ok) return
-  let body = ''
-  try {
-    // 读错误响应体也要有界：服务器返回错误状态后挂起不发体时，不能永久等
-    body = await Promise.race([
-      res.text(),
-      new Promise<string>((_, reject) => setTimeout(() => reject(new Error('读取错误响应体超时')), 10_000))
-    ])
-  } catch {
-    /* 忽略读取失败 */
-  }
+  const body = await readErrorBody(res)
   throw classifyHttp(res.status, body, parseRetryAfterMs(res.headers.get('retry-after')))
 }
 
@@ -130,15 +174,18 @@ export async function ensureOk(res: Response): Promise<void> {
  */
 export async function request(url: string, init: RequestInit, timeoutMs = HEADER_TIMEOUT_MS): Promise<Response> {
   const started = Date.now()
-  const controller = new AbortController()
-  const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  // 两个中断源合成为一个信号：外部（用户中止 / run.abort）+ 响应头超时。
+  // 合成信号必须一直挂在 fetch 上：响应体是流式的，abort 要能继续传到 body，
+  // 否则「已中止」之后模型输出还会继续流进来、本轮回答仍被当成正常完成落盘。
+  const timeout = new AbortController()
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout.signal]) : timeout.signal
+  const timer = setTimeout(() => timeout.abort(), timeoutMs)
   try {
     return await fetch(url, { ...init, signal })
   } catch (err) {
     if (init.signal?.aborted) throw err
     const elapsed = Date.now() - started
-    if (controller.signal.aborted) {
+    if (timeout.signal.aborted) {
       throw new AgentFailure(
         'network',
         `等待 ${hostOf(url)} 的响应头超时（${Math.round(timeoutMs / 1000)}s，已等 ${(elapsed / 1000).toFixed(1)}s）`,
@@ -148,6 +195,8 @@ export async function request(url: string, init: RequestInit, timeoutMs = HEADER
     if ((err as Error).name === 'AbortError') throw err
     throw networkFailure(err, url, elapsed)
   } finally {
+    // 只清「等响应头」的计时器；合成信号与外部 signal 的联动要保留给响应体
+    // （fetch 已持有它，body 读到一半时用户仍应能中止）
     clearTimeout(timer)
   }
 }

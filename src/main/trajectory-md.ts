@@ -30,6 +30,11 @@ function clip(text: string, max = 1600): string {
   return `${text.slice(0, max)}\n…（截断，全文见 JSON 导出）`
 }
 
+/** 元数据清洗：去换行与反引号并截断，防止标题/路径/模型/工具名撑破行内代码或伪造顶层结构 */
+function meta(text: unknown, max = 120): string {
+  return String(text ?? '').replace(/[`\r\n]+/g, ' ').trim().slice(0, max)
+}
+
 /** 围栏长度按 CommonMark 规则取「正文最长反引号串 + 1」：任何内容都不会破坏结构 */
 function fenced(text: string): string {
   const longest = text.match(/`{2,}/g)?.reduce((max, run) => Math.max(max, run.length), 2) ?? 2
@@ -39,13 +44,13 @@ function fenced(text: string): string {
 
 export function trajectoryToMarkdown(t: Trajectory): string {
   const lines: string[] = []
-  const title = t.title || '未命名会话'
+  const title = meta(t.title) || '未命名会话'
 
   lines.push(`# 运行轨迹：${title}`)
   lines.push('')
-  lines.push(`- 会话：\`${t.sessionId}\``)
-  if (t.cwd) lines.push(`- 工作目录：\`${t.cwd}\``)
-  if (t.model) lines.push(`- 模型：\`${t.model}\``)
+  lines.push(`- 会话：\`${meta(t.sessionId, 80)}\``)
+  if (t.cwd) lines.push(`- 工作目录：\`${meta(t.cwd, 300)}\``)
+  if (t.model) lines.push(`- 模型：\`${meta(t.model)}\``)
   lines.push(`- 导出时间：${new Date(t.exportedAt).toLocaleString()}`)
   lines.push(
     `- 汇总：${t.totals.turns} 个回合 · ${t.totals.steps} 步 · ` +
@@ -63,25 +68,26 @@ export function trajectoryToMarkdown(t: Trajectory): string {
     turn.responses.forEach((r, ri) => {
       const head =
         ri === 0
-          ? `**模型 · ${r.model}**`
-          : `**步 ${ri + 1} · ${r.model}**`
+          ? `**模型 · ${meta(r.model)}**`
+          : `**步 ${ri + 1} · ${meta(r.model)}**`
       const usage = r.usage ? ` · in ${fmtTokens(r.usage.input)} / out ${fmtTokens(r.usage.output)}` : ''
       lines.push(`### ${head}${usage}`)
       lines.push('')
 
       if (r.error) {
-        lines.push(`> ⚠️ 本步出错：${r.error.split('\n')[0]}`)
+        lines.push(`> ⚠️ 本步出错：${meta(r.error, 300)}`)
         lines.push('')
       }
       if (r.text) {
-        lines.push(r.text)
+        // 模型正文可能含任意 Markdown 结构字符：放进自适应围栏，无法借它伪造顶层标题
+        lines.push(fenced(r.text))
         lines.push('')
       }
       for (const call of r.toolCalls) {
         const mark = call.isError ? '✗' : '✓'
-        const summary = inputSummary(call.input)
+        const summary = meta(inputSummary(call.input), 200)
         const dur = call.durationMs !== undefined ? ` · ${fmtDuration(call.durationMs)}` : ''
-        lines.push(`**${mark} ${call.name}**${summary ? ` \`${summary}\`` : ''}${dur}`)
+        lines.push(`**${mark} ${meta(call.name)}**${summary ? ` \`${summary}\`` : ''}${dur}`)
         lines.push('')
         lines.push(fenced(call.content))
         lines.push('')
@@ -95,7 +101,7 @@ export function trajectoryToMarkdown(t: Trajectory): string {
     lines.push('')
     for (const run of Object.values(t.subProcesses)) {
       lines.push(
-        `### ${run.label}（${run.type} · ${run.steps} 步 · in ${fmtTokens(run.usage.input)} / out ${fmtTokens(run.usage.output)} · ${run.isError ? '失败' : '完成'}）`
+        `### ${meta(run.label)}（${meta(run.type)} · ${run.steps} 步 · in ${fmtTokens(run.usage.input)} / out ${fmtTokens(run.usage.output)} · ${run.isError ? '失败' : '完成'}）`
       )
       lines.push('')
       if (run.result) {
@@ -104,7 +110,7 @@ export function trajectoryToMarkdown(t: Trajectory): string {
       }
       for (const m of run.messages) {
         if (m.role === 'tool') {
-          lines.push(`**↳ ${m.name}**${m.isError ? '（失败）' : ''}`)
+          lines.push(`**↳ ${meta(m.name)}**${m.isError ? '（失败）' : ''}`)
           lines.push('')
           lines.push(fenced(m.content))
           lines.push('')

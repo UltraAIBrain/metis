@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { atomicWriteFile } from './atomic-write'
 import { withFileLock } from './file-lock'
 
@@ -98,17 +98,19 @@ function clamp(n: number, min: number, max: number): number {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : min
 }
 
-function sameOrigin(a: string, b: string): boolean {
-  try {
-    return new URL(a).origin === new URL(b).origin
-  } catch {
-    return false
-  }
+/** 从 JSON.parse 的 SyntaxError 里只提取出错位置（纯数字）。绝不记录消息原文：V8 的错误消息内嵌源码片段，可能带出密钥 */
+function jsonErrorPosition(err: unknown): number | undefined {
+  const m = /position (\d+)/.exec((err as Error)?.message ?? '')
+  return m ? Number(m[1]) : undefined
 }
 
 export class ConfigStore {
   private cache: StoredConfig | null = null
   private existedAtLoad = false
+  /** 上次读盘失败（非 ENOENT）：此时内存里是默认值，禁止任何写路径落盘覆盖原文件 */
+  private readFailed = false
+  /** 已告警过「该档案 Key 读不出来」的档案 id（终端版 enc: 密文 / 解密异常），避免每次读取重复刷日志 */
+  private encKeyWarned = new Set<string>()
 
   constructor(private box: SecretBox = fallbackSecretBox, private file = paths.config()) {}
 
@@ -119,11 +121,51 @@ export class ConfigStore {
       this.cache = this.defaults()
       return this.cache
     }
+    // 读盘与解析要分开：IO 失败（Windows 上杀软/索引器占用、两进程互改名）
+    // 不等于内容损坏，绝不能把它当成损坏去备份/回落默认值——那会让随后的写把 defaults 覆盖上去
+    let text: string
     try {
-      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as StoredConfig & LegacyConfig
+      text = readFileSync(this.file, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        // existsSync 之后被另一进程改名/删除：按「尚无配置文件」处理，下次写会重新生成
+        this.existedAtLoad = false
+        this.cache = this.defaults()
+        return this.cache
+      }
+      this.readFailed = true
+      logger.error('config.read_failed', { file: this.file, code: code ?? (err as Error)?.name ?? 'Error' })
+      // 仅内存回落默认值供本次运行使用；readFailed 会让所有写路径拒绝落盘
+      this.cache = this.defaults()
+      return this.cache
+    }
+    this.readFailed = false
+    try {
+      const raw = JSON.parse(text) as StoredConfig & LegacyConfig
       this.cache = this.normalize(raw)
     } catch (err) {
-      logger.error('config.parse_failed', err)
+      // 解析失败：先把坏文件改名留底（config.corrupt-<时间戳>.json），
+      // 避免随后的 defaults 落盘把用户配置静默覆盖；重命名失败仅告警，仍回落 defaults。
+      const backup = join(dirname(this.file), `${basename(this.file, '.json')}.corrupt-${Date.now()}.json`)
+      let backedUp = false
+      try {
+        renameSync(this.file, backup)
+        backedUp = true
+        this.existedAtLoad = false
+      } catch (renameErr) {
+        logger.warn('config.corrupt_backup_failed', {
+          file: this.file,
+          name: (renameErr as Error)?.name ?? 'Error'
+        })
+      }
+      // 不记录 err.message：V8 的 JSON.parse 错误消息内嵌源码片段，可能带出密钥
+      logger.error('config.parse_failed', {
+        file: this.file,
+        backup: backedUp ? backup : undefined,
+        name: (err as Error)?.name ?? 'Error',
+        position: jsonErrorPosition(err)
+      })
       this.cache = this.defaults()
     }
     return this.cache
@@ -258,30 +300,47 @@ export class ConfigStore {
     }
   }
 
-  save(): void {
-    const cfg = this.load()
-    try {
-      mkdirSync(dirname(this.file), { recursive: true })
-      // 跨进程互斥：桌面端与 CLI 共用数据目录，config.json 的整写不能交错
-      withFileLock(`${this.file}.lock`, () => {
-        atomicWriteFile(this.file, JSON.stringify(cfg, null, 2))
-      })
-      this.existedAtLoad = true
-    } catch (err) {
-      // 写失败时丢弃内存缓存：cache 里的 cfg 已被就地修改，保留会让内存与磁盘持续不一致
-      this.cache = null
-      logger.error('config.write_failed', err)
-      throw new Error('配置保存失败，请检查磁盘权限')
-    }
-  }
-
   /**
    * 写路径专用读：先丢缓存再从磁盘读。
    * 另一进程（CLI↔桌面）刚写入的配置（如轮换后的 refreshToken）不至于被本进程的旧缓存整写覆盖。
    */
   loadFresh(): StoredConfig {
     this.cache = null
+    this.readFailed = false
     return this.load()
+  }
+
+  /**
+   * 读-改-写互斥入口：所有落盘修改都经由本方法，在文件锁内完成
+   * 「loadFresh 读最新 → fn 就地修改 → 持久化」，
+   * 避免锁外读-改-写与另一进程（桌面/CLI）刚写入的变更交错互相覆盖。
+   * 写路径统一走 mutate（不再提供整写入口 save()，避免绕过锁内读改写）。
+   * fn 抛出的业务校验错误原样上抛；持久化阶段的失败统一按「配置保存失败」处理。
+   */
+  private mutate(fn: (cfg: StoredConfig) => void): StoredConfig {
+    let persisted = false
+    try {
+      return withFileLock(`${this.file}.lock`, (): StoredConfig => {
+        const cfg = this.loadFresh()
+        // 读失败时内存里是默认值：继续写会把用户的档案/Key 整份覆盖，直接拒绝
+        if (this.readFailed) throw new Error('配置文件读取失败，已跳过本次保存以免覆盖原文件')
+        fn(cfg)
+        persisted = true
+        mkdirSync(dirname(this.file), { recursive: true })
+        atomicWriteFile(this.file, JSON.stringify(cfg, null, 2))
+        this.existedAtLoad = true
+        return cfg
+      })
+    } catch (err) {
+      // 无论 fn 半途失败还是写盘失败，cfg 都可能已被就地改了一半：
+      // 丢缓存让下次读盘重来，别把半成品留在内存里持续与磁盘不一致
+      this.cache = null
+      if (persisted) {
+        logger.error('config.write_failed', err)
+        throw new Error('配置保存失败，请检查磁盘权限')
+      }
+      throw err
+    }
   }
 
   activeProfile(): StoredProfile {
@@ -294,47 +353,46 @@ export class ConfigStore {
   }
 
   patch(p: ConfigPatch): StoredConfig {
-    const cfg = this.loadFresh()
-
-    if (p.temperature !== undefined) {
-      const value = Number(p.temperature)
-      if (!Number.isFinite(value)) throw new Error('Temperature 必须是有限数值')
-      cfg.temperature = clamp(value, 0, 2)
-    }
-    if (p.shell && (['auto', 'powershell', 'cmd', 'bash'] as ShellKind[]).includes(p.shell)) cfg.shell = p.shell
-    if (p.thinking && (['low', 'high', 'max'] as ThinkingEffort[]).includes(p.thinking)) cfg.thinking = p.thinking
-    if (typeof p.autoCompact === 'boolean') cfg.autoCompact = p.autoCompact
-    if (p.mcpSampling === 'ask' || p.mcpSampling === 'always' || p.mcpSampling === 'never') {
-      cfg.mcpSampling = p.mcpSampling
-    }
-    if (p.sensitiveFiles === 'block' || p.sensitiveFiles === 'allow') cfg.sensitiveFiles = p.sensitiveFiles
-    if (p.previewAutoOpen === 'off' || p.previewAutoOpen === 'prompt' || p.previewAutoOpen === 'auto') {
-      cfg.previewAutoOpen = p.previewAutoOpen
-    }
-    if (p.maxTokens !== undefined) {
-      const value = Number(p.maxTokens)
-      if (!Number.isFinite(value)) throw new Error('输出上限必须是有限数值')
-      cfg.maxTokens = Math.round(clamp(value, 0, 200000))
-    }
-
-    if (Array.isArray(p.profiles)) {
-      for (const patch of p.profiles) this.applyProfilePatch(cfg, patch)
-    }
-
-    if (typeof p.activeProfileId === 'string' && cfg.profiles.some((x) => x.id === p.activeProfileId)) {
-      // 切换厂商时若没有显式给模型，旧模型名大概率不属于新厂商，清掉让用户重选
-      if (cfg.activeProfileId !== p.activeProfileId && p.model === undefined) {
-        const next = cfg.profiles.find((x) => x.id === p.activeProfileId)
-        cfg.model = next?.models?.[0]?.id ?? ''
+    const cfg = this.mutate((cfg) => {
+      if (p.temperature !== undefined) {
+        const value = Number(p.temperature)
+        if (!Number.isFinite(value)) throw new Error('Temperature 必须是有限数值')
+        cfg.temperature = clamp(value, 0, 2)
       }
-      cfg.activeProfileId = p.activeProfileId
-    }
-    if (typeof p.model === 'string' && p.model.trim()) cfg.model = p.model.trim()
+      if (p.shell && (['auto', 'powershell', 'cmd', 'bash'] as ShellKind[]).includes(p.shell)) cfg.shell = p.shell
+      if (p.thinking && (['low', 'high', 'max'] as ThinkingEffort[]).includes(p.thinking)) cfg.thinking = p.thinking
+      if (typeof p.autoCompact === 'boolean') cfg.autoCompact = p.autoCompact
+      if (p.mcpSampling === 'ask' || p.mcpSampling === 'always' || p.mcpSampling === 'never') {
+        cfg.mcpSampling = p.mcpSampling
+      }
+      if (p.sensitiveFiles === 'block' || p.sensitiveFiles === 'allow') cfg.sensitiveFiles = p.sensitiveFiles
+      if (p.previewAutoOpen === 'off' || p.previewAutoOpen === 'prompt' || p.previewAutoOpen === 'auto') {
+        cfg.previewAutoOpen = p.previewAutoOpen
+      }
+      if (p.maxTokens !== undefined) {
+        const value = Number(p.maxTokens)
+        if (!Number.isFinite(value)) throw new Error('输出上限必须是有限数值')
+        cfg.maxTokens = Math.round(clamp(value, 0, 200000))
+      }
 
-    if (!cfg.profiles.length) cfg.profiles = this.defaults().profiles
-    if (!cfg.profiles.some((x) => x.id === cfg.activeProfileId)) cfg.activeProfileId = cfg.profiles[0].id
+      if (Array.isArray(p.profiles)) {
+        for (const patch of p.profiles) this.applyProfilePatch(cfg, patch)
+      }
 
-    this.save()
+      if (typeof p.activeProfileId === 'string' && cfg.profiles.some((x) => x.id === p.activeProfileId)) {
+        // 切换厂商时若没有显式给模型，旧模型名大概率不属于新厂商，清掉让用户重选
+        if (cfg.activeProfileId !== p.activeProfileId && p.model === undefined) {
+          const next = cfg.profiles.find((x) => x.id === p.activeProfileId)
+          cfg.model = next?.models?.[0]?.id ?? ''
+        }
+        cfg.activeProfileId = p.activeProfileId
+      }
+      if (typeof p.model === 'string' && p.model.trim()) cfg.model = p.model.trim()
+
+      if (!cfg.profiles.length) cfg.profiles = this.defaults().profiles
+      if (!cfg.profiles.some((x) => x.id === cfg.activeProfileId)) cfg.activeProfileId = cfg.profiles[0].id
+    })
+
     logger.info('config.updated', {
       active: cfg.activeProfileId,
       model: cfg.model,
@@ -346,11 +404,32 @@ export class ConfigStore {
 
   /** 记住最近用过的目录，下次选目录时从这里开始 */
   setLastCwd(dir: string): void {
-    // 写路径一律先丢缓存：桌面端与 CLI 共用配置，整写内存缓存会把另一进程刚写入的变更盖掉
-    const cfg = this.loadFresh()
-    if (!dir || cfg.lastCwd === dir) return
-    cfg.lastCwd = dir
-    this.save()
+    if (!dir || this.load().lastCwd === dir) return
+    this.mutate((cfg) => {
+      cfg.lastCwd = dir
+    })
+  }
+
+  /**
+   * 端点是否可视为同一服务：两边都能解析成 URL 时比较 origin；
+   * 空串/不可解析的 baseUrl 退化为字符串相等，不再误判成「端点变化」，
+   * 避免对未填 baseUrl 的档案做无关 patch 时把 Key/OAuth 凭据清掉。
+   */
+  private sameOrigin(a: string, b: string): boolean {
+    let ua: URL | null = null
+    let ub: URL | null = null
+    try {
+      ua = new URL(a)
+    } catch {
+      /* a 不可解析 */
+    }
+    try {
+      ub = new URL(b)
+    } catch {
+      /* b 不可解析 */
+    }
+    if (ua && ub) return ua.origin === ub.origin
+    return a === b
   }
 
   private applyProfilePatch(cfg: StoredConfig, patch: ProfilePatch): void {
@@ -379,7 +458,7 @@ export class ConfigStore {
     }
     // 凭据绑定到协议和 origin：改到另一个服务时必须重新输入，不能把旧 Key/OAuth 带过去。
     const endpointChanged =
-      profile.protocol !== previousProtocol || !sameOrigin(profile.baseUrl, previousBaseUrl)
+      profile.protocol !== previousProtocol || !this.sameOrigin(profile.baseUrl, previousBaseUrl)
     if (endpointChanged) {
       delete profile.apiKey
       delete profile.keyProtected
@@ -407,28 +486,42 @@ export class ConfigStore {
   apiKeyFor(profileId: string): { key: string; source: 'stored' | 'env' | 'none' } {
     const profile = this.profileById(profileId) ?? this.activeProfile()
     if (profile?.apiKey) {
-      let failed = false
+      let key = ''
+      let decryptThrew = false
       try {
-        const key = this.box.decrypt(profile.apiKey)
-        if (key) {
-          return { key, source: 'stored' }
-        }
-        failed = profile.apiKey.startsWith('enc:')
+        key = this.box.decrypt(profile.apiKey)
       } catch {
-        // 解密异常（典型：应用更名后 safeStorage 密钥更换，旧密文不可解）——按读取失败处理
-        failed = true
+        // 解密异常可能是瞬时故障（keyring 暂锁 / 启动早期 safeStorage 未就绪），
+        // 不能据此判定密钥损坏；下方只告警保留密文。
+        decryptThrew = true
       }
-      if (failed) {
-        // 不可解的密文没有保留价值：清掉，避免每次启动/读取都重复告警。
-        // 用户重填一次 Key 即可（keyProtected 标记一并清除）。
-        logger.warn('config.key_dropped', {
-          profileId,
-          reason: 'apiKey 无法用当前 safeStorage 密钥解密（应用更名/换机）；已清除该档案的 Key，请重新填写'
-        })
-        delete profile.apiKey
-        delete profile.keyProtected
-        this.save()
+      if (key) {
+        return { key, source: 'stored' }
       }
+      const targetId = profile.id
+      if (profile.apiKey.startsWith('enc:') && !this.box.available) {
+        // 终端版（fallbackSecretBox）读桌面版 safeStorage 密文：解不开但密文完好，桌面端仍可用。
+        // 绝不删除、不落盘（否则会把桌面版的 Key 永久清掉），只告警一次并回落环境变量。
+        if (!this.encKeyWarned.has(targetId)) {
+          this.encKeyWarned.add(targetId)
+          logger.warn('config.key_enc_unreadable', {
+            profileId: targetId,
+            reason: '终端版无法解密桌面版 safeStorage 密文（enc:），已回落环境变量；密文保留，桌面端不受影响'
+          })
+        }
+      } else if (decryptThrew) {
+        // 解密异常不等于密钥损坏：keyring 暂锁、启动早期 safeStorage 未就绪、
+        // 系统凭据服务暂时不可用都会抛异常，此时清除密文会让用户的 Key 永久丢失。
+        // 一律保留密文（用户重填时自然覆盖），只按「每个档案一次」告警，避免刷日志。
+        if (!this.encKeyWarned.has(targetId)) {
+          this.encKeyWarned.add(targetId)
+          logger.warn('config.key_decrypt_failed', {
+            profileId: targetId,
+            reason: 'apiKey 解密异常，已保留密文并回落环境变量；若持续不可用请在设置里重新填写 Key'
+          })
+        }
+      }
+      // 其余情况（解密返回空串且非桌面密文）：不改档案，直接回落环境变量
     }
     const env = process.env[ENV_KEY[profile?.protocol ?? 'openai']]
     if (env) return { key: env, source: 'env' }
@@ -436,29 +529,29 @@ export class ConfigStore {
   }
 
   saveModels(profileId: string, models: ModelOption[]): void {
-    this.loadFresh()
-    const profile = this.profileById(profileId)
-    if (!profile) return
-    profile.models = models.slice(0, 500)
-    profile.modelsFetchedAt = Date.now()
-    this.save()
+    this.mutate((cfg) => {
+      const profile = cfg.profiles.find((x) => x.id === profileId)
+      if (!profile) return
+      profile.models = models.slice(0, 500)
+      profile.modelsFetchedAt = Date.now()
+    })
   }
 
   /** 存 OAuth 凭据（整体加密成一个 JSON 串；access/refresh token 都不出主进程明文） */
   setOAuth(profileId: string, tokens: { accessToken: string; refreshToken: string; expiresAt?: number; account?: string }): void {
-    this.loadFresh()
-    const profile = this.profileById(profileId)
-    if (!profile) throw new Error(`档案不存在：${profileId}`)
-    profile.oauth = this.box.encrypt(JSON.stringify(tokens))
-    this.save()
+    this.mutate((cfg) => {
+      const profile = cfg.profiles.find((x) => x.id === profileId)
+      if (!profile) throw new Error(`档案不存在：${profileId}`)
+      profile.oauth = this.box.encrypt(JSON.stringify(tokens))
+    })
   }
 
   clearOAuth(profileId: string): void {
-    this.loadFresh()
-    const profile = this.profileById(profileId)
-    if (!profile) return
-    delete profile.oauth
-    this.save()
+    this.mutate((cfg) => {
+      const profile = cfg.profiles.find((x) => x.id === profileId)
+      if (!profile) return
+      delete profile.oauth
+    })
   }
 
   /** 取解密后的 OAuth 凭据；损坏 / 解不开时返回 null（不抛，让上层回落重新登录） */
@@ -476,22 +569,23 @@ export class ConfigStore {
         account: parsed.account
       }
     } catch (err) {
-      logger.warn('config.oauth_unreadable', { profileId, message: (err as Error).message })
+      // 不记录 err.message：JSON.parse / 解密错误消息可能内嵌 token 片段
+      logger.warn('config.oauth_unreadable', { profileId, name: (err as Error)?.name ?? 'Error' })
       return null
     }
   }
 
   setLastSession(id: string | undefined): void {
-    const cfg = this.loadFresh()
-    if (cfg.lastSessionId === id) return
-    cfg.lastSessionId = id
-    this.save()
+    if (this.load().lastSessionId === id) return
+    this.mutate((cfg) => {
+      cfg.lastSessionId = id
+    })
   }
 
   setWindowState(w: StoredConfig['window']): void {
-    const cfg = this.loadFresh()
-    cfg.window = w
-    this.save()
+    this.mutate((cfg) => {
+      cfg.window = w
+    })
   }
 
   toPublic(): PublicConfig {

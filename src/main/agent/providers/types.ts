@@ -1,4 +1,6 @@
 import type { Block, Message, ProviderId, StopReason, ThinkingEffort, ToolSpec, Usage } from '@shared/types'
+// 值导入必须用相对路径：smoke 走 tsx 直接运行 TS，解析不了 @shared 别名（vite 构建才有 alias）
+import { claudeMajorVersion } from '../../../shared/model-catalog'
 
 export type ProviderLog = (event: string, data?: unknown) => void
 
@@ -47,14 +49,54 @@ export function textOf(blocks: Block[]): string {
  * 白名单式匹配，宁可漏传也不要给非推理模型塞一个它会 400 的字段。
  */
 export function supportsEffort(model: string): boolean {
-  return /(glm[-_.]?(4\.[5-9]|[5-9])|o[1-9][-_a-z]*$|gpt[-_.]?[5-9]|deepseek[-_.]?(r1|v[3-9])|qwq|thinking|reasoner)/i.test(
+  // o 系列用前瞻而不是要求行尾，否则 o3-2025-04-16 这类带日期后缀的 id 会漏判
+  return /(glm[-_.]?(4\.[5-9]|[5-9])|o[1-9](?=[-_]|$)|gpt[-_.]?[5-9]|deepseek[-_.]?(r1|v[3-9])|qwq|thinking|reasoner)/i.test(
     model
   )
 }
 
-/** Claude 5.x 起用 output_config.effort 控制思考深度 */
+/** Claude 5.x 起用 output_config.effort 控制思考深度（按主版本号判断，见 claudeMajorVersion） */
 export function supportsAnthropicEffort(model: string): boolean {
-  return /claude-[a-z0-9.]+-[5-9]/i.test(model)
+  const major = claudeMajorVersion(model)
+  return major != null && major >= 5
+}
+
+/**
+ * 思考强度映射：三家协议的字段（reasoning_effort / reasoning.effort / output_config.effort）
+ * 都只认 low/medium/high，`max` 原样透传会 400 后被当成"模型不支持"静默降级，统一映射为 high。
+ */
+export function mapEffort(effort: ThinkingEffort): 'low' | 'medium' | 'high' {
+  return effort === 'max' ? 'high' : effort
+}
+
+/**
+ * 从 400 错误体里提取服务端点名的参数名：先取 JSON 的 param 字段，再退回文本正则。
+ * OpenAI 原生报错形如 "Unrecognized request argument supplied: stream_options"（无引号），
+ * 也有 "Unsupported parameter: 'temperature'"（带引号）两种形态，分别匹配。
+ */
+export function extractUnsupportedParam(text: string): string | undefined {
+  try {
+    const parsed = JSON.parse(text) as { param?: unknown; error?: { param?: unknown } } | null
+    const p = parsed?.error?.param ?? parsed?.param
+    if (typeof p === 'string' && p.trim()) return p.trim()
+  } catch {
+    /* 非 JSON，走正则 */
+  }
+  // 带引号的字段名：关键词之后 40 字符内出现的第一个引号串
+  const quoted = text.match(
+    /(?:unknown field|unrecognized|unsupported|invalid|not support(?:ed)?)\D{0,40}?["'`]([A-Za-z_][\w.]*)["'`]/i
+  )?.[1]
+  if (quoted) return quoted
+  // 无引号形态：只认「关键词 + 冒号 + 名字」，避免把关键词后面紧跟的普通单词当成字段名
+  return text.match(/(?:supplied|parameter|argument|field|property)\s*:\s*([A-Za-z_][\w.]*)/i)?.[1]
+}
+
+/** 流内 error 事件按 type/code 分类：含 rate|overloaded 归限流，含 server|timeout 归服务端，其余坏响应。 */
+export function classifyStreamError(err: { type?: unknown; code?: unknown } | undefined): 'rate_limit' | 'server' | 'bad_response' {
+  const hay = `${String(err?.type ?? '')} ${String(err?.code ?? '')}`
+  if (/rate|overloaded/i.test(hay)) return 'rate_limit'
+  if (/server|timeout/i.test(hay)) return 'server'
+  return 'bad_response'
 }
 
 /**

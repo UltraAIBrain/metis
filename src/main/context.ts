@@ -58,7 +58,15 @@ export class AppContext {
       const policy = this.config.load().mcpSampling ?? 'ask'
       if (policy === 'never') throw new Error('MCP sampling 已在设置中禁用')
       if (policy === 'ask') {
-        const cwd = sessionId ? this.sessions.meta(sessionId).cwd : process.cwd()
+        // 兜底会话可能已被删除（meta() 会抛错）：回落进程目录，别让 sampling 授权卡死
+        let cwd = ''
+        if (sessionId) {
+          try {
+            cwd = this.sessions.meta(sessionId).cwd
+          } catch {
+            // 会话不存在时 cwd 保持空串，下方 workspace 的 || process.cwd() 兜底
+          }
+        }
         // 完整列出全部消息（不截断条数），单条文本截 500 字符，授权前看到完整上下文
         const messages = Array.isArray(params.messages) ? params.messages : []
         const preview = messages

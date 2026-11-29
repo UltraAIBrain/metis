@@ -1,8 +1,12 @@
 import type { Message } from '@shared/types'
 
-/** 单条工具结果进入摘要时的上限：摘要需要关键结论，不需要整段日志。 */
+/**
+ * 单条工具结果"送摘要"时的上限：摘要需要关键结论，不需要整段日志。
+ * 口径说明：这里是送摘要模型的截断值（控制摘要成本）；判断窗口占用用的是
+ * messageTokens 的全文计数，两者故意不同（见该函数注释），不是漏改。
+ */
 const TOOL_CLIP = 2_000
-/** 单条助手正文进入摘要时的上限，避免一个超长代码块挤掉其余上下文。 */
+/** 单条助手正文"送摘要"时的上限，避免一个超长代码块挤掉其余上下文；口径同 TOOL_CLIP。 */
 const ASSISTANT_CLIP = 8_000
 const OMITTED_MARK = '\n\n[…较早的对话已按压缩预算省略…]\n\n'
 
@@ -132,18 +136,29 @@ export function fileOperationsSection(operations: FileOperations): string {
   return lines.join('\n')
 }
 
-/** 粗略 token 估计：CJK 与英文混排统一按 4 字符/token，只用于选择压缩输入预算。 */
-export function estimateTokens(messages: Message[]): number {
-  return Math.ceil(serializeConversation(messages, Number.MAX_SAFE_INTEGER).text.length / 4)
-}
-
+/**
+ * 估算单条消息占用的 token 数，用于找自动压缩的切点。
+ *
+ * 这里一律按**完整内容**计数（tool 的整段 content、assistant 正文全文 + tool_use 的完整
+ * 输入 JSON），因为它回答的是"真实请求里这条消息要占多少窗口"；而序列化给摘要模型时
+ * 仍按 TOOL_CLIP / ASSISTANT_CLIP 截断，那回答的是"摘要把多少内容喂给模型"。
+ * 两套口径服务不同目的，刻意不一致：切点用全文避免压缩后仍贴近窗口上限。
+ */
 function messageTokens(message: Message): number {
   if (message.role === 'user') return Math.ceil((message.text.length + 16) / 4)
-  if (message.role === 'tool') return Math.ceil(Math.min(message.content.length, TOOL_CLIP) / 4)
+  // tool 结果按完整 content 计：它整条都会进入真实请求，几十 KB 的工具输出
+  // 不能按 TOOL_CLIP 截断值记，否则切点算出来偏小，压缩后仍贴近窗口上限
+  if (message.role === 'tool') return Math.ceil(message.content.length / 4)
+  // assistant 按块完整内容计：正文全文 + tool_use 的完整输入 JSON
+  // （write/edit 调用的 input 可能带整份文件内容，只记工具名会严重低估）
   const text = message.blocks
-    .map((block) => (block.type === 'text' ? block.text : block.type === 'tool_use' ? block.name : ''))
+    .map((block) => {
+      if (block.type === 'text') return block.text
+      if (block.type === 'tool_use') return `${block.name} ${JSON.stringify(block.input)}`
+      return ''
+    })
     .join('\n')
-  return Math.ceil(Math.min(text.length, ASSISTANT_CLIP) / 4)
+  return Math.ceil(text.length / 4)
 }
 
 /**

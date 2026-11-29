@@ -328,8 +328,88 @@ function suffixDanger(tokens: string[]): Danger | null {
 }
 
 const positionalOf = (rest: string[]): string[] => rest.filter((t) => !t.startsWith('-'))
-/** git 的子命令：第一个既不是选项、也不是 `-c key=value` 的值的位置参数 */
-const gitSubcommand = (rest: string[]): string => positionalOf(rest).find((t) => !t.includes('=')) ?? ''
+/** git 的全局值选项：其后跟一个独立 token 作为值（小写比较），取子命令前要先跳过 */
+const GIT_VALUE_OPTIONS = new Set([
+  '-c',
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--exec-path',
+  '--config-env',
+  '--attr-source',
+  '--super-prefix'
+])
+/**
+ * 已知 git 子命令：只用于「拿不到可信子命令」时的兜底判断。
+ * 别名（`git co main`）不在此列，因此兜底只看破坏性 token，不因为名字不认识就直接判危险。
+ * 名单不全的代价只是多一次确认，不会漏掉破坏性参数。
+ */
+const GIT_SUBCOMMANDS = new Set(
+  (
+    'add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore ' +
+    'check-mailmap check-ref-format checkout cherry cherry-pick citool clean clone column commit ' +
+    'commit-graph commit-tree config count-objects describe diff diff-files diff-index diff-tree ' +
+    'difftool fast-export fast-import fetch filter-branch for-each-ref format-patch fsck gc grep ' +
+    'gui hash-object help init instaweb interpret-trailers log ls-files ls-remote ls-tree mailinfo ' +
+    'mailsplit maintenance merge merge-base merge-file merge-index merge-tree mergetool mktag ' +
+    'mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed ' +
+    'pull push range-diff read-tree rebase reflog remote repack replace request-pull rerere reset ' +
+    'restore rev-list rev-parse revert rm send-email shortlog show show-branch show-index show-ref ' +
+    'sparse-checkout stash status stripspace submodule switch symbolic-ref tag unpack-objects ' +
+    'update-index update-ref update-server-info var verify-commit verify-pack verify-tag version ' +
+    'whatchanged worktree lfs svn scalar'
+  ).split(' ')
+)
+/**
+ * 破坏性 token：子命令不可信时（被不认识的全局值选项吃掉，或是不在名单里的别名），
+ * 只要参数里出现这些就仍按危险处理——宁可误报一次，不可漏放强推 / 丢弃改动。
+ */
+const GIT_DESTRUCTIVE_TOKENS = new Set(['-f', '-d', '--force', '--mirror', '--delete', '--hard'])
+const gitDestructive = (rest: string[]): boolean =>
+  rest.some((t) => GIT_DESTRUCTIVE_TOKENS.has(t) || t.startsWith('--force=') || t.startsWith('+'))
+
+/**
+ * 解包 git 的全局值选项（-C ../other、-c key=value、--git-dir x 等）后返回 [子命令, 之后的参数]。
+ * 不解包时 `git -C ../other push -f` 的子命令会被解成路径，全部 git 危险规则落空。
+ */
+const gitSubcommand = (rest: string[]): { sub: string; after: string[] } => {
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i]
+    // 等号形式（--git-dir=x、--exec-path=x）的值在同一条 token 里，不能再多跳一个 token
+    if (/^--[^=]+=/.test(t)) continue
+    if (GIT_VALUE_OPTIONS.has(t)) {
+      i++ // 连同它的值一起跳过
+      continue
+    }
+    if (t.startsWith('-')) continue
+    return { sub: t, after: rest.slice(i + 1) }
+  }
+  return { sub: '', after: [] }
+}
+
+/**
+ * git 全局选项区里的 -c 是否等价于内联执行：值里带 ! 时 git 会交给 shell 跑；
+ * core.pager 的值带 shell 元字符同样会执行命令。纯别名映射到普通子命令（alias.co=checkout）没有这个风险。
+ * 只扫子命令之前的全局区：`git commit -m "…"` 里子命令自己的参数不参与判定。
+ */
+const gitInlineConfig = (rest: string[]): boolean => {
+  for (let i = 0; i < rest.length; i++) {
+    const t = rest[i]
+    if (!t.startsWith('-')) return false // 走到子命令，全局区结束
+    if (t === '--') return false
+    // -c 只有一个值：`-c key=value` 或紧贴的 `-ckey=value`（rest 已小写，-C 也落到这里）
+    if (t === '-c' || (t.startsWith('-c') && t.length > 2)) {
+      const value = t === '-c' ? (rest[i + 1] ?? '') : t.slice(2)
+      if (value.includes('!')) return true
+      if (value.startsWith('core.pager') && /[;|&$`()<>]/.test(value)) return true
+      if (t === '-c') i++
+      continue
+    }
+    if (GIT_VALUE_OPTIONS.has(t)) i++
+  }
+  return false
+}
 
 /** 危险模式判定（以解包后的命令头为命令名）：返回原因与真实命令头，无命中返回 null */
 function dangerousReason(tokens: string[]): Danger | null {
@@ -361,20 +441,32 @@ function dangerousReason(tokens: string[]): Danger | null {
   }
   if (head === 'chmod' && rest.some((t) => /^0?7{3}$/.test(t))) return { head, reason: 'chmod 777 全开放权限' }
   if (head === 'git') {
-    const sub = gitSubcommand(rest)
+    // -c 的值带 ! / core.pager 带 shell 元字符等价于内联执行，对齐 npx -c 的拦截方式；
+    // 纯别名映射到普通子命令（git -c alias.co=checkout co main）不再误判成内联。
+    if (gitInlineConfig(rest)) return { head, reason: INLINE_REASON }
+    const { sub, after } = gitSubcommand(rest)
+    // 兜底：全局值选项没被识别时 sub 会解成那个值（git --super-prefix x push -f 的 sub 是 x），
+    // 整段 git 规则都会落空。子命令不可信就只做最保守的破坏性 token 检查，宁可误报不可漏报。
+    if (!GIT_SUBCOMMANDS.has(sub) && gitDestructive(rest)) {
+      return { head, reason: 'git 子命令无法识别但带破坏性参数' }
+    }
+    const gitPositional = positionalOf(after)
+    // --force-with-lease 是安全推法不算强推；只有裸 --force（或 --force=x）才算
     const forcePush =
-      rest.some((t) => t === '-f' || t === '-d' || t.startsWith('--force') || t === '--mirror' || t === '--delete') ||
-      positional.slice(1).some((t) => t.startsWith('+'))
+      rest.some(
+        (t) =>
+          t === '-f' || t === '-d' || t === '--force' || t.startsWith('--force=') || t === '--mirror' || t === '--delete'
+      ) || gitPositional.some((t) => t.startsWith('+'))
     if (sub === 'push' && forcePush) return { head, reason: 'git push 强推 / 删除远端分支' }
     if (sub === 'reset' && rest.includes('--hard')) return { head, reason: 'git reset --hard 丢弃改动' }
     if (sub === 'clean' && (rest.includes('--force') || rest.some((t) => /^-[a-z]*f[a-z]*$/.test(t) && !t.includes('n')))) {
       return { head, reason: 'git clean 强制删除未跟踪文件' }
     }
-    if (sub === 'checkout' && (rest.includes('--') || positional.includes('.') || positional.includes(':/'))) {
+    if (sub === 'checkout' && (rest.includes('--') || gitPositional.includes('.') || gitPositional.includes(':/'))) {
       return { head, reason: 'git checkout 丢弃未提交改动' }
     }
     if (sub === 'restore' && !rest.includes('--staged')) return { head, reason: 'git restore 丢弃未提交改动' }
-    if (sub === 'stash' && ['drop', 'clear'].includes(positional[1] ?? '')) return { head, reason: 'git stash drop/clear 丢弃储藏' }
+    if (sub === 'stash' && ['drop', 'clear'].includes(gitPositional[0] ?? '')) return { head, reason: 'git stash drop/clear 丢弃储藏' }
     if (sub === 'branch' && (raw.includes('-D') || (rest.includes('--delete') && rest.includes('--force')))) {
       return { head, reason: 'git branch -D 强制删除分支' }
     }
@@ -416,7 +508,13 @@ function opaqueDanger(tokens: string[]): Danger | null {
 export function scanCommand(command: string): CommandScan {
   const meta = /[()<>`$\n\r]/.test(command)
   const split = QUOTE_STYLES.map((style) => parse(command, style, true))
-  const opaque = meta || split.some((parsed) => !parsed.balanced)
+  // cmd.exe 的 %VAR% 会被环境变量展开：判定看到的是字面量，执行的却是展开后的值，
+  // 含 % 的段按不可拆解处理（→ ask）。% 在 POSIX shell 下少见（多半出现在字符串里），
+  // 误伤只是多一次用户确认，可接受。
+  const opaque =
+    meta ||
+    split.some((parsed) => !parsed.balanced) ||
+    split.some((parsed) => parsed.segments.some((tokens) => tokens.some((t) => t.includes('%'))))
   const parsedAll = opaque ? QUOTE_STYLES.map((style) => parse(command, style, false)) : split
 
   const firstTokens: string[] = []

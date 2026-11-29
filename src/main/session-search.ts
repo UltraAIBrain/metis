@@ -94,13 +94,13 @@ export function searchSessions(query: string, sessions: SessionSummary[]): Sessi
   }
 
   hits.sort((a, b) => b.score - a.score || b.ts - a.ts)
-  const seen = new Set<string>()
+  // 同一会话最多出 4 条，避免一个会话刷屏（Map 计数替代整段重扫 out 的 O(n²) 与只 add 不查的 seen）
+  const counts = new Map<string, number>()
   const out: SessionSearchHit[] = []
   for (const h of hits) {
-    // 同一会话最多出 4 条，避免一个会话刷屏
-    const count = [...out].filter((x) => x.sessionId === h.sessionId).length
+    const count = counts.get(h.sessionId) ?? 0
     if (count >= 4) continue
-    seen.add(h.messageId)
+    counts.set(h.sessionId, count + 1)
     out.push(h)
     if (out.length >= MAX_HITS) break
   }

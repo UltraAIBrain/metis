@@ -137,6 +137,10 @@ export function inferProtocol(baseUrl: string): Protocol {
 export function isLocalHost(baseUrl: string): boolean {
   const preset = detectPreset(baseUrl)
   if (preset?.local) return true
-  // host 后必须是端口、路径或结束，防止 http://localhost.evil.com 之类绕过
-  return /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/|$)/i.test((baseUrl || '').trim())
+  // 与 detectPreset 同一套解析：先按 URL 解析（无 scheme 补 https）再取 hostname 判断，
+  // hostname 必须精确等于本地地址，防止 http://localhost.evil.com 之类绕过
+  const url = parse(baseUrl)
+  if (!url) return false
+  const host = url.hostname.toLowerCase()
+  return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '[::1]' || host === '::1'
 }

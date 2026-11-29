@@ -12,6 +12,7 @@ import {
   truncateSync,
   writeFileSync
 } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import type { BranchInfo, Message, SessionSummary, SessionView, ThinkingEffort } from '@shared/types'
 import { paths } from '../paths'
@@ -29,8 +30,6 @@ export interface SessionEntry {
    */
   ord?: number
   message: Message
-  /** harness 侧车元数据（模型不可见）：压缩标记等；与模型可见内容分层（借鉴 Codex envelope） */
-  meta?: { compaction?: { windowId?: string; keptCount?: number; previousLeafId?: string } }
 }
 
 export interface SessionMeta {
@@ -57,7 +56,12 @@ export interface SessionMeta {
 }
 
 export function newId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`
+  // 随机部分改用加密安全随机源：Math.random 可预测，且同毫秒并发生成有撞号风险。
+  // 保持与旧实现相同的 5 位 base36 字符集（[0-9a-z]）与长度，assertSessionId 等格式校验不受影响。
+  const ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz'
+  let rand = ''
+  for (const byte of randomBytes(5)) rand += ALPHABET[byte % 36]
+  return `${prefix}_${Date.now().toString(36)}${rand}`
 }
 
 /** 会话的子任务过程记录文件（不进 SessionStore 是因为它不是会话数据，只是附属回放材料） */
@@ -104,6 +108,18 @@ interface MetaCache {
  * 一次运行里每条消息都要读全量历史，不缓存的话长会话会反复解析整个 JSONL。
  */
 export class SessionStore {
+  /** entries 缓存上限：缓存的是全量解析结果，不设上限会随打开过的会话数无界增长 */
+  private static readonly ENTRIES_CACHE_MAX = 16
+  /**
+   * meta 缓存上限单独放宽，不与 entries 共用 16。
+   * list() 每次遍历全部会话并逐个 readdir 顺序调 meta()：若上限仍是 16，
+   * 会话数超过 16 时 list() 自己的读取顺序就会把缓存按序刷掉，下一次 list() 全部 miss，
+   * 而渲染层每条 message_added 都会 refreshSessions() → IPC sessionsList，
+   * 等于每个事件都在主线程做 O(N) 次 statSync + JSON.parse。
+   * meta 只有几百字节，256 条的内存代价可以忽略；失效判定仍靠 stat 比对，不会读到陈旧值。
+   */
+  private static readonly META_CACHE_MAX = 256
+
   private entriesCache = new Map<string, EntriesCache>()
   private metaCache = new Map<string, MetaCache>()
 
@@ -114,6 +130,25 @@ export class SessionStore {
   private statOf(file: string): StatSnapshot {
     const st = statSync(file)
     return { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino }
+  }
+
+  /**
+   * 简单 LRU 写入：Map 迭代序即插入序，先删后插把该会话排到最新，
+   * 超上限时淘汰最旧（最久未访问）的一项。
+   */
+  private cacheSet<K>(cache: Map<string, K>, id: string, value: K, max: number): void {
+    cache.delete(id)
+    cache.set(id, value)
+    if (cache.size > max) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+  }
+
+  /** 命中缓存时同样重排访问序，保证淘汰的是"最久未访问"而不是"最早写入" */
+  private cacheTouch<K>(cache: Map<string, K>, id: string, value: K): void {
+    cache.delete(id)
+    cache.set(id, value)
   }
 
   private jsonl(id: string): string {
@@ -170,7 +205,7 @@ export class SessionStore {
     const file = this.metaFile(id)
     const meta = JSON.parse(readFileSync(file, 'utf8')) as SessionMeta
     if (meta.id !== id) throw new Error('会话元数据 ID 不一致')
-    this.metaCache.set(id, { stat: this.statOf(file), meta })
+    this.cacheSet(this.metaCache, id, { stat: this.statOf(file), meta }, SessionStore.META_CACHE_MAX)
     return meta
   }
 
@@ -202,7 +237,7 @@ export class SessionStore {
     if (cachedBefore && cachedBefore.stat.mtimeMs === before.mtimeMs && cachedBefore.stat.size === before.size) {
       cachedBefore.entries.push(entry)
       cachedBefore.stat = after
-      this.entriesCache.set(id, cachedBefore)
+      this.cacheSet(this.entriesCache, id, cachedBefore, SessionStore.ENTRIES_CACHE_MAX)
       return
     }
     // 缓存基线落后于磁盘（另一进程写过）：下次按文件重新解析，避免出现缺口。
@@ -306,10 +341,13 @@ export class SessionStore {
     const file = this.metaFile(id)
     const st = this.statOf(file)
     const cached = this.metaCache.get(id)
-    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.meta
+    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) {
+      this.cacheTouch(this.metaCache, id, cached)
+      return cached.meta
+    }
     const meta = JSON.parse(readFileSync(file, 'utf8')) as SessionMeta
     if (meta.id !== id) throw new Error('会话元数据 ID 不一致')
-    this.metaCache.set(id, { stat: st, meta })
+    this.cacheSet(this.metaCache, id, { stat: st, meta }, SessionStore.META_CACHE_MAX)
     return meta
   }
 
@@ -321,7 +359,10 @@ export class SessionStore {
     }
     const st = this.statOf(file)
     const cached = this.entriesCache.get(id)
-    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) return cached.entries
+    if (cached && cached.stat.ino === st.ino && cached.stat.mtimeMs === st.mtimeMs && cached.stat.size === st.size) {
+      this.cacheTouch(this.entriesCache, id, cached)
+      return cached.entries
+    }
     const raw = readFileSync(file, 'utf8')
     const out: SessionEntry[] = []
     // 行号即序号基线：每个物理行（含空行/损坏行）都占一个 ord，保证追加序号与行位置一致
@@ -341,7 +382,7 @@ export class SessionStore {
         /* 单行损坏不影响其余历史 */
       }
     }
-    this.entriesCache.set(id, { stat: st, entries: out })
+    this.cacheSet(this.entriesCache, id, { stat: st, entries: out }, SessionStore.ENTRIES_CACHE_MAX)
     return out
   }
 
@@ -600,7 +641,7 @@ export class SessionStore {
     const file = this.metaFile(meta.id)
     atomicWriteFile(file, JSON.stringify(meta, null, 2))
     try {
-      this.metaCache.set(meta.id, { stat: this.statOf(file), meta })
+      this.cacheSet(this.metaCache, meta.id, { stat: this.statOf(file), meta }, SessionStore.META_CACHE_MAX)
     } catch {
       // 文件已成功落盘；缓存读取失败不能让调用方误以为事务失败。
       this.metaCache.delete(meta.id)

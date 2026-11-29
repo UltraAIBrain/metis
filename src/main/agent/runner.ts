@@ -34,7 +34,10 @@ import {
   getProjectApproval,
   projectResourcesAllowed,
   hasProjectResources,
-  setProjectApproval
+  setProjectApproval,
+  takeProjectTrustUpgradeNotice,
+  PROJECT_TRUST_UPGRADE_NOTICE,
+  PROJECT_TRUST_UPGRADE_NOTICE_CLI
 } from '../project-approval'
 import { mcpHost } from '../mcp'
 import { validAttachmentsFor } from '../attachments'
@@ -697,6 +700,11 @@ export class AgentRunner {
     } finally {
       this.compacting.delete(sessionId)
       this.active.delete(sessionId)
+      const aborted = lease.abort.signal.aborted
+      if (aborted && lease.queue.length) {
+        // 中止：排队消息落盘保留，与 compact() 的中止语义一致——不能静默吞掉用户已发的字
+        this.persistQueued(sessionId, lease.queue.splice(0))
+      }
       this.emit({
         type: 'run_end',
         sessionId,
@@ -704,7 +712,7 @@ export class AgentRunner {
         error: status === 'error' ? { kind: 'server', message: '分支摘要失败', retryable: false } : undefined
       })
       // 被中止后不自动续跑排队消息（对齐 compact 的语义）：用户按了 Esc 就是想停下来
-      if (!lease.abort.signal.aborted && lease.queue.length) this.startNextSteering(sessionId, lease.queue)
+      if (!aborted && lease.queue.length) this.startNextSteering(sessionId, lease.queue)
     }
   }
 
@@ -766,7 +774,12 @@ export class AgentRunner {
    * 项目级资源的首次确认：ask 卡片 → 保存审批模式。
    * 拒绝、中止、或没有提问通道（--print / --rpc 等无头模式）都按「本次不加载」处理。
    */
-  private async confirmProjectResources(sessionId: string, cwd: string, signal: AbortSignal): Promise<boolean> {
+  private async confirmProjectResources(
+    sessionId: string,
+    cwd: string,
+    signal: AbortSignal,
+    upgradeNotice = false
+  ): Promise<boolean> {
     const resources = describeProjectResources(cwd)
     this.log.info('project.resources_confirm', { sessionId, cwd, resources })
     try {
@@ -809,7 +822,10 @@ export class AgentRunner {
           type: 'notice',
           sessionId,
           level: 'warn',
-          text: '本项目带有项目级资源（AGENTS.md / .metis），但尚未确认来源，本次未加载。交互式运行一次并确认，或在输入框下方选择审批模式。'
+          text:
+            '本项目带有项目级资源（AGENTS.md / .metis），但尚未确认来源，本次未加载。交互式运行一次并确认，或在输入框下方选择审批模式。' +
+            // 指纹规则升级后的首轮：说清为什么又要确认（只出现一次，见 takeProjectTrustUpgradeNotice）
+            (upgradeNotice ? `\n${PROJECT_TRUST_UPGRADE_NOTICE_CLI}` : '')
         })
       }
       this.log.warn('project.resources_skipped', { sessionId, message: (err as Error).message })
@@ -821,11 +837,9 @@ export class AgentRunner {
     const { sessionId } = run
     const cfg = this.config.load()
     // 记忆 nudge：上一轮"用过工具但没记任何东西"时，本轮 system 提醒一次（消费即清零）
-    const nudge = consumeNudge()
+    const nudge = consumeNudge(sessionId)
     /** 本轮是否用过工具（run 结束后喂给 memory-store 决定是否设置 nudge） */
     let usedTools = false
-    const historyForQuery = (id: string): { role: string; text?: string }[] =>
-      this.sessions.view(id).messages as { role: string; text?: string }[]
     // 会话可以绑定自己的提供商与模型；未绑定则沿用全局默认
     const meta = this.sessions.meta(sessionId)
     const pinned = meta.profileId ? this.config.profileById(meta.profileId) : undefined
@@ -901,7 +915,13 @@ export class AgentRunner {
       const hasResources = hasProjectResources(cwd)
       let projectTrusted = projectResourcesAllowed(cwd)
       if (!projectTrusted && hasResources) {
-        projectTrusted = await this.confirmProjectResources(sessionId, cwd, run.abort.signal)
+        // 旧记录（资源指纹规则升级前保存的模式）必然要求重新确认：先说明原因，
+        // 但同一项目只提示一次（标记持久化在 trust.json），否则无头模式会每轮刷一句
+        const upgradeNotice = takeProjectTrustUpgradeNotice(cwd)
+        if (upgradeNotice) {
+          this.emit({ type: 'notice', sessionId, level: 'info', text: PROJECT_TRUST_UPGRADE_NOTICE })
+        }
+        projectTrusted = await this.confirmProjectResources(sessionId, cwd, run.abort.signal, upgradeNotice)
       }
       await mcpHost.reload(cwd, projectTrusted, sessionId)
 
@@ -944,8 +964,10 @@ export class AgentRunner {
 
         // 每步重建系统提示词：memory append / AGENTS.md / 技能变更在本次 run 内的后续步骤立即可见。
         // 成本只是每步读几个小文件，远小于把它缓存整个 run 的陈旧性代价。
-        // userQuery = 当前最后一条用户消息：超限后的记忆按它检索注入；nudge 在 run 开始时消费一次。
-        const lastUser = [...historyForQuery(sessionId)].reverse().find((m) => m.role === 'user') as
+        // 每步只取一次会话视图：记忆检索（最后一条 user 消息）与请求历史共用同一份消息。
+        // 两次使用之间没有任何 await 或会话写入，视图内容必然一致；原来各调一次 view() 是重复解析。
+        const viewMessages = this.sessions.view(sessionId).messages
+        const lastUser = [...viewMessages].reverse().find((m) => m.role === 'user') as
           | { text?: string }
           | undefined
         const system = buildSystemPrompt(cwd, pluginHost.instructions(), {
@@ -954,7 +976,7 @@ export class AgentRunner {
           projectTrusted
         })
 
-        const history = sanitizeToolPairing(this.sessions.view(sessionId).messages)
+        const history = sanitizeToolPairing(viewMessages)
         const messageId = newId('a')
         this.emit({ type: 'assistant_start', sessionId, messageId, model })
 
@@ -1417,7 +1439,54 @@ export class AgentRunner {
           // 同一轮全是 task 调用时并行跑：多个独立子任务不必互相等。
           // 混合轮次（task 与文件/命令混排）仍串行，保持文件操作的可预测性。
           if (toolUses.length > 1 && toolUses.every((c) => c.name === 'task')) {
-            await Promise.all(toolUses.map((call) => runOneTool(call, true)))
+            // 用 allSettled 等全部落定，避免 Promise.all 早退让兄弟脱离生命周期继续空跑。
+            // 某个子任务自身崩溃（抛错，而非工具级失败）时不再 abort 整个 run：
+            // abort 会掐断同轮健康子任务的 provider 流，而崩溃项下面会补一条失败结果，
+            // 工具配对不会断，所以健康兄弟可以照常跑完。
+            let crashed = 0
+            let crashFailure: AgentError | undefined
+            const tasks = toolUses.map((call) => runOneTool(call, true))
+            const settled = await Promise.allSettled(tasks)
+            for (const [index, outcome] of settled.entries()) {
+              if (outcome.status !== 'rejected') continue
+              crashed++
+              const call = toolUses[index]
+              const ae = describeFailure(outcome.reason)
+              crashFailure ??= ae
+              this.log.warn('tool.subtask_crashed', { sessionId, tool: call.name, message: ae.message })
+              // 崩溃的子任务补一条失败结果保证 tool_use 配对完整；若它是在落盘之后才抛的
+              // （emit/日志环节崩溃），会话里已有结果，不能重复补
+              const appended = this.sessions
+                .entries(sessionId)
+                .some((e) => e.message.role === 'tool' && e.message.toolCallId === call.id)
+              if (appended) continue
+              const failed: ToolMessage = {
+                role: 'tool',
+                id: newId('t'),
+                ts: Date.now(),
+                toolCallId: call.id,
+                name: call.name,
+                input: call.input,
+                content: `子任务执行异常：${ae.message}`,
+                isError: true
+              }
+              this.sessions.append(sessionId, failed)
+              this.emit({ type: 'tool_end', sessionId, message: failed })
+            }
+            // 有子任务崩溃时如实把本轮标为 error 并明确告知：否则会落到 finally 的
+            // interrupted 分支，run_end 报 'aborted'，用户分不清"我按了 Esc"和"子代理崩了"。
+            // 用户真正按 Esc 时以中止信号为准（仍走下面的 aborted 分支）。
+            if (crashed > 0 && !run.abort.signal.aborted) {
+              status = 'error'
+              failure = crashFailure
+              this.emit({
+                type: 'notice',
+                sessionId,
+                level: 'error',
+                text: `${crashed} 个子任务异常退出，本轮已停止；其余子任务的结果已保留在会话里。`
+              })
+              break
+            }
           } else {
             for (const call of toolUses) {
               await runOneTool(call, true)
@@ -1475,6 +1544,12 @@ export class AgentRunner {
             budgetWindow > 0
           ) {
             autoCompacted = await this.autoCompactRun(run, budgetWindow)
+            // 压缩期间用户按了 Esc：autoCompactRun 返回 false 且中止信号已置位，
+            // 必须如实把本轮标记为 aborted 再退出，否则 run_end 仍报 done
+            if (!autoCompacted && run.abort.signal.aborted) {
+              status = 'aborted'
+              break
+            }
           }
           if (run.queue.length === 0) break
         }
@@ -1506,7 +1581,7 @@ export class AgentRunner {
       }
       this.active.delete(sessionId)
       // 记忆 nudge 状态回写：用过工具但全程没写记忆 → 下一轮 system 提醒一次
-      noteRunEnd(usedTools)
+      noteRunEnd(sessionId, usedTools)
 
       this.emit({ type: 'run_end', sessionId, status, error: failure })
       this.log.info('run.end', {
@@ -1516,20 +1591,6 @@ export class AgentRunner {
         ms: Date.now() - run.startedAt,
         leftover: leftover.length
       })
-
-      // 只有正常收尾才把竞态残留交给下一个 run。错误（尤其是目录/模型/凭据等
-      // 早于队列注入的失败）若重跑，会带着同一批队列再次失败，形成 error 循环。
-      if (leftover.length && !interrupted) {
-        const next: ActiveRun = {
-          id: newId('r'),
-          sessionId,
-          abort: new AbortController(),
-          queue: leftover,
-          startedAt: Date.now()
-        }
-        this.active.set(sessionId, next)
-        void this.loop(next)
-      }
     }
   }
 
@@ -1544,12 +1605,21 @@ export class AgentRunner {
     for (const raw of queue) {
       try {
         const parsed = JSON.parse(raw) as { text: string; attachments?: unknown }
+        // 附件暂存失效只丢附件不丢正文：与运行中注入路径同一处理，正文照常落盘并附丢失说明
+        let text = parsed.text
+        let attachments: Attachment[] | undefined
+        try {
+          attachments = validAttachmentsFor(sessionId, parsed.attachments)
+        } catch (err) {
+          text = `${parsed.text}\n\n（排队期间附件暂存文件丢失，本次未附带：${(err as Error).message}）`
+          this.log.warn('run.leftover_attachments_lost', { sessionId, message: (err as Error).message })
+        }
         const message: Message = {
           role: 'user',
           id: newId('u'),
           ts: Date.now(),
-          text: parsed.text,
-          attachments: validAttachmentsFor(sessionId, parsed.attachments)
+          text,
+          attachments
         }
         this.sessions.append(sessionId, message)
         this.emit({ type: 'message_added', sessionId, message })

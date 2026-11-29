@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { atomicWriteFile } from '../../atomic-write'
 import { paths } from '../../paths'
 import type { AgentTool, ToolContext, ToolResult } from './types'
 import { asString, ToolError } from './util'
@@ -126,10 +127,8 @@ export const skillsTool: AgentTool = {
       if (!existsSync(paths.skills())) mkdirSync(paths.skills(), { recursive: true })
       if (!existsSync(skillDir(id))) mkdirSync(skillDir(id), { recursive: true })
       const existed = existsSync(skillFile(id))
-      // 原子写：tmp + rename
-      const tmp = `${skillFile(id)}.tmp`
-      writeFileSync(tmp, `---\nname: ${id}\ndescription: ${description}\n---\n\n${body}\n`, 'utf8')
-      renameSync(tmp, skillFile(id))
+      // 统一原子写（临时名带 pid + 随机串，写失败自动清理），替代固定 .tmp 名，避免并发互踩
+      atomicWriteFile(skillFile(id), `---\nname: ${id}\ndescription: ${description}\n---\n\n${body}\n`)
       ctx.log('tool.skills', { action: existed ? 'update' : 'create', id })
       return { content: existed ? `技能 ${id} 已更新。` : `技能 ${id} 已创建。`, isError: false }
     }

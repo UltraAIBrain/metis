@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http'
 import { realpathSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { resolveInside } from './agent/tools/util'
 import { isSensitiveFileName } from './agent/tools/command-guard'
 import { logger } from './logger'
@@ -12,8 +12,9 @@ import { logger } from './logger'
  * iframe 会受渲染层 CSP 限制，所以由主进程起一个仅绑定 127.0.0.1 的静态服务，
  * 预览用 <webview> 加载该地址（webview 守卫只放行 http(s)，权限默认全拒）。
  *
- * URL 形如 /{token}/{sessionId}/{相对路径}：
- * - token 每次启动随机，防止本机其它进程扫端口读文件；
+ * URL 形如 /{sign}/{sessionId}/{相对路径}：
+ * - 首段 sign = HMAC-SHA256(启动期随机密钥, sessionId) 的会话级签名。密钥本身只留在主进程，
+ *   不会通过接口外发；拿着 A 会话的地址无法拼出/枚举 B 会话的合法地址，防止跨项目读文件；
  * - 会话 → 工作目录由绑定方解析（ipc.ts 注入 SessionStore），路径必须落在该项目目录内。
  */
 
@@ -63,7 +64,7 @@ function tokenEquals(a: string, b: string): boolean {
 const CLOSED_DIRS = new Set(['.git', '.metis', '.ssh', '.aws', '.gnupg', '.azure', '.kube', '.docker'])
 
 /**
- * 被预览的页面能从自己的 URL 读到 token，进而同源请求本项目里的其它文件。
+ * 被预览的页面能从自己的 URL 读到会话签名，进而同源请求本项目里的其它文件。
  * 隐藏文件（.env、.npmrc…）、凭据类文件名与上面这些目录一律不提供；
  * 项目里的普通文件仍是可读的——预览不可信的 HTML 之前先想清楚这一点。
  */
@@ -79,7 +80,7 @@ function closedForPreview(rel: string): boolean {
 
 export interface PreviewServer {
   port: number
-  token: string
+  /** 合法地址只能用这里生成：URL 首段是会话级 HMAC 签名，签名能力不外发 */
   url(sessionId: string, rel: string): string
   close(): Promise<void>
 }
@@ -105,7 +106,9 @@ async function serveFile(abs: string, res: import('node:http').ServerResponse): 
 
 function start(): Promise<PreviewServer> {
   return new Promise((resolveServer, rejectServer) => {
-    const token = randomBytes(16).toString('hex')
+    // 每次启动重新生成 HMAC 密钥（不外发）：URL 首段是对 sessionId 的签名
+    const secret = randomBytes(32)
+    const sign = (sessionId: string): string => createHmac('sha256', secret).update(sessionId).digest('hex')
     const server: Server = createServer((req, res) => {
       const fail = (): void => {
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
@@ -116,7 +119,7 @@ function start(): Promise<PreviewServer> {
         res.end()
         return
       }
-      // 解析 /{token}/{sessionId}/{相对路径}；逐段 decode，%2e%2e 之类的编码逃逸交给 resolveInside 拦
+      // 解析 /{sign}/{sessionId}/{相对路径}；逐段 decode，%2e%2e 之类的编码逃逸交给 resolveInside 拦
       let raw: string
       try {
         raw = decodeURIComponent(new URL(req.url ?? '/', 'http://127.0.0.1').pathname)
@@ -125,12 +128,16 @@ function start(): Promise<PreviewServer> {
         return
       }
       const parts = raw.split('/').filter(Boolean)
-      // parts = [token, sessionId, ...rel]；rel 为空（目录请求）落到 index.html
-      if (parts.length < 2 || !tokenEquals(parts[0] ?? '', token)) {
+      // parts = [签名, sessionId, ...rel]；签名按请求里的 sessionId 现算现比（时序安全）
+      if (parts.length < 2) {
         fail()
         return
       }
       const sessionId = parts[1] as string
+      if (!tokenEquals(parts[0] ?? '', sign(sessionId))) {
+        fail()
+        return
+      }
       const rel = parts.slice(2).join('/')
       const cwd = cwdOf(sessionId)
       if (!cwd || closedForPreview(rel)) {
@@ -168,8 +175,7 @@ function start(): Promise<PreviewServer> {
       }
       const srv: PreviewServer = {
         port,
-        token,
-        url: (sessionId, rel) => `http://127.0.0.1:${port}/${token}/${sessionId}/${rel}`,
+        url: (sessionId, rel) => `http://127.0.0.1:${port}/${sign(sessionId)}/${sessionId}/${rel}`,
         close: () =>
           new Promise((done) => {
             server.close(() => done())

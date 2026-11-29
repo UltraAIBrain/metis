@@ -3,7 +3,15 @@ import { AgentFailure, classifyHttp } from '../errors'
 import { attachmentBase64, attachmentText } from '../../attachments'
 import { ensureOk, parseToolArgs, request, sseData } from './sse'
 import type { Provider, ProviderLog, StreamRequest, StreamResult } from './types'
-import { isRenderable, isUnsupportedParamError, supportsEffort, textOf } from './types'
+import {
+  classifyStreamError,
+  extractUnsupportedParam,
+  isRenderable,
+  isUnsupportedParamError,
+  mapEffort,
+  supportsEffort,
+  textOf
+} from './types'
 
 type ContentPart =
   | { type: 'text'; text: string }
@@ -114,9 +122,10 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
         body[completionTokens ? 'max_completion_tokens' : 'max_tokens'] = req.maxTokens
       }
 
-      // 只在推理模型上带思考强度；不支持的老模型靠 400 兜底重试
+      // 只在推理模型上带思考强度；不支持的老模型靠 400 兜底重试。
+      // effort 只认 low/medium/high，`max` 原样透传会 400 后被当成"不支持"静默降级
       const wantsEffort = supportsEffort(req.model)
-      if (wantsEffort) body.reasoning_effort = req.thinking
+      if (wantsEffort) body.reasoning_effort = mapEffort(req.thinking)
 
       const post = (payload: Record<string, unknown>): Promise<Response> =>
         request(url, {
@@ -139,7 +148,8 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
       for (let guard = 0; guard < 2 && !res.ok && res.status === 400; guard++) {
         const text = await res.text()
         if (!isUnsupportedParamError(text)) throw classifyHttp(res.status, text)
-        const named = text.match(/(?:unknown field|unrecognized|unsupported|invalid)[^'"]*['"](\w+)['"]/)?.[1]
+        // 先取 JSON 错误体里的 param 字段，取不到再用放宽正则（字段名不一定包引号）
+        const named = extractUnsupportedParam(text)
         const candidates = named && droppable.includes(named) ? [named, ...droppable.filter((p) => p !== named)] : droppable
         const param = candidates.find((p) => p in body)
         if (!param) throw classifyHttp(res.status, text)
@@ -166,8 +176,14 @@ export function createOpenAIProvider(baseUrl: string, apiKey: string, log?: Prov
           continue
         }
 
-        const error = json.error as { message?: string; type?: string } | undefined
-        if (error) throw new AgentFailure('bad_response', `模型服务错误：${error.message ?? JSON.stringify(error)}`)
+        // 按报错的 type/code 分类：限流/过载可重试，服务端/超时按 server，其余才是坏响应
+        const error = json.error as { message?: string; type?: string; code?: string } | undefined
+        if (error) {
+          throw new AgentFailure(
+            classifyStreamError(error),
+            `模型服务错误：${error.message ?? JSON.stringify(error)}`
+          )
+        }
 
         const rawUsage = json.usage as {
           prompt_tokens?: number

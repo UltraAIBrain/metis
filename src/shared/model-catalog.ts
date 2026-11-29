@@ -29,9 +29,7 @@ const ENTRIES: CatalogEntry[] = [
   { match: /^glm-4\.6/i, label: 'GLM-4.6', contextWindow: 200 * K, maxOutput: 131072, inputs: ['text', 'image'] },
   { match: /^glm-4\.5/i, label: 'GLM-4.5', contextWindow: 128 * K, maxOutput: 98304, inputs: ['text'] },
   { match: /^glm-4/i, label: 'GLM-4', contextWindow: 128 * K, maxOutput: 8192, inputs: ['text'] },
-  // Anthropic
-  { match: /^claude-[a-z0-9.-]*-5/i, contextWindow: 200 * K, maxOutput: 64000, inputs: ['text', 'image'] },
-  { match: /^claude-[a-z0-9.-]*-4/i, contextWindow: 200 * K, maxOutput: 32000, inputs: ['text', 'image'] },
+  // Anthropic：输出上限按主版本号区分（claude-5→64000、claude-4→32000），见 lookupModel
   { match: /^claude/i, contextWindow: 200 * K, maxOutput: 8192, inputs: ['text', 'image'] },
   // OpenAI
   { match: /^gpt-5/i, contextWindow: 400 * K, maxOutput: 128 * K, inputs: ['text', 'image'] },
@@ -45,6 +43,34 @@ const ENTRIES: CatalogEntry[] = [
   { match: /^qwen3/i, contextWindow: 128 * K, maxOutput: 16384, inputs: ['text'] }
 ]
 
+/**
+ * 解析 Claude 模型名的主版本号：形如 claude-<名字>-<主版本>-… 或 claude-<主版本>-…，
+ * 取第一个纯数字段为主版本（claude-3-5-sonnet→3、claude-opus-4-5→4、claude-sonnet-5→5）。
+ * 旧正则按"段里含 5"判断会把 claude-3-5-sonnet 误判成 5.x、漏判 claude-opus-4-5。
+ * id 可能带厂商前缀（如 zhipu/claude-…），先剥掉再解析；解析不出返回 undefined。
+ */
+export function claudeMajorVersion(id: string): number | undefined {
+  const raw = (id || '').trim()
+  if (!raw) return undefined
+  const bare = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw
+  if (!/^claude/i.test(bare)) return undefined
+  // 去掉 claude 前缀后取第一个数字串：兼容 claude-3-5-sonnet / claude-opus-4-5 /
+  // claude-sonnet-4.5 / claude-sonnet-4@20250514 等命名（`.`、`@` 分隔也要认）
+  const m = bare
+    .toLowerCase()
+    .replace(/^claude[-_. ]?/, '')
+    .match(/\d+/)
+  return m ? Number(m[0]) : undefined
+}
+
+/** Claude 按主版本覆盖输出上限：5.x 64000、4.x 32000；更老或解析不出沿用表内默认 8192 */
+function claudeMaxOutput(bare: string): number | undefined {
+  const major = claudeMajorVersion(bare)
+  if (major != null && major >= 5) return 64000
+  if (major === 4) return 32000
+  return undefined
+}
+
 /** 按模型名查内置参数；id 可能带厂商前缀（如 zhipu/glm-5.3），先剥掉再匹配 */
 export function lookupModel(id: string): ModelProfile | undefined {
   const raw = (id || '').trim()
@@ -52,7 +78,9 @@ export function lookupModel(id: string): ModelProfile | undefined {
   const bare = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw
   for (const entry of ENTRIES) {
     if (entry.match.test(bare)) {
-      return { label: entry.label, contextWindow: entry.contextWindow, maxOutput: entry.maxOutput, inputs: entry.inputs }
+      // claude 的新命名（claude-opus-4-5）没法用 "-5"/"-4" 正则区分，按主版本覆盖输出上限
+      const maxOutput = claudeMaxOutput(bare) ?? entry.maxOutput
+      return { label: entry.label, contextWindow: entry.contextWindow, maxOutput, inputs: entry.inputs }
     }
   }
   return undefined

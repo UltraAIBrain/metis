@@ -54,15 +54,17 @@ export interface AfterToolPatch {
   meta?: ToolResult['meta']
 }
 
+/** 钩子返回值允许同步或 Promise（async 钩子按超时等待处理） */
+type MaybePromise<T> = T | Promise<T>
 type BeforeToolHook = (payload: {
   tool: string
   input: Record<string, unknown>
-}) => BeforeToolVerdict | void
+}) => MaybePromise<BeforeToolVerdict | void>
 type AfterToolHook = (payload: {
   tool: string
   input: Record<string, unknown>
   result: ToolResult
-}) => AfterToolPatch | void
+}) => MaybePromise<AfterToolPatch | void>
 interface PluginHook {
   pluginId: string
   beforeTool?: BeforeToolHook
@@ -74,14 +76,14 @@ interface PluginModule {
   instructions?: string
   hooks?: {
     /**
-     * 每次内置/插件工具执行前调用（子智能体同样经过）。
-     * 返回 void/undefined 视为 allow；钩子抛异常按 allow 处理并记日志（fail-open，
-     * 审计类插件自身故障不能把整个代理卡死）。
+     * 每次内置/插件工具执行前调用（子智能体同样经过），支持 async（返回 Promise）。
+     * 返回 void/undefined 视为 allow；钩子异常或超过 3 秒未返回一律按 allow 放行并记 warn
+     * （fail-open：审计类插件自身故障不能把整个代理卡死，但每次放行必须留日志可查）。
      */
     beforeTool?: BeforeToolHook
     /**
-     * 工具执行成功后调用，可改写内容/错误标记/元数据（脱敏、审计补充、结果归一化）。
-     * 抛异常按“不改写”处理并记日志，保证工具结果不会因插件故障丢失。
+     * 工具执行成功后调用，可改写内容/错误标记/元数据（脱敏、审计补充、结果归一化），支持 async。
+     * 抛异常或超过 3 秒未返回按“不改写”处理并记 warn，保证工具结果不会因插件故障丢失。
      */
     afterTool?: AfterToolHook
   }
@@ -131,6 +133,27 @@ function readManifest(dir: string): Manifest {
 function safeId(raw: string): string {
   const id = raw.trim().replace(ID_SAFE, '-').replace(/^[.-]+/, '').slice(0, 48)
   return id || `plugin-${Date.now().toString(36)}`
+}
+
+/** 单个钩子的最长等待：插件卡死也不能拖住工具执行 */
+const HOOK_TIMEOUT_MS = 3000
+
+/**
+ * 带超时地调用一个钩子。超时按失败抛出（由调用方 fail-open 放行并记日志）；
+ * 超时获胜后钩子自己才完成/失败的结果会被吞掉，避免 unhandled rejection。
+ */
+async function callHook<T>(run: () => MaybePromise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const work = Promise.resolve().then(run)
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`钩子超时（>${HOOK_TIMEOUT_MS}ms）`)), HOOK_TIMEOUT_MS)
+  })
+  work.catch(() => {})
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /**
@@ -185,7 +208,7 @@ class PluginHost {
   private toolCache: AgentTool[] = []
   private instructionText = ''
   private loaded = false
-  /** 已启用插件的工具钩子（fail-open：钩子异常不阻断工具执行） */
+  /** 已启用插件的工具钩子（fail-open：钩子异常/超时不阻断工具执行，但记 warn 日志） */
   private hookCache: PluginHook[] = []
 
   private pluginRoot(): string {
@@ -285,24 +308,48 @@ class PluginHost {
 
   /**
    * 工具执行前的钩子链：任一插件 deny 即拦截，modify 逐层改写参数（后一个插件看到的是改后的）。
-   * 钩子抛异常按 allow 处理并记日志（fail-open）。
+   * 支持 async 钩子（单个最多等 HOOK_TIMEOUT_MS）；超时、异常、非法返回值一律 fail-open 放行——
+   * 钩子是增强能力，插件自身的故障不能把整个代理卡死，但每次放行都记 warn 日志留痕。
    */
-  runBeforeTool(tool: string, input: Record<string, unknown>): { input: Record<string, unknown>; denied?: string } {
+  async runBeforeTool(
+    tool: string,
+    input: Record<string, unknown>
+  ): Promise<{ input: Record<string, unknown>; denied?: string }> {
     let current = input
     for (const { pluginId, beforeTool } of this.hookCache) {
       if (!beforeTool) continue
+      let verdict: unknown
       try {
-        const verdict = beforeTool({ tool, input: current })
-        if (!verdict) continue
-        if (verdict.action === 'deny') {
-          logger.info('plugin.hook_deny', { pluginId, tool, reason: verdict.reason })
-          return { input: current, denied: verdict.reason }
-        }
-        if (verdict.action === 'modify' && verdict.input && typeof verdict.input === 'object') {
-          current = verdict.input
-        }
+        // 传浅拷贝：钩子超时后仍在后台跑时，"就地改参" 也只改这份拷贝，
+        // 不会与正在执行真实 input 的工具并发读写；改写必须通过 modify 返回新对象。
+        verdict = await callHook(() => beforeTool({ tool, input: { ...current } }))
       } catch (err) {
-        logger.warn('plugin.hook_failed', { pluginId, tool, message: (err as Error).message })
+        // fail-open：超时/异常放行，但必须有日志可查
+        logger.warn('plugin.hook_failed', { pluginId, tool, hook: 'beforeTool', message: (err as Error).message })
+        continue
+      }
+      // void/undefined 是明确的“不干预”；其余返回值必须是带合法 action 字段的对象
+      if (verdict === undefined || verdict === null) continue
+      if (typeof verdict !== 'object') {
+        logger.warn('plugin.hook_invalid_verdict', { pluginId, tool, hook: 'beforeTool' })
+        continue
+      }
+      const v = verdict as BeforeToolVerdict
+      if (v.action === 'deny') {
+        const reason = typeof v.reason === 'string' && v.reason ? v.reason : '（插件未说明原因）'
+        logger.info('plugin.hook_deny', { pluginId, tool, reason })
+        return { input: current, denied: reason }
+      }
+      if (v.action === 'modify' && v.input && typeof v.input === 'object') {
+        // 再拷一层：钩子可能把这同一个对象留到超时后继续改，冻结进 current 的必须是快照
+        current = { ...v.input }
+      } else if (v.action !== 'allow') {
+        logger.warn('plugin.hook_invalid_verdict', {
+          pluginId,
+          tool,
+          hook: 'beforeTool',
+          action: String(v.action)
+        })
       }
     }
     return { input: current }
@@ -310,23 +357,33 @@ class PluginHost {
 
   /**
    * 工具执行后的钩子链：每个插件基于上一个插件改写后的结果继续处理。
-   * 只接受明确的 content/isError/meta 覆盖；异常按“不改写”处理（fail-open）。
+   * 只接受明确的 content/isError/meta 覆盖；超时、异常、非法返回值一律按“不改写”处理并记 warn
+   * （fail-open），保证工具结果不会因插件故障丢失。
    */
-  runAfterTool(tool: string, input: Record<string, unknown>, result: ToolResult): ToolResult {
+  async runAfterTool(tool: string, input: Record<string, unknown>, result: ToolResult): Promise<ToolResult> {
     let current = result
     for (const { pluginId, afterTool } of this.hookCache) {
       if (!afterTool) continue
+      let patch: unknown
       try {
-        const patch = afterTool({ tool, input, result: current })
-        if (!patch) continue
-        current = {
-          ...current,
-          content: typeof patch.content === 'string' ? patch.content : current.content,
-          isError: typeof patch.isError === 'boolean' ? patch.isError : current.isError,
-          meta: patch.meta ?? current.meta
-        }
+        // result 传浅拷贝：超时后仍在跑的钩子就地改写的只是拷贝，不会污染真实结果；
+        // 需要改写时由钩子返回新对象，按下方字段白名单合并。
+        patch = await callHook(() => afterTool({ tool, input, result: { ...current } }))
       } catch (err) {
         logger.warn('plugin.after_tool_failed', { pluginId, tool, message: (err as Error).message })
+        continue
+      }
+      if (patch === undefined || patch === null) continue
+      if (typeof patch !== 'object') {
+        logger.warn('plugin.hook_invalid_patch', { pluginId, tool })
+        continue
+      }
+      const p = patch as AfterToolPatch
+      current = {
+        ...current,
+        content: typeof p.content === 'string' ? p.content : current.content,
+        isError: typeof p.isError === 'boolean' ? p.isError : current.isError,
+        meta: p.meta ?? current.meta
       }
     }
     return current
@@ -355,7 +412,8 @@ class PluginHost {
 
     for (const id of dirs) {
       const entry = reg.plugins[id]
-      const enabled = entry ? entry.enabled : true
+      // 无注册项的目录默认停用：手动拷进插件目录不等于同意执行它的代码，需在设置页显式启用
+      const enabled = entry ? entry.enabled : false
       const loaded = this.loadOne(id, join(root, id), enabled)
       infos.push(loaded.info)
       tools.push(...loaded.tools)
@@ -394,14 +452,14 @@ class PluginHost {
     const src = resolve(sourcePath)
     if (!existsSync(src)) throw new Error('路径不存在')
 
-    // 已经在插件目录里：不复制，直接启用它
+    // 已经在插件目录里：不复制，登记后默认停用（显式启用才会执行其代码）
     if (src.startsWith(root + sep)) {
       const id = basename(src)
       const reg = readRegistry()
-      reg.plugins[id] = { enabled: true, installedAt: reg.plugins[id]?.installedAt ?? Date.now() }
+      reg.plugins[id] = { enabled: false, installedAt: reg.plugins[id]?.installedAt ?? Date.now() }
       writeRegistry(reg)
       this.reload()
-      return this.cache.find((p) => p.id === id) ?? { id, name: id, version: '0.0.0', description: '', enabled: true, tools: [], dir: src }
+      return this.cache.find((p) => p.id === id) ?? { id, name: id, version: '0.0.0', description: '', enabled: false, tools: [], dir: src }
     }
 
     const stat = statSync(src)
@@ -429,7 +487,8 @@ class PluginHost {
     }
 
     const reg = readRegistry()
-    reg.plugins[id] = { enabled: true, installedAt: Date.now() }
+    // 安装 ≠ 启用：默认停用，用户在设置页显式启用后才会在主进程 require 执行插件代码
+    reg.plugins[id] = { enabled: false, installedAt: Date.now() }
     writeRegistry(reg)
     logger.info('plugin.installed', { id, from: src })
     this.reload()
@@ -439,7 +498,7 @@ class PluginHost {
       name: id,
       version: '0.0.0',
       description: '',
-      enabled: true,
+      enabled: false,
       tools: [],
       dir: dest
     }

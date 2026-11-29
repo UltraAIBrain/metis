@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { extname, join, relative, resolve } from 'node:path'
 import type { AgentTool, ToolContext, ToolResult } from './types'
 import { asString, ToolError } from './util'
@@ -48,6 +48,8 @@ interface RepoIndex {
 }
 
 const indexCache = new Map<string, RepoIndex>()
+/** 按 cwd 复用正在构建的 Promise：并行子代理同时查询时只扫一遍仓库（旧同步实现天然串行） */
+const indexInflight = new Map<string, Promise<RepoIndex>>()
 
 function shouldSkip(name: string): boolean {
   return SKIP_DIRS.has(name) || name.startsWith('.') || name.endsWith('.d.ts')
@@ -81,22 +83,34 @@ const SYMBOL_RES: { kind: SymbolNode['kind']; re: RegExp }[] = [
 /** 索引有效期：agent 自己刚改过文件时，30 秒后自动重建，不必手动 rebuild */
 const INDEX_TTL_MS = 30_000
 
-function buildIndex(cwd: string): RepoIndex {
+/** 中止时抛可读错误：executor 会把 ToolError 转成 `Error: …` 结果，模型可据此决定是否重试 */
+function abortError(): ToolError {
+  return new ToolError('已中止：仓库索引构建被取消，可重新调用 repomind')
+}
+
+/**
+ * 构建索引。用 fs/promises 异步实现：同步 readdir/stat/readFile 在大仓库上会让
+ * Electron 主进程阻塞数秒（窗口卡死）；逐个 await 让每次 IO 之间让出事件循环。
+ * 每轮循环检查中止信号：Esc 后不必再扫完整个仓库拖住 run 收尾。
+ */
+async function buildIndex(cwd: string, signal?: AbortSignal): Promise<RepoIndex> {
   const files: FileNode[] = []
   const fileSet = new Set<string>()
 
-  const walk = (dir: string): void => {
+  const walk = async (dir: string): Promise<void> => {
     if (files.length >= MAX_FILES) return
+    if (signal?.aborted) throw abortError()
     let entries
     try {
-      entries = readdirSync(dir, { withFileTypes: true })
+      entries = await readdir(dir, { withFileTypes: true })
     } catch {
       return
     }
     for (const e of entries) {
       if (files.length >= MAX_FILES) return
+      if (signal?.aborted) throw abortError()
       if (e.isDirectory()) {
-        if (!shouldSkip(e.name)) walk(join(dir, e.name))
+        if (!shouldSkip(e.name)) await walk(join(dir, e.name))
         continue
       }
       const ext = extname(e.name).toLowerCase()
@@ -105,7 +119,7 @@ function buildIndex(cwd: string): RepoIndex {
       const rel = relative(cwd, full).replace(/\\/g, '/')
       let st
       try {
-        st = statSync(full)
+        st = await stat(full)
       } catch {
         continue
       }
@@ -114,15 +128,16 @@ function buildIndex(cwd: string): RepoIndex {
       fileSet.add(rel)
     }
   }
-  walk(cwd)
+  await walk(cwd)
 
   const deps = new Map<string, Set<string>>()
   const symbols: SymbolNode[] = []
 
   for (const f of files) {
+    if (signal?.aborted) throw abortError()
     let text: string
     try {
-      text = readFileSync(join(cwd, f.path), 'utf8')
+      text = await readFile(join(cwd, f.path), 'utf8')
     } catch {
       continue
     }
@@ -169,13 +184,26 @@ function buildIndex(cwd: string): RepoIndex {
   return { cwd, builtAt: Date.now(), files, deps, symbols }
 }
 
-function getIndex(cwd: string, force: boolean): RepoIndex {
+async function getIndex(cwd: string, force: boolean, signal?: AbortSignal): Promise<RepoIndex> {
   const key = resolve(cwd)
   const cached = indexCache.get(key)
   if (cached && !force && Date.now() - cached.builtAt < INDEX_TTL_MS) return cached
-  const idx = buildIndex(key)
-  indexCache.set(key, idx)
-  return idx
+  // 已有构建在跑就复用它的 Promise，避免并行子代理各建一份索引。
+  // 构建沿用首个调用者的 signal：它中止时同批等待者一起失败，下次调用会重建。
+  const inflight = indexInflight.get(key)
+  if (inflight) return inflight
+  const pending = (async () => {
+    try {
+      const idx = await buildIndex(key, signal)
+      indexCache.set(key, idx)
+      return idx
+    } finally {
+      // 成功与失败（含中止）都要清理，否则失败后会永远拿到同一个 rejected Promise，无法重试
+      indexInflight.delete(key)
+    }
+  })()
+  indexInflight.set(key, pending)
+  return pending
 }
 
 function fmtBytes(n: number): string {
@@ -231,12 +259,12 @@ export const repomindTool: AgentTool = {
     const target = asString(input, 'target', { fallback: '' }).trim()
 
     if (action === 'rebuild') {
-      getIndex(ctx.workspace, true)
-      const idx = getIndex(ctx.workspace, false)
+      await getIndex(ctx.workspace, true, ctx.signal)
+      const idx = await getIndex(ctx.workspace, false, ctx.signal)
       return { content: `已重建索引：${idx.files.length} 个文件，${idx.symbols.length} 个符号。`, isError: false }
     }
 
-    const idx = getIndex(ctx.workspace, false)
+    const idx = await getIndex(ctx.workspace, false, ctx.signal)
 
     if (action === 'stats') {
       const top = [...idx.files].sort((a, b) => b.lines - a.lines).slice(0, 8)
