@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef } from 'react'
 import type { SessionView } from '@shared/types'
 import { useSlice, type LiveState } from '../store'
 import { MessageItem } from './MessageItem'
@@ -109,6 +109,14 @@ export const MessageList = memo(function MessageList({
     el.addEventListener('scroll', onScroll, { passive: true })
     return () => el.removeEventListener('scroll', onScroll)
   }, [])
+
+  // 切换会话时重置贴底状态：新会话必须落在最底部，而不是继承上一个会话的滚动位置。
+  // 用 useLayoutEffect：在 paint 之前改 scrollTop，否则切到长会话会先按旧会话的滚动位置闪一帧
+  useLayoutEffect(() => {
+    stick.current = true
+    const el = ref.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [session?.id])
 
   useEffect(() => {
     const el = ref.current

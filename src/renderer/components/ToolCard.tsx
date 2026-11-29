@@ -47,7 +47,7 @@ function basename(p: unknown): string {
 
 function summarize(m: ToolMessage): string {
   const input = m.input ?? {}
-  const path = typeof input.path === 'string' ? input.path : basename(input.path)
+  const path = typeof input.path === 'string' ? basename(input.path) : ''
 
   if (m.meta?.kind === 'bash') {
     const cmd = typeof input.command === 'string' ? input.command : ''

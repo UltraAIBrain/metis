@@ -1,6 +1,6 @@
 import { memo, useState } from 'react'
 import { formatTokens } from '@shared/model-catalog'
-import { contextWindowOf, sessionModelOf, sessionProfileOf, store, useSlice } from '../store'
+import { contextWindowOf, isDraftId, sessionModelOf, sessionProfileOf, store, useSlice } from '../store'
 
 function totalTokens(messages: { role: string; usage?: { input: number; output: number } }[]): {
   input: number
@@ -107,7 +107,7 @@ export const StatusBar = memo(function StatusBar(): JSX.Element {
   const label = running ? (queued ? `运行中 · 排队 ${queued}` : '运行中') : '就绪'
 
   const compact = async (): Promise<void> => {
-    if (!session || session.id === 'draft' || compacting) return
+    if (!session || isDraftId(session.id) || compacting) return
     setCompacting(true)
     try {
       await store.compactSession(session.id)
@@ -127,7 +127,7 @@ export const StatusBar = memo(function StatusBar(): JSX.Element {
         {session?.cwd || (session ? '项目目录将在首次运行时自动创建' : '没有打开的项目')}
       </span>
       <span className="status-spacer" />
-      {usage && session && session.id !== 'draft' && (
+      {usage && session && !isDraftId(session.id) && (
         <>
           <span
             className={`status-ctx ${usage.used >= 90 ? 'hot' : usage.used >= 75 ? 'warn' : ''}`}

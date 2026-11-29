@@ -415,7 +415,9 @@ function parseStreaming(text: string): Block[] {
   const cut = text.lastIndexOf('\n\n')
   if (cut < 0) return parseBlocks(text)
   const prefix = text.slice(0, cut)
-  const fences = prefix.match(/^\s{0,3}```/gm)?.length ?? 0
+  // 围栏计数与 FENCE 保持一致：~~~ 与任意缩进都算，否则 ~~~ 围栏的奇偶校验失真。
+  // 逐行 test（FENCE 无 g 标志，无 lastIndex 问题），和 parseBlocks 的按行判定口径相同。
+  const fences = prefix.split('\n').filter((line) => FENCE.test(line)).length
   if (fences % 2 !== 0) return parseBlocks(text)
   let head = stableCache.get(prefix)
   if (!head) {

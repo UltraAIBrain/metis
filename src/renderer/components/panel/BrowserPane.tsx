@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import type { WebviewTag } from 'electron'
 
 /**
  * 面板内嵌浏览器：`<webview>`（guest 页面独立进程、仍受沙箱隔离）。
@@ -31,8 +32,7 @@ interface Props {
 }
 
 export const BrowserPane = memo(function BrowserPane({ initialUrl, onOpenTab, onNavigate }: Props): JSX.Element {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const ref = useRef<any>(null)
+  const ref = useRef<WebviewTag | null>(null)
   const [address, setAddress] = useState(() => (initialUrl?.trim() ? normalizeUrl(initialUrl) : HOME))
   /** 仅提交地址时更新 src，编辑地址栏不会让 guest 跟着导航。 */
   const [committedUrl, setCommittedUrl] = useState(address)

@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef, useState } from 'react'
+import type { WebviewTag } from 'electron'
 import type { DirEntry, SessionView } from '@shared/types'
 import { store } from '../../store'
 import { baseName } from '../../util'
@@ -62,7 +63,7 @@ export const FilesPane = memo(function FilesPane({
   const [preview, setPreview] = useState<{ loading: boolean; text: string | null; tooLarge: boolean } | null>(null)
   /** HTML 渲染预览：本地回环静态服务器地址（webview 加载，相对资源可解析） */
   const [htmlUrl, setHtmlUrl] = useState<string | null>(null)
-  const htmlRef = useRef<any>(null)
+  const htmlRef = useRef<WebviewTag | null>(null)
   const [diff, setDiff] = useState<{ text: string; loading: boolean }>({ text: '', loading: false })
   const reqRef = useRef(0)
   const diffRequest = useRef(0)
@@ -108,10 +109,11 @@ export const FilesPane = memo(function FilesPane({
     void loadDir(rel)
   }
 
-  /** 读取一层目录（已缓存则直接返回；定位产物时要按祖先逐层展开，所以返回 Promise） */
-  const loadDir = (rel: string): Promise<void> => {
+  /** 读取一层目录（已缓存则直接返回；定位产物时要按祖先逐层展开，所以返回 Promise）。
+      force = 跳过缓存强制重读：agent 刚写入的文件不在旧列表里 */
+  const loadDir = (rel: string, force = false): Promise<void> => {
     // 'error' 状态不缓存拦截：一次 IPC 失败不能让该目录永远无法重试
-    if (dirs[rel] && dirs[rel] !== 'error') return Promise.resolve()
+    if (!force && dirs[rel] && dirs[rel] !== 'error') return Promise.resolve()
     const request = reqRef.current
     setDirs((d) => ({ ...d, [rel]: 'loading' }))
     return store
@@ -199,8 +201,19 @@ export const FilesPane = memo(function FilesPane({
     const parts = rel.split('/').filter(Boolean)
     const ancestors = parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/'))
     if (ancestors.length) setExpanded((prev) => new Set([...prev, ...ancestors]))
-    for (const dir of ancestors) await loadDir(dir)
+    // 祖先目录可继续用缓存，但目标文件的父目录必须强制重读：
+    // 常驻挂载后新写的文件不在旧列表里，缓存命中会让树上既没有该行也没有高亮
+    for (const dir of ancestors.slice(0, -1)) await loadDir(dir)
+    await loadDir(ancestors.length ? ancestors[ancestors.length - 1] : '', true)
     await loadFile(rel, true)
+  }
+
+  /** 整树强制重读：清空目录缓存后依次重读根目录与当前展开的目录（新文件、已删文件都要刷新） */
+  const refreshTree = async (): Promise<void> => {
+    const keep = [...expanded]
+    setDirs({})
+    await loadDir('', true)
+    for (const dir of keep) if (dir) await loadDir(dir, true)
   }
 
   useEffect(() => {
@@ -267,20 +280,49 @@ export const FilesPane = memo(function FilesPane({
   }
 
   return (
-    <div className="panel-pane">
+    <div className={`panel-pane pane-files ${selected ? 'pane-has-file' : 'pane-solo'}`}>
       <div className="pane-tree">
         <div className="tree-root" title={session.cwd}>
-          {baseName(session.cwd) || session.cwd}
+          <span className="tree-root-name">{baseName(session.cwd) || session.cwd}</span>
+          {/* 常驻挂载后树不会自己长出新文件：给一个手动的整树重读入口 */}
+          <button className="tree-refresh" type="button" title="重新读取目录（显示新写入的文件）" onClick={() => void refreshTree()}>
+            ↻
+          </button>
         </div>
         {renderRows('', 0)}
       </div>
 
       {selected && (
         <div className="pane-file">
+          {/* 头部拆两行：文件名 + 操作按钮、页签。并排布局下预览列较窄，
+              单行放不下名称与全部按钮，窄面板回退为上下排列时同样适用 */}
           <div className="pane-file-head">
             <span className="panel-file-name" title={selected}>
               {selected}
             </span>
+            <div className="pane-file-actions">
+              {HTML_RE.test(selected) && view !== 'diff' && (
+                <button
+                  className="pane-btn"
+                  type="button"
+                  title="重新加载预览（文件改动后刷新）"
+                  onClick={() => {
+                    const wv = htmlRef.current
+                    if (wv && htmlUrl) wv.reload?.()
+                  }}
+                >
+                  ↻
+                </button>
+              )}
+              <button className="pane-btn" type="button" onClick={() => void store.openWorkspaceFile(sessionId, selected)}>
+                系统打开
+              </button>
+              <button className="pane-btn" type="button" onClick={() => void selectFile(selected)}>
+                收起
+              </button>
+            </div>
+          </div>
+          <div className="pane-file-tabs">
             <div className="pane-seg" role="tablist">
               <button
                 className={`pane-seg-btn ${view === 'preview' ? 'active' : ''}`}
@@ -306,25 +348,6 @@ export const FilesPane = memo(function FilesPane({
                 </button>
               )}
             </div>
-            {HTML_RE.test(selected) && view !== 'diff' && (
-              <button
-                className="pane-btn"
-                type="button"
-                title="重新加载预览（文件改动后刷新）"
-                onClick={() => {
-                  const wv = htmlRef.current
-                  if (wv && htmlUrl) wv.reload?.()
-                }}
-              >
-                ↻
-              </button>
-            )}
-            <button className="pane-btn" type="button" onClick={() => void store.openWorkspaceFile(sessionId, selected)}>
-              系统打开
-            </button>
-            <button className="pane-btn" type="button" onClick={() => void selectFile(selected)}>
-              收起
-            </button>
           </div>
           {view === 'diff' ? (
             <div className="panel-diff">

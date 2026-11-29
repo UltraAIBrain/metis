@@ -28,11 +28,12 @@ interface Props {
 const MAX_PENDING = 8
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 const MAX_TEXT_BYTES = 256 * 1024
-/** 所有会话草稿的附件字节预算；淘汰最旧的非当前草稿，避免 Uint8Array 长期堆积。 */
+/** 所有会话草稿的字节预算（附件字节 + 文本长度）；淘汰最旧的非当前草稿，避免长期堆积。 */
 const MAX_DRAFT_BYTES = 128 * 1024 * 1024
 
-function draftBytes(files: PickedFile[]): number {
-  return files.reduce((n, f) => n + f.bytes.byteLength, 0)
+/** 文本按 UTF-16 码元数近似计入预算：纯文本草稿超长同样参与淘汰 */
+function draftBytes(draft: { value: string; pending: PickedFile[] }): number {
+  return draft.value.length + draft.pending.reduce((n, f) => n + f.bytes.byteLength, 0)
 }
 
 /** 输入中的 @ 引用补全状态：start/end 是 @token 在文本里的区间 */
@@ -75,13 +76,17 @@ export const Composer = memo(function Composer({
     if (previousSession.current === sessionId) return
     const previous = previousSession.current
     const saved = [...drafts.current.values()]
-    const replacedBytes = draftBytes(drafts.current.get(previous)?.pending ?? [])
-    let totalBytes = draftBytes(pending) + saved.reduce((n, d) => n + draftBytes(d.pending), 0) - replacedBytes
+    // 被替换的旧草稿整条扣掉（含文本），再按新草稿（文本 + 附件）计入预算
+    const replaced = drafts.current.get(previous)
+    let totalBytes =
+      draftBytes({ value, pending }) +
+      saved.reduce((n, d) => n + draftBytes(d), 0) -
+      (replaced ? draftBytes(replaced) : 0)
     for (const [id, draft] of [...drafts.current.entries()]) {
       if (totalBytes <= MAX_DRAFT_BYTES) break
       if (id === previous || id === sessionId) continue
       drafts.current.delete(id)
-      totalBytes -= draftBytes(draft.pending)
+      totalBytes -= draftBytes(draft)
     }
     drafts.current.set(previous, { value, pending })
     previousSession.current = sessionId
@@ -215,8 +220,21 @@ export const Composer = memo(function Composer({
     }, 120)
   }
 
+  /** 光标是否仍停留在 atMenu 对应的 @token 区间内；点击 / 方向键移动光标后区间可能已失效 */
+  const caretInAtToken = (caret: number, end = caret): boolean => {
+    if (!atMenu) return false
+    // 有选区就不算在 @token 内：拖选 `@foo b` 后 Enter 会按旧区间把选区一起替换掉
+    if (caret !== end) return false
+    return caret >= atMenu.start && caret <= atMenu.end && /^@[\w./\\-]*$/.test(value.slice(atMenu.start, caret))
+  }
+
   const pickAt = (item: string): void => {
-    if (!atMenu) return
+    const el = ref.current
+    // 选中前再校验一次（含选区判断）：光标已移出 @token 区间或有选区就关闭菜单，避免在旧位置错插
+    if (!atMenu || !el || !caretInAtToken(el.selectionStart, el.selectionEnd)) {
+      setAtMenu(null)
+      return
+    }
     const insert = `@${item} `
     const next = value.slice(0, atMenu.start) + insert + value.slice(atMenu.end)
     setValue(next)
@@ -271,13 +289,9 @@ export const Composer = memo(function Composer({
       .then((extra) => onSend(targetSession, text, [...files, ...extra], mode))
       .then((outcome) => {
         if (!outcome) return
-        // React effect 可能晚于 IPC 返回；草稿自动落盘时即使 sessionRef 还是旧草稿，
-        // 也必须复位发送态，否则会永久卡在“发送中”。
-        const autoCreated =
-          isDraftId(targetSession) &&
-          store.isDraftSendSession(outcome.sessionId) &&
-          sessionRef.current === targetSession
-        if (sessionRef.current !== outcome.sessionId && !autoCreated) return
+        // store.send 的 finally 在 resolve 前已清空 draftSendSessionId，这里识别不到
+        // “草稿自动落盘后的自动切换”；那种切换由上方 sessionId effect 负责恢复草稿与发送态。
+        if (sessionRef.current !== outcome.sessionId) return
         if (outcome.ok) {
           drafts.current.delete(targetSession)
           drafts.current.delete(outcome.sessionId)
@@ -408,6 +422,11 @@ export const Composer = memo(function Composer({
           onChange={onValueChange}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
+          onSelect={() => {
+            // 点击 / 方向键移动光标后重新校验：光标不在 @token 区间内（或存在选区）就关闭菜单
+            const el = ref.current
+            if (atMenu && el && !caretInAtToken(el.selectionStart, el.selectionEnd)) setAtMenu(null)
+          }}
           onScroll={() => setAtMenu(null)}
           disabled={disabled}
           spellCheck={false}

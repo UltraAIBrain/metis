@@ -31,6 +31,12 @@ export interface SendOutcome {
   sessionId: string
 }
 
+/**
+ * 主进程「启用完全访问」原生确认框里点取消时的固定 message（与 main/ipc.ts 的
+ * APPROVAL_CANCEL_MESSAGE 保持一致）：跨进程只透传 message，用文案片段区分取消与失败。
+ */
+const APPROVAL_CANCEL_MESSAGE = '已取消启用完全访问模式'
+
 export interface LiveState {
   messageId: string
   text: string
@@ -118,6 +124,19 @@ export function isDraftId(id: string | null | undefined): boolean {
 
 export function isDraftSession(state: State): boolean {
   return isDraftId(state.session?.id)
+}
+
+/**
+ * 按内容从排队列表里摘掉一条消息（没匹配到返回 null，调用方保持原状）。
+ * 不用 slice(1) 盲出队：run_end 已不清队列，中止后再正常发一条消息会被误判成"队首出队"，
+ * 把主进程仍持有的 follow-up chip 摘掉。
+ */
+function dequeueByText(queue: string[] | undefined, text: string): string[] | null {
+  if (!queue?.length) return null
+  const wanted = text.trim()
+  const idx = queue.findIndex((item) => item.trim() === wanted)
+  if (idx < 0) return null
+  return [...queue.slice(0, idx), ...queue.slice(idx + 1)]
 }
 
 function draftSession(cwd = '', projectId?: string): SessionView {
@@ -594,6 +613,11 @@ class Store {
       const label = mode === 'manual' ? '手动审批' : mode === 'auto' ? '自动审批' : '完全访问'
       this.notify('info', `当前项目审批模式：${label}（对后续工具调用生效）。`)
     } catch (err) {
+      // 用户在原生确认框里点取消是正常结果，不该显示成「设置审批模式失败」
+      if (((err as Error)?.message ?? '').includes(APPROVAL_CANCEL_MESSAGE)) {
+        this.notify('info', '已取消切换审批模式')
+        return
+      }
       this.notify('error', `设置审批模式失败：${cleanIpcError(err)}`)
     }
   }
@@ -721,7 +745,12 @@ class Store {
       this.notify('warn', '会话已切换，消息保留在原会话草稿中，请切回后重试。')
       return { ok: false, sessionId }
     }
-    if (!session || this.sendingIds.has(session.id)) return null
+    if (!session) return null
+    if (this.sendingIds.has(session.id)) {
+      // 静默丢弃会让用户以为消息已发出，至少提示一次
+      this.notify('warn', '上一条消息仍在发送中，请稍候再试')
+      return null
+    }
 
     const locks = new Set<string>([session.id])
     const navigation = this.navigationSeq
@@ -844,7 +873,8 @@ class Store {
       const list = await window.metis.installPlugin(mode)
       if (!list) return // 用户取消
       this.set({ plugins: list })
-      this.notify('info', '插件已安装')
+      // 安装只落盘：主进程不会加载未启用的插件，提示必须引导到列表里启用
+      this.notify('info', '插件已安装并停用，请在设置 → 插件列表中启用。')
     } catch (err) {
       this.notify('error', `安装插件失败：${(err as Error).message}`)
     }
@@ -1135,10 +1165,14 @@ class Store {
     switch (e.type) {
       case 'message_added': {
         this.appendMessage(e.sessionId, e.message)
-        // 队列里的消息被注入成正式消息后，排队标签要同步出队
+        // 排队消息被注入成正式消息后出队：按文本匹配，而不是"任意 user 消息就 slice(1)"。
+        // 主进程每次真正取用排队项都会先 follow_up_started（runner.ts）再紧跟着
+        // message_added 同文本消息（steer 注入同理），所以这里按内容出队既精确又能让
+        // 重复文本逐条对齐；同时 follow_up_started 不单独出队，避免同文本被减两次。
+        // 匹配不上（如空文本 + 附件、placeholder 文本）就保留 chip，直到 takeQueue。
         if (e.message.role === 'user') {
-          const q = s.queue[e.sessionId]
-          if (q?.length) this.set({ queue: { ...s.queue, [e.sessionId]: q.slice(1) } })
+          const next = dequeueByText(s.queue[e.sessionId], e.message.text)
+          if (next) this.set({ queue: { ...s.queue, [e.sessionId]: next } })
         }
         this.refreshSessions()
         break
@@ -1299,10 +1333,11 @@ class Store {
       case 'run_end': {
         const nextLive = { ...s.live }
         delete nextLive[e.sessionId]
+        // 不清空 queue：主进程仍保留 follow-up（可经 chat:take-queue 取回），
+        // 渲染层清掉 chip 会和主进程状态漂移；出队由 message_added 驱动，取回走 takeQueue。
         this.set({
           live: nextLive,
           runningIds: s.runningIds.filter((id) => id !== e.sessionId),
-          queue: { ...s.queue, [e.sessionId]: [] },
           askQueue: s.askQueue.filter((ask) => ask.sessionId !== e.sessionId),
           elicitQueue: s.elicitQueue.filter((item) => item.sessionId !== e.sessionId)
         })

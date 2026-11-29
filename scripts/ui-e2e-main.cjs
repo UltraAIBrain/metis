@@ -804,6 +804,27 @@ async function run() {
   })()`)
   await wait(() => has('.file-preview', 'hello from ui e2e'), '切回预览视图')
   check(true, '切回预览视图')
+  // 布局：目录树与预览左右并排（同一行、树右侧紧贴预览左侧，预览有可用宽度）
+  const paneGeo = await ev(`(() => {
+    const tree = document.querySelector('.pane-tree')
+    const file = document.querySelector('.pane-file')
+    if (!tree || !file) return null
+    const t = tree.getBoundingClientRect()
+    const f = file.getBoundingClientRect()
+    return {
+      treeRight: Math.round(t.right),
+      treeWidth: Math.round(t.width),
+      fileLeft: Math.round(f.left),
+      fileWidth: Math.round(f.width),
+      treeTop: Math.round(t.top),
+      fileTop: Math.round(f.top)
+    }
+  })()`)
+  check(
+    Boolean(paneGeo) && paneGeo.treeTop === paneGeo.fileTop && Math.abs(paneGeo.treeRight - paneGeo.fileLeft) <= 1 && paneGeo.fileWidth > 40,
+    '目录树与预览左右并排',
+    JSON.stringify(paneGeo)
+  )
   await openPane('打开终端')
   await wait(
     async () => {
@@ -1119,6 +1140,22 @@ async function run() {
     return true
   })()`)
   await wait(() => has('.plugin-item .plugin-name', 'ui-plugin'), 'UI 重载后插件出现在列表')
+  // 新行为：发现的插件默认停用（安装 ≠ 启用），工具要显式启用后才注册
+  check(await has('.plugin-item.off', 'ui-plugin'), '新插件默认停用')
+  await ev(`(() => {
+    const item = [...document.querySelectorAll('.plugin-item')].find((el) => el.textContent.includes('ui-plugin'))
+    const sw = item && item.querySelector('.switch')
+    if (!sw) throw new Error('missing plugin switch')
+    sw.click()
+    return true
+  })()`)
+  await wait(
+    async () => (await ev(`(() => {
+      const item = [...document.querySelectorAll('.plugin-item')].find((el) => el.textContent.includes('ui-plugin'))
+      return Boolean(item && item.querySelector('.switch.on'))
+    })()`)) === true,
+    '插件启用开关打开'
+  )
   check(await has('.plugin-item', 'ui_fetch'), '插件工具名显示在列表')
   await closeSettings('插件')
 

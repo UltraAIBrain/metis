@@ -23,12 +23,15 @@ export function SchedulesTab(): JSX.Element {
   const [sessionId, setSessionId] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  /** 两步删除：待确认删除的任务 id（对齐 SkillsTab） */
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
   const reload = async (): Promise<void> => {
     try {
       setTasks(await window.metis.listSchedules())
-    } catch {
-      setTasks([])
+    } catch (err) {
+      // 加载失败要展示出来，而不是静默当成"没有任务"
+      setError((err as Error).message)
     }
   }
 
@@ -71,6 +74,8 @@ export function SchedulesTab(): JSX.Element {
       await reload()
     } catch (err) {
       setError((err as Error).message)
+    } finally {
+      setConfirmDelete(null)
     }
   }
 
@@ -99,9 +104,20 @@ export function SchedulesTab(): JSX.Element {
                 <button className="link-btn" type="button" onClick={() => void toggle(t)}>
                   {t.enabled ? '停用' : '启用'}
                 </button>
-                <button className="link-btn danger" type="button" onClick={() => void remove(t)}>
-                  删除
-                </button>
+                {confirmDelete === t.id ? (
+                  <>
+                    <button className="link-btn danger" type="button" onClick={() => void remove(t)}>
+                      确认删除
+                    </button>
+                    <button className="link-btn" type="button" onClick={() => setConfirmDelete(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button className="link-btn danger" type="button" onClick={() => setConfirmDelete(t.id)}>
+                    删除
+                  </button>
+                )}
               </div>
             ))}
           </div>

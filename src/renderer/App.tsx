@@ -20,6 +20,17 @@ import { SidePanel } from './components/SidePanel'
 import { AskDialog } from './components/AskDialog'
 import { McpElicitDialog } from './components/McpElicitDialog'
 
+/** 面板宽度上下限；聊天区保底宽度：窗口变窄时面板必须让位，
+    否则中列 minmax(0,1fr) 被压成 0、拖拽手柄落到视口外 */
+const PANEL_MIN_W = 220
+const PANEL_MAX_W = 900
+const CHAT_MIN_W = 380
+
+/** 面板在当前窗口下的可达上限（不低于下限） */
+function panelCap(sidebar: number): number {
+  return Math.max(PANEL_MIN_W, Math.min(PANEL_MAX_W, window.innerWidth - sidebar - CHAT_MIN_W))
+}
+
 function Splash({ text }: { text: string }): JSX.Element {
   return (
     <div className="splash">
@@ -48,15 +59,26 @@ export function App(): JSX.Element {
     const saved = Number(localStorage.getItem('metis.sidebarWidth'))
     return Number.isFinite(saved) && saved >= 180 && saved <= 480 ? saved : 264
   })
-  /** 面板宽度（220–640px）；null = 未拖过，用 CSS 默认（含媒体查询） */
+  /** 面板宽度（220–900px）；null = 未拖过，用 CSS 默认（420px，含媒体查询） */
   const [panelW, setPanelW] = useState<number | null>(() => {
     const saved = Number(localStorage.getItem('metis.panelWidth'))
-    return Number.isFinite(saved) && saved >= 220 && saved <= 640 ? saved : null
+    return Number.isFinite(saved) && saved >= PANEL_MIN_W && saved <= PANEL_MAX_W ? saved : null
   })
   const appRef = useRef<HTMLDivElement>(null)
   /** 拖拽中的实时宽度：apply 直接写 CSS 变量，但运行中会话的消息事件会触发重渲染——
       渲染若回读 state 会把分割线拉回旧位置（跳回再被鼠标拉走）。ref 始终是最新值。 */
   const dragLive = useRef<{ sidebar?: number; panel?: number }>({})
+  /** 拖拽进行中：窗口 resize 的自动收窄不能插进来，否则手柄会从鼠标下跳走 */
+  const dragging = useRef(false)
+  /** 拖拽回调被 useCallback 记忆，读不到最新 state，用 ref 同步侧栏/面板宽度 */
+  const sidebarWRef = useRef(sidebarW)
+  const panelWRef = useRef(panelW)
+  sidebarWRef.current = sidebarW
+  panelWRef.current = panelW
+  /** 面板此刻是否真的占着第三列：收起 / 完整视图时不占位，不必为聊天区让宽 */
+  const panelVisible = Boolean(session && panelOpen && !panelFull)
+  const panelVisibleRef = useRef(panelVisible)
+  panelVisibleRef.current = panelVisible
 
   /**
    * 拖拽分割线：拖动过程直接改 CSS 变量（零重渲染），松手才落状态与 localStorage。
@@ -65,11 +87,24 @@ export function App(): JSX.Element {
    * 窗口失焦（Alt+Tab、鼠标拖出窗外松手）按最后宽度提交，杜绝拖拽卡死。
    */
   const startDrag =
-    (opts: { cssVar: string; storageKey: string; min: number; max: number; fromLeft: boolean; fallback: number }) =>
+    (opts: {
+      cssVar: string
+      storageKey: string
+      min: number
+      max: number
+      fromLeft: boolean
+      fallback: number
+      /** 动态上限：窗口变窄/另一列变宽时要实时收敛，避免把聊天区压成 0 */
+      cap?: () => number
+    }) =>
     (e: React.MouseEvent): void => {
       e.preventDefault()
-      const { cssVar, storageKey, min, max, fromLeft, fallback } = opts
-      const clamp = (px: number): number => Math.min(max, Math.max(min, px))
+      const { cssVar, storageKey, min, max, fromLeft, fallback, cap } = opts
+      const limit = (): number => {
+        const dynamic = cap ? cap() : max
+        return Math.max(min, Math.min(max, Number.isFinite(dynamic) ? dynamic : max))
+      }
+      const clamp = (px: number): number => Math.min(limit(), Math.max(min, px))
       const startX = e.clientX
       /* 侧栏：起点宽 = 鼠标 x（分割线在窗口左缘起算）；面板：起点宽 = 当前面板实测宽。
          拖动中的宽度 = 起点宽 + (startX - 当前 x)，向左拖加宽、向右拖收窄 */
@@ -83,12 +118,14 @@ export function App(): JSX.Element {
         appRef.current?.style.setProperty(cssVar, `${px}px`)
       }
 
+      dragging.current = true
       const shield = document.createElement('div')
       shield.className = 'pane-drag-shield'
       document.body.appendChild(shield)
       document.body.classList.add('pane-resizing')
 
       const finish = (raw: number): void => {
+        dragging.current = false
         shield.remove()
         document.body.classList.remove('pane-resizing')
         window.removeEventListener('mousemove', onMove)
@@ -114,9 +151,45 @@ export function App(): JSX.Element {
     []
   )
   const startPanelDrag = useCallback(
-    startDrag({ cssVar: '--panel-w', storageKey: 'metis.panelWidth', min: 220, max: 640, fromLeft: false, fallback: 276 }),
+    startDrag({
+      cssVar: '--panel-w',
+      storageKey: 'metis.panelWidth',
+      min: PANEL_MIN_W,
+      max: PANEL_MAX_W,
+      fromLeft: false,
+      fallback: 420,
+      // 上限跟着窗口走：保证聊天区至少 CHAT_MIN_W 宽、面板手柄始终留在视口内
+      cap: () => panelCap(sidebarWRef.current)
+    }),
     []
   )
+
+  /** 窗口变窄：已保存 / 正在使用的面板宽超出可达上限时同步收窄（CSS 变量 + state），拖拽中跳过 */
+  useEffect(() => {
+    const onResize = (): void => {
+      if (dragging.current || !panelVisibleRef.current) return
+      const current =
+        dragLive.current.panel ??
+        panelWRef.current ??
+        // 未拖过时按 CSS 默认值实测（420 / 媒体查询 360、320）是否已超过上限
+        document.querySelector('.side-panel')?.getBoundingClientRect().width ??
+        null
+      if (current == null) return
+      const measured = Math.floor(current)
+      const next = Math.max(PANEL_MIN_W, Math.min(measured, panelCap(sidebarWRef.current)))
+      // 没超上限（含实测的亚像素取整）就不动，避免每次 resize 都写一遍 localStorage
+      if (next >= measured) return
+      // 先写 ref：渲染优先读实时值，只改 state 会被旧的 ref 覆盖回去
+      dragLive.current.panel = next
+      appRef.current?.style.setProperty('--panel-w', `${next}px`)
+      localStorage.setItem('metis.panelWidth', String(next))
+      setPanelW(next)
+    }
+    window.addEventListener('resize', onResize)
+    // 面板每次打开也收敛一次：收起期间窗口可能已经变窄
+    onResize()
+    return () => window.removeEventListener('resize', onResize)
+  }, [panelVisible])
 
   useEffect(() => {
     void store.init()

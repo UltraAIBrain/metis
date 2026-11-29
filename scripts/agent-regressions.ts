@@ -81,7 +81,7 @@ export async function runAgentRegressions(): Promise<void> {
   }
   pluginHost.tools = () => [pluginProbe]
   pluginHost.instructions = () => ''
-  pluginHost.runBeforeTool = (name, input) => {
+  pluginHost.runBeforeTool = async (name, input) => {
     hookCalls.push(name)
     return { input }
   }

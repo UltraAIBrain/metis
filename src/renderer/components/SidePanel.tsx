@@ -196,10 +196,14 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
   /** 终端懒挂载：首次点开才创建（shell 进程），之后常驻保留状态；
    *  浏览器不需要这个开关——每个浏览器选项卡一个独立实例，随标签创建/关闭 */
   const [termMounted, setTermMounted] = useState(false)
+  /** 文件树懒挂载：首次打开才挂载（避免无谓的目录 IPC），之后常驻保留树状态（目录缓存/展开/选中） */
+  const [filesMounted, setFilesMounted] = useState(false)
   /** 浏览器式标签页：「＋」恒新建空白起始页，动作按钮把当前标签导航到对应功能 */
   const [tabs, setTabs] = useState<PanelTab[]>([{ id: 'tab-0', view: 'menu', createdAt: Date.now() }])
   const [activeId, setActiveId] = useState('tab-0')
   const tabSeq = useRef(1)
+  /** 开过终端视图的标签 id（独立于 view 字段）：终端标签被改走其他视图后再关闭，仍要能回收 shell */
+  const termTabsRef = useRef<Set<string>>(new Set())
   /** 标签列表弹层（⌄）：搜索 + 全部已开标签 */
   const [tabListOpen, setTabListOpen] = useState(false)
   const [tabFilter, setTabFilter] = useState('')
@@ -298,6 +302,7 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
     if (appliedPreview.current === previewTarget.nonce) return
     appliedPreview.current = previewTarget.nonce
     const target = { rel: previewTarget.rel, nonce: previewTarget.nonce }
+    setFilesMounted(true)
     const existing = tabs.find((t) => t.view === 'files')
     if (existing) {
       setTabs((prev) => prev.map((t) => (t.id === existing.id ? { ...t, target } : t)))
@@ -365,7 +370,12 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
    * 链接的 window.open 请求走 createBrowserTab 永远开**新**选项卡。
    */
   const openFeature = (key: View): void => {
-    if (key === 'terminal') setTermMounted(true)
+    if (key === 'terminal') {
+      setTermMounted(true)
+      // 终端归属按标签 id 记录：该标签日后被改走其他视图（如切会话重置为菜单），关闭时仍要回收 shell
+      termTabsRef.current.add(activeId)
+    }
+    if (key === 'files') setFilesMounted(true)
     if (key === 'browser') {
       const existing = tabs.find((t) => t.view === 'browser')
       if (existing) {
@@ -398,11 +408,15 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
     if (target?.view === 'changes' && !changes) void loadChanges()
   }
 
-  /** 终端实例只在"最后一个使用它的标签"关闭时才销毁；浏览器实例随标签关闭自动卸载 */
+  /** 终端实例只在"最后一个引用它的标签"关闭时才销毁；浏览器实例随标签关闭自动卸载。
+   *  引用按标签 id（termTabsRef）而非 view 判断：终端标签被改走其他视图（如切会话重置为菜单）后
+   *  view 不再是 terminal，仍按 view 判断会漏掉回收，导致 shell 进程滞留。 */
   const dropViews = (closed: PanelTab[], next: PanelTab[]): void => {
-    if (closed.some((t) => t.view === 'terminal') && !next.some((t) => t.view === 'terminal')) {
+    const ownsTerm = (t: PanelTab): boolean => termTabsRef.current.has(t.id)
+    if (closed.some(ownsTerm) && !next.some(ownsTerm)) {
       void store.killTerm(session.id)
       setTermMounted(false)
+      termTabsRef.current.clear()
     }
   }
 
@@ -742,8 +756,12 @@ export const SidePanel = memo(function SidePanel({ session, full, onToggleFull }
         </>
       )}
 
-      {view === 'files' && (
-        <FilesPane session={session} target={tabs.find((t) => t.id === activeId)?.target} />
+      {/* 文件树常驻挂载：切标签只做显隐（与终端同一套 pane-hidden 机制），目录缓存/展开/选中不丢。
+          target 取文件标签自身的记录（与 previewTarget 的定位来源一致），避免切标签时 undefined 抖动重放定位 */}
+      {filesMounted && (
+        <div className={view === 'files' ? 'pane-slot pane-slot-files' : 'pane-slot pane-slot-files pane-hidden'}>
+          <FilesPane session={session} target={tabs.find((t) => t.view === 'files')?.target} />
+        </div>
       )}
       {view === 'trace' && <TracePane sessionId={session.id} />}
 

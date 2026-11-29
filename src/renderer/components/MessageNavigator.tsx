@@ -24,6 +24,9 @@ function flatten(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+/** 导航轨高亮测量的节流间隔：流式期间 scroll / ResizeObserver 触发极频，逐帧测量太贵 */
+const NAV_THROTTLE_MS = 250
+
 function clip(text: string, max: number): string {
   const value = flatten(text)
   return value.length > max ? `${value.slice(0, Math.max(0, max - 1))}…` : value
@@ -79,20 +82,33 @@ export function MessageNavigator({ messages, scrollRef }: Props): JSX.Element | 
     }
 
     let frame = 0
+    let timer = 0
+    let last = 0
+    const measure = (): void => {
+      frame = 0
+      last = Date.now()
+      const threshold = root.getBoundingClientRect().top + Math.min(120, root.clientHeight * 0.28)
+      let current = items[0]?.id ?? null
+      for (const item of items) {
+        const anchor = root.querySelector<HTMLElement>(`[data-message-id="${item.id}"]`)
+        if (!anchor) continue
+        if (anchor.getBoundingClientRect().top <= threshold) current = item.id
+        else break
+      }
+      setActive(current)
+    }
+    // rAF 合帧 + 节流结合：窗口内只测一次，最后一次触发用定时器兜底，停住后的位置也不丢
     const update = (): void => {
-      if (frame) return
-      frame = requestAnimationFrame(() => {
-        frame = 0
-        const threshold = root.getBoundingClientRect().top + Math.min(120, root.clientHeight * 0.28)
-        let current = items[0]?.id ?? null
-        for (const item of items) {
-          const anchor = root.querySelector<HTMLElement>(`[data-message-id="${item.id}"]`)
-          if (!anchor) continue
-          if (anchor.getBoundingClientRect().top <= threshold) current = item.id
-          else break
-        }
-        setActive(current)
-      })
+      if (frame || timer) return
+      const wait = Math.max(0, NAV_THROTTLE_MS - (Date.now() - last))
+      if (wait === 0) {
+        frame = requestAnimationFrame(measure)
+      } else {
+        timer = window.setTimeout(() => {
+          timer = 0
+          frame = requestAnimationFrame(measure)
+        }, wait)
+      }
     }
 
     update()
@@ -103,6 +119,7 @@ export function MessageNavigator({ messages, scrollRef }: Props): JSX.Element | 
     if (inner) observer?.observe(inner)
     return () => {
       if (frame) cancelAnimationFrame(frame)
+      if (timer) clearTimeout(timer)
       root.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)
       observer?.disconnect()

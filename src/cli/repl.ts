@@ -173,6 +173,8 @@ let pasteLines: string[] | null = null
 /** 这一批粘贴里被 readline 当成回车的行合计占用的终端行数：结束时要从那里回到原提示符行。 */
 let pasteRows = 0
 let pasteTimer: NodeJS.Timeout | null = null
+/** 粘贴批次开始时的历史长度：撤回 readline 刚加的历史前先确认它确实变长了，避免误删同名旧记录。 */
+let pasteHistoryLength = -1
 /** `!cmd` 正在执行的命令：Ctrl+C 要能中止它，否则只能等它自己结束 */
 let bangAbort: AbortController | null = null
 /** 已决定退出：此后的 prompt 都跳过，免得"再见"后面再冒出一个 › */
@@ -240,14 +242,16 @@ function isRunning(): boolean {
 
 /* ---------------- 事件渲染 ---------------- */
 
-/** 输入回显占用的终端行数：按列宽折行估算；Ctrl+J 的换行各占一行（续行从第 0 列起，与 readline 自己重绘一致）。 */
+/** 输入回显占用的终端行数：按列宽折行估算；readline 对多行草稿的续行带「| 」两列前缀（见 restoreDraft），首行起于提示符之后；Ctrl+J 的换行各占一行。 */
 function inputLineRows(line: string, promptWidth = 2): number {
   const columns = Math.max(1, process.stdout.columns || 100)
-  const segments = terminalSafe(line).replace(/\r/g, '').replace(/\t/g, '  ').split('\n')
-  return segments.reduce(
-    (rows, seg, index) => rows + Math.max(1, Math.ceil((displayWidth(seg) + (index === 0 ? promptWidth : 0)) / columns)),
-    0
-  )
+  const segments = terminalSafe(line).replace(/\r/g, '').split('\n')
+  return segments.reduce((rows, seg, index) => {
+    // tab 按终端的 8 列制表位展开（不再是固定 2 列）；续行段从「| 」前缀之后起算列
+    let width = index === 0 ? promptWidth : 2
+    for (const ch of seg) width = ch === '\t' ? (Math.floor(width / 8) + 1) * 8 : width + displayWidth(ch)
+    return rows + Math.max(1, Math.ceil(width / columns))
+  }, 0)
 }
 
 /** readline 回车后会留在下一行；清掉上一块输入回显，避免用户消息出现两次。 */
@@ -428,18 +432,31 @@ function submitUserTask(
   if (!text.trim() && !attachments?.length) return
   if (runner.isRunning(sessionId)) {
     if (mode === 'followUp') {
-      enqueueTask(sessionId, text, attachments)
+      try {
+        enqueueTask(sessionId, text, attachments)
+      } catch (err) {
+        // enqueueFollowUp 对附件失效 / 超限直接抛错：排队失败不能让 line 监听器崩掉
+        write(`${c.red('加入待提交队列失败：' + (err as Error).message)}\n`)
+      }
       return
     }
     try {
       const result = runner.send(sessionId, text, attachments, 'steer')
       // 插话成功由 steering_queued 事件负责提示；declined / 异常才需要兜底
       if (result.type === 'steered') return
-      enqueueTask(sessionId, text, attachments, '未能插话，已改为待提交队列')
+      try {
+        enqueueTask(sessionId, text, attachments, '未能插话，已改为待提交队列')
+      } catch (err) {
+        write(`${c.red('加入待提交队列失败：' + (err as Error).message)}\n`)
+      }
       return
     } catch (err) {
       write(`${c.red('插话失败：' + (err as Error).message)}\n`)
-      enqueueTask(sessionId, text, attachments, '已改为待提交队列')
+      try {
+        enqueueTask(sessionId, text, attachments, '已改为待提交队列')
+      } catch (queueErr) {
+        write(`${c.red('加入待提交队列失败：' + (queueErr as Error).message)}\n`)
+      }
       return
     }
   }
@@ -729,12 +746,18 @@ function editorState(): { line: string; cursor: number; historyIndex: number; hi
   return rlRef as unknown as { line: string; cursor: number; historyIndex: number; history: string[] } | null
 }
 
-/** 一次 stdin 块里带换行、且还有别的字符（或不止一个换行）= 粘贴；单独的 \r / \x1b\r 是按键，不算。 */
+/**
+ * 只有纯换行（\r\n / \r / \n 单独一笔）= 回车按键；带内容又含换行（含单行 `abc\r\n`）= 粘贴。
+ * 单行粘贴若被当成回车，readline 会立刻 emit line 把消息发出去，用户以为还在编辑。
+ */
 function isPasteChunk(bytes: Buffer): boolean {
   if (bytes.length < 2) return false
   // 去掉转义序列时要用 s 标志：`.` 默认不匹配换行，否则 ESC+CR（Alt+Enter）会被当成粘贴。
   const text = bytes.toString('utf8').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/\x1b./gs, '')
-  return /[\r\n]/.test(text) && (text.replace(/[\r\n]/g, '').length > 0 || /[\r\n][\r\n]/.test(text))
+  // 纯换行才是「回车」：有的终端把一次回车发成 \r\n，单独一笔的一律不算粘贴。
+  if (/^(?:\r\n|\r|\n)$/.test(text)) return false
+  // 其余带换行的（含 `abc\r\n` 这种单行粘贴）都进草稿，等用户自己按回车提交
+  return /[\r\n]/.test(text)
 }
 
 /** 粘贴批次结束：把攒下的行和编辑器里剩下的最后一行拼成一条多行草稿，回到原提示符行重画。 */
@@ -773,7 +796,9 @@ function fileRefCompleter(line: string): [string[], string] {
   if (!match) return [[], line]
   const token = match[0].trimStart()
   const typed = match[2]
-  const base = typed.slice(0, typed.lastIndexOf('/') + 1)
+  // Windows 用户会输入反斜杠路径：base 切分同时认 / 与 \
+  const sepAt = Math.max(typed.lastIndexOf('/'), typed.lastIndexOf('\\'))
+  const base = typed.slice(0, sepAt + 1)
   const prefix = typed.slice(base.length)
   let entries: string[]
   try {
@@ -801,18 +826,23 @@ function fileRefCompleter(line: string): [string[], string] {
 
 /** 把 `@路径` 对应的文件暂存为附件；不存在 / 非普通文件 / 空文件 / 超限 / 不支持类型都返回 null。 */
 function stageFileRef(rawPath: string): Attachment | null {
-  const file = resolve(rawPath)
-  if (!existsSync(file)) return null
-  const info = statSync(file)
-  if (!info.isFile() || info.size === 0) return null
-  const name = basename(file)
-  const mime = pickMime(name)
   try {
-    if (info.size > attachmentLimit(name, mime)) return null
+    const file = resolve(rawPath)
+    if (!existsSync(file)) return null
+    const info = statSync(file)
+    if (!info.isFile() || info.size === 0) return null
+    const name = basename(file)
+    const mime = pickMime(name)
+    try {
+      if (info.size > attachmentLimit(name, mime)) return null
+    } catch {
+      return null
+    }
+    return stageAttachment(sessionId, name, mime, new Uint8Array(readFileSync(file)))
   } catch {
+    // statSync / readFileSync 可能因权限、文件在引用瞬间被删除等抛异常：@引用失败只算附件缺失，不能崩掉 CLI
     return null
   }
-  return stageAttachment(sessionId, name, mime, new Uint8Array(readFileSync(file)))
 }
 
 /** 展开消息里的 `@文件`：能作为附件的并入附件列表（同一路径只加一次，总数受 MAX_ATTACHMENTS 限制），原文保留给模型。 */
@@ -1091,9 +1121,6 @@ function readlineSymbol(name: string): symbol | undefined {
 
 /** readline 内部的 setLine：它会把含换行的缓冲标记成多行，续行加「| 」前缀，并按行维护光标位置。 */
 const RL_SET_LINE = readlineSymbol('Symbol(_setLine)')
-
-/** 这一次回车提交的缓冲是否处于 readline 的多行状态（决定 line 事件里的行序要不要反过来）。 */
-let submitInMultiline = false
 
 /** 兜底：拿不到 readline 内部方法时自己按 \r\n 重画（readline 会把续行接在上一行末尾）。 */
 function paintDraftLine(line: string): void {
@@ -1701,7 +1728,7 @@ function bindAskBridge(): void {
 const ASK_YES_WORDS = new Set(['y', 'yes', 'allow', 'ok', '好', '是', '允许', '同意', '执行', '继续'])
 const ASK_NO_WORDS = new Set(['n', 'no', 'deny', 'reject', 'cancel', '否', '不', '拒绝', '取消', '不执行', '停止'])
 
-/** 把用户输入映射到选项下标：编号 → 原文（忽略大小写）→ yes/no 别名（首/末项）→ -1 */
+/** 把用户输入映射到选项下标：编号 → 原文（忽略大小写）→ yes/no 别名 → -1（按自由文本处理） */
 function resolveAskOption(options: string[], text: string): number {
   const raw = text.trim()
   if (!raw) return -1
@@ -1711,12 +1738,11 @@ function resolveAskOption(options: string[], text: string): number {
   const exact = options.findIndex((option) => option.trim().toLowerCase() === lower)
   if (exact >= 0) return exact
   // yes / no 别名要先于子串匹配（否则 "y" 会先命中 "Deny"）：
-  // 优先选以该词开头的选项（如 "Allow once"），没有时按惯例取首项（允许）/ 末项（拒绝）
+  // 只认以该词开头的选项（如 "Allow once"）；选项顺序由模型任意排，不做首项=允许/末项=拒绝的猜测，
+  // 猜错会把拒绝当成允许；匹配不到就返回 -1，由调用方按自由文本原样交给模型。
   const yesAlias = ASK_YES_WORDS.has(lower)
   if (yesAlias || ASK_NO_WORDS.has(lower)) {
-    const labeled = options.findIndex((option) => option.trim().toLowerCase().startsWith(lower))
-    if (labeled >= 0) return labeled
-    return yesAlias ? 0 : options.length - 1
+    return options.findIndex((option) => option.trim().toLowerCase().startsWith(lower))
   }
   return options.findIndex((option) => option.toLowerCase().includes(lower))
 }
@@ -2028,10 +2054,21 @@ function setLoginKey(profileId: string, rawKey: string): boolean {
     return false
   }
   try {
+    // 覆盖前先看存档里原本是什么：桌面版写的是 enc: 密文，终端版这一写就会把它替换掉
+    const previousCipher = config.profileById(profile.id)?.apiKey ?? ''
     config.patch({ profiles: [{ id: profile.id, apiKey: key }] })
     scrubSecretFromHistory(key)
     write(`${c.green('已保存凭据')}：${profile.label}\n`)
-    write(c.dim('Key 已加密保存在本机档案；终端历史中的敏感输入已尝试清除。\n'))
+    // keyProtected 由 store 的 SecretBox 能力决定：终端版（fallbackSecretBox）恒为 false
+    const protectedByStore = config.profileById(profile.id)?.keyProtected === true
+    if (protectedByStore) {
+      write(c.dim('Key 已加密保存在本机档案（系统密钥链保护）；终端历史中的敏感输入已尝试清除。\n'))
+    } else {
+      write(
+        c.dim('Key 已保存到本机档案（终端版仅本地混淆，建议在桌面版重填以获得系统密钥链保护）；终端历史中的敏感输入已尝试清除。\n')
+      )
+      if (previousCipher.startsWith('enc:')) write(c.yellow('注意：原桌面密文已被替换，桌面版需要重新填写该档案的 Key。\n'))
+    }
     return true
   } catch (err) {
     write(`${c.red('保存 Key 失败：' + (err as Error).message)}\n`)
@@ -2304,7 +2341,7 @@ async function handleCommand(line: string): Promise<boolean> {
       return true
     }
     case 'new': {
-      if (isRunning()) write(`  ${c.yellow('注意：上一个任务仍在后台运行，Ctrl+C 可中止。')}\n`)
+      if (isRunning()) write(`  ${c.yellow('注意：上一个任务仍在后台运行，Esc 只中止当前会话，Ctrl+C 中止全部会话。')}\n`)
       // 与启动默认一致：不带目录就在当前 shell 目录开会话，不再懒建临时项目目录
       const dir = arg ? resolve(arg) : resolve(process.cwd())
       if (arg) {
@@ -2350,7 +2387,7 @@ async function handleCommand(line: string): Promise<boolean> {
         return true
       }
       if (target.id !== sessionId && runningIds.has(sessionId)) {
-        write(`  ${c.yellow('注意：原会话的任务仍在后台运行，事件不再显示；Ctrl+C 可中止。')}\n`)
+        write(`  ${c.yellow('注意：原会话的任务仍在后台运行，事件不再显示；Esc 只中止当前会话，Ctrl+C 中止全部会话。')}\n`)
       }
       sessionId = target.id
       config.setLastSession(target.id)
@@ -2559,6 +2596,11 @@ async function handleCommand(line: string): Promise<boolean> {
     case 'tools': {
       const { toolSpecs } = await import('../main/agent/tools')
       write(`可用工具：${toolSpecs().map((t) => t.name).join(', ')}\n`)
+      // 终端版没有插件开关入口：已安装但停用的插件在这里提示一句，避免用户以为插件没生效是 bug
+      const disabledPlugins = pluginHost.list().filter((p) => !p.enabled).length
+      if (disabledPlugins) {
+        write(`  ${c.dim(`有 ${disabledPlugins} 个插件已安装但停用（在桌面版设置 → 插件中启用）`)}\n`)
+      }
       return true
     }
     case 'prompts': {
@@ -3145,8 +3187,8 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
   write('\n')
   write(`  ${c.cyan('▌')} ${c.bold('metis')} ${c.dim(`终端版 v${pkg.version}`)}\n`)
   write(`  ${c.dim('常用操作')}  直接输入任务 · / 命令菜单 · /login 模型 · /sessions 会话\n`)
-  write(`  ${' '.repeat(10)}Ctrl+C 中断 · Ctrl+D 退出 · 运行中 Enter 插话 / Alt+Enter 排队\n`)
-  write(`  ${' '.repeat(10)}Ctrl+J 换行 · @文件 引用（Tab 补全）· Esc 关闭面板 / 中止运行\n`)
+  write(`  ${' '.repeat(10)}Ctrl+C 中止全部会话 · Ctrl+D 退出 · 运行中 Enter 插话 / Alt+Enter 排队\n`)
+  write(`  ${' '.repeat(10)}Ctrl+J 换行 · @文件 引用（Tab 补全）· Esc 关闭面板 / 中止当前会话\n`)
   if (templateCount) write(`  ${c.dim('模板')}      ${templateCount} 个 · /prompts 查看 · /reload 重载\n`)
   write(`  ${c.dim('模型')}      ${terminalSafe(view.model)} ${c.dim(`· 思考 ${view.thinking}`)}\n`)
   write(
@@ -3277,9 +3319,6 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     }
     if (name === 'return' || name === 'enter') {
       if (name === 'return') lastReturnAt = Date.now()
-      // readline 提交多行缓冲时保留行序、提交单行缓冲时反转行序（都用 \r 分隔），
-      // 差别来自缓冲里有没有换行；line 事件里看不到这个状态，先记下来。
-      submitInMultiline = Boolean(editorState()?.line.includes('\n'))
       // 普通 Enter = 运行中插话 / 空闲直接发送，统一交给 handleSubmittedLine。
       acceptSlashSelection()
       return
@@ -3321,6 +3360,7 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
       if (!pasteLines) {
         pasteLines = []
         pasteRows = 0
+        pasteHistoryLength = editorState()?.history.length ?? -1
       }
       if (pasteTimer) clearTimeout(pasteTimer)
       pasteTimer = setTimeout(finishPaste, 50)
@@ -3344,7 +3384,17 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
           if (!pendingAsk && !pendingElicit) replPrompt()
         } else if (runner.isRunning(sessionId)) {
           write(`  ${c.dim('已中止本轮（待提交队列已保留）')}\n`)
-          runner.abortAll()
+          // 只中止当前会话，后台会话不受误伤；Ctrl+C 的 abortAll 保持不变
+          runner.abort(sessionId)
+        } else if (runningIds.size > 0) {
+          // 当前会话空闲但后台还在跑：Esc 不能静默无反应，得告诉用户怎么停掉正在跑的任务
+          if (isTTY && promptVisible && rlRef) {
+            paintPanel(() => clearInputEcho(rlRef!.line, promptWidthForMode(promptMode || 'normal')))
+            // readline 记的行数已因上面的清行失效：归零后下一次 prompt 才会从新行重画（同 restoreDraft）
+            ;(rlRef as unknown as { prevRows?: number }).prevRows = 0
+          }
+          write(`  ${c.dim('当前会话没有运行中的任务；后台仍在运行：Ctrl+C 中止全部，或 /switch 切过去再按 Esc')}\n`)
+          replPrompt()
         }
       }, 30).unref?.()
       return
@@ -3365,13 +3415,10 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
   })
 
   const handleSubmittedLine = (rawLine: string): void => {
-    // readline 用 \r 分隔多行缓冲（写历史文件也是这套编码）：单行状态下是反转过的行序，
-    // 多行状态下行序是对的、只差把 \r 换回 \n。这里还原成用户实际输入的内容。
-    const multilineSubmit = submitInMultiline
-    submitInMultiline = false
-    const line = rawLine.includes('\r')
-      ? (multilineSubmit ? rawLine.split('\r').join('\n') : rawLine.split('\r').reverse().join('\n'))
-      : rawLine
+    // Node 24 实测：多行缓冲提交的 line 事件恒为正序、以 \r 分隔（如 abc\rdef）；反序只出现在
+    // 历史条目的存储里，而 ↑ 召回时 readline 已把缓冲还原成含 \n 的正序内容。
+    // 因此这里只需把 \r 换回 \n，无需任何反转分支。
+    const line = rawLine.includes('\r') ? rawLine.split('\r').join('\n') : rawLine
     // 运行中的排队输入没有回显；不能再按“输入行仍在终端上”的假设向上清行。
     const editorEchoHidden = runner.isRunning(sessionId) && !pendingAsk && !pendingElicit && !loginPendingKey && !loginPicker
     // 清掉已打印的提示符/输入行，让输出从行首开始（管道输出时是 no-op）
@@ -3402,7 +3449,8 @@ export async function run(args: string[] = process.argv.slice(2)): Promise<void>
     if (pasteLines) {
       // 粘贴拆出来的一行：只攒不提交，撤回 readline 刚加的历史；整批结束后由 finishPaste 合并回草稿。
       const editor = editorState()
-      if (editor && editor.history[0] === rawLine) editor.history.shift()
+      // 历史确实因本批变长才撤回，避免误删同名旧记录（与 Ctrl+J 分支同一守卫）
+      if (editor && editor.history.length > pasteHistoryLength && editor.history[0] === rawLine) editor.history.shift()
       pasteLines.push(line)
       // 首行带着提示符回显；后续行由 readline 顶格回显
       pasteRows += inputLineRows(line, pasteLines.length === 1 ? promptWidth : 0)

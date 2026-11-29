@@ -1274,6 +1274,9 @@ async function main(): Promise<void> {
   )
 
   pluginHost.reload()
+  // 新行为：未注册的插件目录默认停用（安装 ≠ 启用），显式启用后再验证
+  check('未注册插件目录默认停用', pluginHost.list().find((p) => p.id === 'echo-tool')?.enabled === false)
+  pluginHost.setEnabled('echo-tool', true)
   const listed = pluginHost.list()
   check('插件被识别', listed.some((p) => p.id === 'echo-tool' && p.tools.includes('echo_text')), JSON.stringify(listed.map((p) => p.id)))
   check('插件工具进入规格表', toolsSpecs().some((s) => s.name === 'echo_text'))
@@ -1341,8 +1344,11 @@ async function main(): Promise<void> {
     `module.exports = { tools: [{ name: 'gh_tool', description: 'x', parameters: { type: 'object' }, async run() { return { content: 'ok' } } }] }`
   )
   const installed = pluginHost.install(ghSrc)
-  check('从目录安装成功', installed.id === 'gh-plugin' && installed.tools.includes('gh_tool'), installed.id)
-  check('安装后进入工具表', toolsSpecs().some((s) => s.name === 'gh_tool'))
+  // 新行为：安装后默认停用，需要显式启用
+  check('安装后默认停用', installed.enabled === false)
+  pluginHost.setEnabled('gh-plugin', true)
+  check('从目录安装成功', installed.id === 'gh-plugin' && pluginHost.list().some((p) => p.id === 'gh-plugin' && p.tools.includes('gh_tool')), installed.id)
+  check('启用后进入工具表', toolsSpecs().some((s) => s.name === 'gh_tool'))
 
   const onlineZip = makeZip([
     { name: 'online-main/plugin.json', content: JSON.stringify({ name: 'online-plugin', version: '1.0.0', main: 'index.js' }) },
@@ -1362,8 +1368,10 @@ async function main(): Promise<void> {
   }
   try {
     const online = await pluginHost.installFromGitHub('https://github.com/acme/online')
-    check('GitHub 在线安装等待完整落盘', online.name === 'online-plugin' && online.tools.includes('online_tool'))
-    check('在线插件立即可执行', toolsSpecs().some((s) => s.name === 'online_tool'))
+    // 新行为：在线安装同样默认停用；落盘完整性以「安装产物存在 + 启用后工具进入规格表」验证
+    check('GitHub 在线安装等待完整落盘', online.name === 'online-plugin' && online.enabled === false)
+    pluginHost.setEnabled('online-plugin', true)
+    check('在线插件启用后进入工具表', toolsSpecs().some((s) => s.name === 'online_tool'))
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -1680,7 +1688,8 @@ async function main(): Promise<void> {
 
   seenEffort.length = 0
   await createProvider('openai', mock.url, 'smoke-key').stream(baseReq('glm-5.3-flash', 'max'))
-  check('推理模型会带上 reasoning_effort', seenEffort[0] === 'max', String(seenEffort[0]))
+  // thinking='max' 在 provider 层统一映射为 'high'（OpenAI reasoning_effort 无 max 档）
+  check('推理模型会带上 reasoning_effort', seenEffort[0] === 'high', String(seenEffort[0]))
 
   seenEffort.length = 0
   await createProvider('openai', mock.url, 'smoke-key').stream(baseReq('mock-thinking-reject', 'low'))
@@ -1736,8 +1745,8 @@ async function main(): Promise<void> {
     lastMsg ? (lastMsg.error ?? `blocks=${lastMsg.blocks.length}`) : '没有 assistant 消息'
   )
   check(
-    '两次请求：先 max 再 low',
-    seenEffort.slice(effortBefore).join(',') === 'max,low',
+    '两次请求：先 max(映射 high) 再 low',
+    seenEffort.slice(effortBefore).join(',') === 'high,low',
     seenEffort.slice(effortBefore).join(',')
   )
 
@@ -1746,7 +1755,7 @@ async function main(): Promise<void> {
   sessions.setThinking(thinkSession.id, 'max')
   seenEffort.length = 0
   await runOnce(thinkSession.id, '跑一下')
-  check('会话级思考强度进入请求', seenEffort[0] === 'max', seenEffort.join(','))
+  check('会话级思考强度进入请求', seenEffort[0] === 'high', seenEffort.join(','))
 
   console.log('\n[13b] 不设步数上限')
   const longSession = sessions.create(workspace, { profileId: 'deepseek', model: 'mock-longrun' })
@@ -2244,7 +2253,9 @@ async function main(): Promise<void> {
 
   // rewrite 全量重写
   await runOnce(memSession2.id, 'MEMORY-REWRITE-SMOKE：重写记忆为精简版')
-  check('rewrite 覆盖记忆', readFileSync(memFile, 'utf8').trim() === '- 精简版记忆', readFileSync(memFile, 'utf8'))
+  // 记忆条目现在统一携带 id（rewrite 与 append 同一写序、同一格式）
+  const rewritten = readFileSync(memFile, 'utf8').trim()
+  check('rewrite 覆盖记忆', /^- \((m\d+)\) 精简版记忆$/.test(rewritten), rewritten)
   // 清理：别把冒烟记忆带进真实环境（METIS_HOME 是临时目录，这里只是验证删除路径）
   sessions.remove(memSession2.id)
   check('删除会话不误删记忆文件', existsSync(memFile), '')
@@ -3496,11 +3507,11 @@ async function main(): Promise<void> {
     check('检索式注入长度受控', injection.length <= 2100, `${injection.length}`)
 
     // 4) nudge：用过工具未写记忆 → 下轮提醒；写过 → 不提醒
-    noteRunEnd(true)
-    check('nudge 触发', consumeNudge() === true)
+    noteRunEnd('s_nudge', true)
+    check('nudge 触发', consumeNudge('s_nudge') === true)
     noteMemoryWrite()
-    noteRunEnd(true)
-    check('写过记忆后不再 nudge', consumeNudge() === false)
+    noteRunEnd('s_nudge', true)
+    check('写过记忆后不再 nudge', consumeNudge('s_nudge') === false)
 
     // 工具直调上下文
     const ws = join(workspace, 'skills-proj')
@@ -3578,11 +3589,13 @@ async function main(): Promise<void> {
       'module.exports = { hooks: { beforeTool({ tool, input }) { if (tool === "bash" && String(input.command || "").includes("rm -rf")) return { action: "deny", reason: "禁止递归删除" }; if (tool === "write" && String(input.path || "").startsWith("logs/")) return { action: "modify", input: { ...input, path: "archive/" + input.path } } }, afterTool({ tool, result }) { if (tool === "read" && !result.isError) return { content: result.content + "\\n[after-hook]" } } } }'
     )
     pluginHost.reload()
-    const deny = pluginHost.runBeforeTool('bash', { command: 'rm -rf /tmp/x' })
+    // 新行为：未注册目录默认停用（安装 ≠ 启用），钩子验证前先显式启用
+    pluginHost.setEnabled('guard', true)
+    const deny = await pluginHost.runBeforeTool('bash', { command: 'rm -rf /tmp/x' })
     check('钩子 deny 拦截', deny.denied === '禁止递归删除', JSON.stringify(deny))
-    const mod = pluginHost.runBeforeTool('write', { path: 'logs/a.txt', content: 'x' })
+    const mod = await pluginHost.runBeforeTool('write', { path: 'logs/a.txt', content: 'x' })
     check('钩子 modify 改参', !mod.denied && (mod.input as { path?: string }).path === 'archive/logs/a.txt', JSON.stringify(mod.input))
-    const pass = pluginHost.runBeforeTool('read', { path: 'a.txt' })
+    const pass = await pluginHost.runBeforeTool('read', { path: 'a.txt' })
     check('钩子放行', !pass.denied && (pass.input as { path?: string }).path === 'a.txt')
     // executeTool 全链路走钩子（bash 被拦 → 工具结果错误）
     const blocked = await executeTool('bash', { command: 'echo rm -rf demo' }, ctx33)
@@ -4203,16 +4216,16 @@ async function main(): Promise<void> {
         fields[0]?.valueType === 'number' && fields[1]?.valueType === 'boolean',
         JSON.stringify(fields)
       )
-      let rejectReason = ''
-      const waiting = elicit({ sessionId: 's45', server: 'demo', message: '补充', fields }).catch(
-        (err: Error) => {
-          rejectReason = err.message
-        }
+      // 新行为：取消未决表单回 { action: 'cancel' }（MCP 规范语义），不再以 error 形式拒绝
+      let cancelledAnswer = ''
+      const waiting = elicit({ sessionId: 's45', server: 'demo', message: '补充', fields }).then(
+        (r) => (cancelledAnswer = r.action),
+        (err: Error) => (cancelledAnswer = 'rejected:' + err.message)
       )
       await new Promise((r) => setTimeout(r, 50))
       const cancelled = cancelElicitsForSession('s45', '任务已结束')
       await waiting
-      check('run_end 取消未决表单', cancelled === 1 && rejectReason.includes('任务已结束'), `${cancelled}/${rejectReason}`)
+      check('run_end 取消未决表单', cancelled === 1 && cancelledAnswer === 'cancel', `${cancelled}/${cancelledAnswer}`)
       check('取消只影响目标会话', cancelElicitsForSession('s45-other', 'x') === 0, 'scope')
     }
   }
@@ -4527,8 +4540,9 @@ async function main(): Promise<void> {
       String(css.status)
     )
     check('目录请求落到 index.html', (await fetch(srv.url(sid, ''))).status === 200)
-    // %2e%2e 编码逃逸：URL 解析后成为 ../secret.txt，resolveInside 必须拒绝
-    const escape = await fetch(`http://127.0.0.1:${srv.port}/${srv.token}/${sid}/%2e%2e/secret.txt`)
+    // %2e%2e 编码逃逸：URL 解析后成为 ../secret.txt，resolveInside 必须拒绝。
+    // 必须带合法签名，否则 404 会来自「签名不匹配」而不是「路径越界」，测不到目标行为。
+    const escape = await fetch(`${srv.url(sid, '')}%2e%2e/secret.txt`)
     check('路径越界被拒绝', escape.status === 404, String(escape.status))
     check(
       '错误 token 返回 404',
@@ -4912,7 +4926,8 @@ async function main(): Promise<void> {
     const sid = sessions.create(aliasDir, { profileId: 'deepseek', model: 'mock-model' }).id
     bindPreviewCwdResolver((id) => (id === sid ? aliasDir : undefined))
     const srv = await previewServer()
-    const status = async (rel: string): Promise<number> => (await fetch(`http://127.0.0.1:${srv.port}/${srv.token}/${sid}/${rel}`)).status
+    // URL 第一段现在是 HMAC(secret, sessionId) 的会话签名，用 previewServer 自带的 url() 构造
+    const status = async (rel: string): Promise<number> => (await fetch(srv.url(sid, rel))).status
     check('预览：%5C 藏起来的嵌套 .git 返回 404', (await status('sub%5C.git%5Cconfig')) === 404)
     check('预览：%5C 藏起来的 .npmrc 返回 404', (await status('sub%5C.npmrc')) === 404)
     check('预览：指向 .git 的目录链接返回 404', (await status('junct/config')) === 404)

@@ -1,4 +1,4 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { store, useSlice, type PendingElicit } from '../store'
 
 /**
@@ -16,7 +16,24 @@ function Form({ req, waiting }: { req: PendingElicit; waiting: number }): JSX.El
   const [values, setValues] = useState<Record<string, string>>({})
   const [answering, setAnswering] = useState(false)
   const [error, setError] = useState('')
+  const dialogRef = useRef<HTMLDivElement>(null)
   const title = useSlice((s) => s.sessions.find((session) => session.id === req.sessionId)?.title)
+
+  // 对齐 AskDialog 的焦点管理：打开时移入对话框（无字段时落到主按钮），关闭后还原
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const frame = requestAnimationFrame(() => {
+      const dialog = dialogRef.current
+      if (!dialog) return
+      const first = dialog.querySelector<HTMLElement>('input:not([disabled]), select:not([disabled])')
+      const target = first ?? dialog.querySelector<HTMLElement>('.btn-primary')
+      target?.focus()
+    })
+    return () => {
+      cancelAnimationFrame(frame)
+      previous?.focus()
+    }
+  }, [])
 
   const submit = (action: 'accept' | 'decline'): void => {
     if (answering) return
@@ -44,7 +61,38 @@ function Form({ req, waiting }: { req: PendingElicit; waiting: number }): JSX.El
 
   return (
     <div className="overlay elicit-overlay">
-      <div className="dialog elicit-dialog" role="dialog" aria-modal="true">
+      <div
+        className="dialog elicit-dialog"
+        role="dialog"
+        aria-modal="true"
+        ref={dialogRef}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            // Esc 视为拒绝填写，且不能穿透成全局快捷键（如中止任务）
+            e.preventDefault()
+            e.stopPropagation()
+            submit('decline')
+            return
+          }
+          if (e.key !== 'Tab') return
+          // 焦点圈定：Tab / Shift+Tab 在卡片内循环
+          const items = Array.from(
+            e.currentTarget.querySelectorAll<HTMLElement>(
+              'button:not([disabled]), input:not([disabled]), select:not([disabled])'
+            )
+          ).filter((el) => el.offsetParent !== null)
+          if (!items.length) return
+          const first = items[0]
+          const last = items[items.length - 1]
+          if (e.shiftKey && document.activeElement === first) {
+            e.preventDefault()
+            last.focus()
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault()
+            first.focus()
+          }
+        }}
+      >
         <div className="ask-title">
           {title ? `${title} · ` : ''}MCP server「{req.server}」请求补充输入
           {waiting > 0 ? `（还有 ${waiting} 个反向请求排队）` : ''}
