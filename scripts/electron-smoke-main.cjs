@@ -271,6 +271,12 @@ async function rendererRegressions(win) {
     return Boolean(document.querySelector('.side-panel'))
   })()`)
   await waitFor(() => evaluate("Boolean(document.querySelector('.side-panel'))"), '功能面板展开')
+  /** 面板按会话归属：切到没开过面板的会话它就收起了，需要时再展开 */
+  const openPanel = async () => {
+    if (await evaluate("Boolean(document.querySelector('.side-panel'))")) return
+    await evaluate(`(() => { document.querySelector('.topbar-right button[aria-label="功能面板"]')?.click() })()`)
+    await waitFor(() => evaluate("Boolean(document.querySelector('.side-panel'))"), '功能面板展开')
+  }
 
   // 右侧消息导航：用户消息计数、悬停预览、点击回跳到对应轮次。
   await selectSession('导航回归会话')
@@ -443,6 +449,7 @@ async function rendererRegressions(win) {
     ? new Promise((resolve) => { releaseDirectory = resolve })
     : [{ name: 'A.txt', kind: 'file', size: 1 }, { name: 'B.txt', kind: 'file', size: 1 }, { name: 'slow', kind: 'dir', size: 0 }])
   replace('workspace:diff', (_event, _id, file) => new Promise((resolve) => { diffs.set(file, resolve) }))
+  await openPanel()
   await click('.panel-action-card', '查看工作空间')
   await visible('.pane-tree', 'A.txt')
   await click('.tree-row', 'A.txt')
@@ -459,11 +466,9 @@ async function rendererRegressions(win) {
   await click('.tree-row', 'slow')
   await waitFor(() => releaseDirectory, 'slow directory requested')
   await selectSession('另一回归会话')
-  // 切会话不再把面板打回「新标签页」：仍停在工作空间，树按新会话重读
-  check(
-    await evaluate("Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)'))"),
-    'panel keeps workspace view across sessions'
-  )
+  // 面板按会话归属：这条会话还没开过面板，展开后进工作空间（旧会话的迟到目录响应不能串进来）
+  await openPanel()
+  await click('.panel-action-card', '查看工作空间')
   await visible('.pane-tree', 'A.txt')
   releaseDirectory([{ name: 'stale-child.txt', kind: 'file', size: 1 }])
   await delay(80)

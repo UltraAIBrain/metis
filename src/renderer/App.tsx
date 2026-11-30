@@ -47,7 +47,8 @@ export function App(): JSX.Element {
   const config = useSlice((s) => s.config)
   const runningIds = useSlice((s) => s.runningIds)
   const modelCache = useSlice((s) => s.modelCache)
-  const panelOpen = useSlice((s) => s.panelOpen)
+  /** 面板归属当前会话：切到别的会话就显示那个会话自己的开/关状态 */
+  const panelOpen = useSlice((s) => (s.session?.id ? Boolean(s.panelOpenBySession[s.session.id]) : false))
   const panelFull = useSlice((s) => s.panelFull)
   const notices = useSlice((s) => s.notices)
   const settingsOpen = useSlice((s) => s.settingsOpen)

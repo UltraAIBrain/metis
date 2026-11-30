@@ -76,6 +76,49 @@ export interface PreviewTarget {
   nonce: number
 }
 
+/** 右侧面板的视图类型（每个标签页一个） */
+export type PanelView = 'menu' | 'changes' | 'browser' | 'files' | 'terminal' | 'trace'
+
+/** 右侧面板的标签页：按会话归属，存在渲染层内存里 */
+export interface PanelTab {
+  id: string
+  view: PanelView
+  /** 创建时间，标签列表里显示相对时间 */
+  createdAt: number
+  /** 浏览器标签：当前地址（新选项卡由链接点击创建时带上） */
+  url?: string
+  /** 产物预览定位：nonce 变化时文件视图会选中该路径 */
+  target?: { rel: string; nonce: number }
+}
+
+export interface PanelTabsState {
+  tabs: PanelTab[]
+  activeId: string
+}
+
+/** 面板展开状态按会话持久化：每个会话记住自己上次是开还是关 */
+const PANEL_OPEN_KEY = 'metis.panelOpenBySession'
+
+function readPanelOpenMap(): Record<string, boolean> {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PANEL_OPEN_KEY) ?? '{}') as unknown
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out: Record<string, boolean> = {}
+    for (const [id, open] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof open === 'boolean') out[id] = open
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** 标签页 id 全局单调：切会话/重开面板时旧 id 不会撞上新标签 */
+let panelTabSeq = 0
+export function nextPanelTabId(): string {
+  return `tab-${++panelTabSeq}`
+}
+
 export interface State {
   ready: boolean
   fatal: string | null
@@ -94,9 +137,11 @@ export interface State {
   /** 本次运行中临时拉到的模型列表，优先于配置里的缓存 */
   modelCache: Record<string, ModelOption[]>
   plugins: PluginInfo[]
-  /** 会话区右侧的功能面板是否展开 */
-  panelOpen: boolean
-  /** 功能面板完整视图：面板接管聊天区，顶部多选项卡切换 */
+  /** 右侧功能面板按会话归属：每个会话各自记住展开/收起 */
+  panelOpenBySession: Record<string, boolean>
+  /** 面板标签页同样按会话归属（内存态；面板宽度仍是全局偏好） */
+  panelTabsBySession: Record<string, PanelTabsState>
+  /** 功能面板完整视图：面板接管聊天区，顶部多选项卡切换（窗口级视图模式） */
   panelFull: boolean
   /** 待定位的产物预览（非空时面板会打开文件视图并选中该文件） */
   previewTarget: PreviewTarget | null
@@ -188,8 +233,8 @@ class Store {
     loading: false,
     modelCache: {},
     plugins: [],
-    // 面板按需打开：默认收起，用户手动展开后记忆（'1' = 展开）
-    panelOpen: localStorage.getItem('metis.panelOpen') === '1',
+    panelOpenBySession: readPanelOpenMap(),
+    panelTabsBySession: {},
     panelFull: false,
     previewTarget: null,
     askQueue: [],
@@ -492,13 +537,19 @@ class Store {
       delete live[id]
       const queue = { ...this.state.queue }
       delete queue[id]
+      // 面板状态也按会话存：会话删了就一起清，别留孤儿键
+      const panelOpenBySession = { ...this.state.panelOpenBySession }
+      delete panelOpenBySession[id]
+      const panelTabsBySession = { ...this.state.panelTabsBySession }
+      delete panelTabsBySession[id]
+      this.persistPanelOpen(panelOpenBySession)
       if (deletingCurrent) {
         // 删掉的是当前项目：还有别的就切过去，没有就回到起始页（不自动建）
         const next = sessions[0] ? await window.metis.loadSession(sessions[0].id) : null
         if (navigation !== this.navigationSeq) return
-        this.set({ session: next, sessions, loading: false, live, queue })
+        this.set({ session: next, sessions, loading: false, live, queue, panelOpenBySession, panelTabsBySession })
       } else {
-        this.set({ sessions, live, queue })
+        this.set({ sessions, live, queue, panelOpenBySession, panelTabsBySession })
       }
     } catch (err) {
       this.notify('error', `删除会话失败：${(err as Error).message}`)
@@ -771,7 +822,11 @@ class Store {
         this.draftSendSessionId = view.id
         this.sendingIds.add(view.id)
         locks.add(view.id)
-        if (this.navigationSeq === navigation && isDraftId(this.state.session?.id)) this.set({ session: view })
+        const draftId = this.state.session?.id
+        // 面板状态跟着草稿 id 换成真实会话 id：发一条消息不该把刚打开的面板收起来
+        if (this.navigationSeq === navigation && draftId && isDraftId(draftId)) {
+          this.set({ session: view, ...this.renamePanelSession(draftId, view.id) })
+        }
       }
 
       if (files?.length) {
@@ -961,11 +1016,72 @@ class Store {
     this.set({ settingsOpen: false })
   }
 
-  togglePanel(): void {
-    const panelOpen = !this.state.panelOpen
-    localStorage.setItem('metis.panelOpen', panelOpen ? '1' : '0')
+  /** 保证某个会话有面板标签页状态：首次打开面板、或重启后恢复「展开」时补一个「新标签页」 */
+  ensurePanelTabs(sessionId: string): void {
+    if (this.state.panelTabsBySession[sessionId]) return
+    const tab: PanelTab = { id: nextPanelTabId(), view: 'menu', createdAt: Date.now() }
+    this.set({
+      panelTabsBySession: { ...this.state.panelTabsBySession, [sessionId]: { tabs: [tab], activeId: tab.id } }
+    })
+  }
+
+  /** 更新某个会话的面板标签页；激活标签被删掉时自动落到第一个标签 */
+  updatePanelTabs(sessionId: string, fn: (prev: PanelTabsState) => PanelTabsState): void {
+    const prev = this.state.panelTabsBySession[sessionId]
+    if (!prev) return
+    const next = fn(prev)
+    if (next === prev) return
+    const activeId = next.tabs.some((tab) => tab.id === next.activeId) ? next.activeId : next.tabs[0]?.id ?? ''
+    this.set({
+      panelTabsBySession: {
+        ...this.state.panelTabsBySession,
+        [sessionId]: activeId === next.activeId ? next : { ...next, activeId }
+      }
+    })
+  }
+
+  /** 持久化「每会话面板展开状态」；草稿 id 是内存里的临时键，落盘后会撞上重启后的同号新草稿 */
+  private persistPanelOpen(map: Record<string, boolean>): void {
+    const persisted: Record<string, boolean> = {}
+    for (const [id, open] of Object.entries(map)) if (!isDraftId(id)) persisted[id] = open
+    localStorage.setItem(PANEL_OPEN_KEY, JSON.stringify(persisted))
+  }
+
+  /** 只改某个会话的面板展开状态（不影响其它会话） */
+  private setPanelOpen(sessionId: string, open: boolean): void {
+    const map = { ...this.state.panelOpenBySession, [sessionId]: open }
+    this.persistPanelOpen(map)
+    if (open) this.ensurePanelTabs(sessionId)
     /* 面板收起时同步退出完整视图，避免下次打开直接接管聊天区 */
-    this.set(panelOpen ? { panelOpen } : { panelOpen, panelFull: false })
+    this.set(open ? { panelOpenBySession: map } : { panelOpenBySession: map, panelFull: false })
+  }
+
+  togglePanel(): void {
+    const session = this.state.session
+    if (!session) return
+    this.setPanelOpen(session.id, !this.state.panelOpenBySession[session.id])
+  }
+
+  /**
+   * 草稿落盘后把面板状态从草稿 id 挪到真实会话 id：
+   * 否则发第一条消息时会话 id 一变，刚打开的面板与标签页就跟着丢了。
+   */
+  private renamePanelSession(from: string, to: string): Partial<State> {
+    const open = this.state.panelOpenBySession[from]
+    const tabs = this.state.panelTabsBySession[from]
+    if (open === undefined && !tabs) return {}
+    const panelOpenBySession = { ...this.state.panelOpenBySession }
+    const panelTabsBySession = { ...this.state.panelTabsBySession }
+    if (open !== undefined) {
+      panelOpenBySession[to] = open
+      delete panelOpenBySession[from]
+    }
+    if (tabs) {
+      panelTabsBySession[to] = tabs
+      delete panelTabsBySession[from]
+    }
+    this.persistPanelOpen(panelOpenBySession)
+    return { panelOpenBySession, panelTabsBySession }
   }
 
   /**
@@ -978,11 +1094,13 @@ class Store {
     if (opts.auto) {
       const last = this.lastAutoPreview
       this.lastAutoPreview = { sessionId: session.id, rel }
-      if (last && last.sessionId === session.id && last.rel === rel && this.state.panelOpen) return
+      if (last && last.sessionId === session.id && last.rel === rel && this.state.panelOpenBySession[session.id]) return
     }
-    localStorage.setItem('metis.panelOpen', '1')
+    this.ensurePanelTabs(session.id)
+    const panelOpenBySession = { ...this.state.panelOpenBySession, [session.id]: true }
+    this.persistPanelOpen(panelOpenBySession)
     this.set({
-      panelOpen: true,
+      panelOpenBySession,
       panelFull: false,
       previewTarget: { sessionId: session.id, rel, nonce: ++this.previewSeq }
     })
@@ -1462,17 +1580,22 @@ export function useApp(): State {
 export function useSlice<T>(selector: (s: State) => T): T {
   const selectorRef = useRef(selector)
   selectorRef.current = selector
-  const cache = useRef<{ state: State; value: T } | null>(null)
+  /**
+   * 缓存必须同时匹配「状态」与「selector」：按 session.id 取切片的 selector 会随 props 变，
+   * 只看状态会把上一个会话的切片当成新会话的（组件重渲染前 React 也可能用旧 selector 查一次）。
+   */
+  const cache = useRef<{ state: State; selector: (s: State) => T; value: T } | null>(null)
   const getSnapshot = useCallback((): T => {
     const state = store.getSnapshot()
+    const current = selectorRef.current
     const last = cache.current
-    if (last && last.state === state) return last.value
-    const value = selectorRef.current(state)
+    if (last && last.state === state && last.selector === current) return last.value
+    const value = current(state)
     if (last && Object.is(last.value, value)) {
-      cache.current = { state, value: last.value }
+      cache.current = { state, selector: current, value: last.value }
       return last.value
     }
-    cache.current = { state, value }
+    cache.current = { state, selector: current, value }
     return value
   }, [])
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot)

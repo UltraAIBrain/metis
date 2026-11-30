@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ChangeList, SessionView } from '@shared/types'
-import { artifactsOf, store, useSlice } from '../store'
+import { artifactsOf, nextPanelTabId, store, useSlice, type PanelTab } from '../store'
 import { baseName, timeAgo } from '../util'
 import { DiffView } from './DiffView'
 import { BrowserPane } from './panel/BrowserPane'
@@ -131,19 +131,11 @@ function statusLabel(s: string): string {
   return s
 }
 
-type View = 'menu' | 'changes' | 'browser' | 'files' | 'terminal' | 'trace'
+/** 面板标签页的类型与状态定义在 store（按会话归属），这里只借用类型 */
+type View = PanelTab['view']
 
-/** 面板标签页：每个标签有自己的视图；「新标签页」与浏览器标签可多个并存 */
-interface PanelTab {
-  id: string
-  view: View
-  /** 创建时间，标签列表里显示相对时间 */
-  createdAt: number
-  /** 浏览器标签：当前地址（新选项卡由链接点击创建时带上） */
-  url?: string
-  /** 产物预览定位：nonce 变化时文件视图会选中该路径 */
-  target?: { rel: string; nonce: number }
-}
+/** 没有标签页状态时的稳定空数组（避免每次渲染都新建一个） */
+const EMPTY_TABS: PanelTab[] = []
 
 /** 折叠判据：芯片等分自适应宽度（46–150px），按最小宽度算能放下几个，放不下的旧标签折进「⌄」 */
 const TAB_MIN = 50 /* 46px 下限 + 4px 间距 */
@@ -208,10 +200,27 @@ export const SidePanel = memo(function SidePanel({
   const [termMounted, setTermMounted] = useState(false)
   /** 文件树懒挂载：首次打开才挂载（避免无谓的目录 IPC），之后常驻保留树状态（目录缓存/展开/选中） */
   const [filesMounted, setFilesMounted] = useState(false)
-  /** 浏览器式标签页：「＋」恒新建空白起始页，动作按钮把当前标签导航到对应功能 */
-  const [tabs, setTabs] = useState<PanelTab[]>([{ id: 'tab-0', view: 'menu', createdAt: Date.now() }])
-  const [activeId, setActiveId] = useState('tab-0')
-  const tabSeq = useRef(1)
+  /**
+   * 浏览器式标签页按会话归属：状态存在 store（panelTabsBySession），切会话就换成那个会话自己的
+   * 标签与激活项，而不是所有会话共用一份。
+   */
+  const panelTabs = useSlice((s) => s.panelTabsBySession[session.id])
+  const tabs = panelTabs?.tabs ?? EMPTY_TABS
+  const activeId = panelTabs?.activeId ?? ''
+  /** 重启后恢复「面板展开」的会话还没有标签页状态：挂载时补一个「新标签页」 */
+  useEffect(() => {
+    store.ensurePanelTabs(session.id)
+  }, [session.id])
+  /** 更新本会话的标签页 / 激活标签（写回 store，切会话不会互相覆盖） */
+  const setTabs = (update: PanelTab[] | ((prev: PanelTab[]) => PanelTab[])): void => {
+    store.updatePanelTabs(session.id, (prev) => {
+      const next = typeof update === 'function' ? update(prev.tabs) : update
+      return next === prev.tabs ? prev : { ...prev, tabs: next }
+    })
+  }
+  const setActiveId = (id: string): void => {
+    store.updatePanelTabs(session.id, (prev) => (prev.activeId === id ? prev : { ...prev, activeId: id }))
+  }
   /** 开过终端视图的标签 id（独立于 view 字段）：终端标签被改走其他视图后再关闭，仍要能回收 shell */
   const termTabsRef = useRef<Set<string>>(new Set())
   /** 标签列表弹层（⌄）：搜索 + 全部已开标签 */
@@ -231,13 +240,16 @@ export const SidePanel = memo(function SidePanel({
 
   /** 当前激活标签的视图（驱动内容区渲染） */
   const view = tabs.find((t) => t.id === activeId)?.view ?? 'menu'
+  /** 文件树 / 终端常驻挂载：本会话的标签里本来就有这些视图时（会话切回来、重启后恢复）也要挂上 */
+  const filesMountedNow = filesMounted || tabs.some((t) => t.view === 'files')
+  const termMountedNow = termMounted || tabs.some((t) => t.view === 'terminal')
   /** 切会话的副作用只依赖 session.id，读不到最新 view，用 ref 同步 */
   const viewRef = useRef(view)
   viewRef.current = view
   /** 折叠起点：保证激活标签永远可见（从 ⌄ 列表点开被折叠的标签时把它顶回标签栏） */
   const activeIdx = tabs.findIndex((t) => t.id === activeId)
   const visibleFrom = activeIdx >= 0 ? Math.min(foldFrom, activeIdx) : foldFrom
-  const nextTabId = (): string => `tab-${tabSeq.current++}`
+  const nextTabId = (): string => nextPanelTabId()
 
   /* 芯片等分自适应：少时撑满、多时收缩；收缩到下限仍放不下才从最旧开始折叠。
      面板拖宽/窗口缩放实时重算（可放数量 = 滚动区实测宽 / 最小芯片宽） */
@@ -775,7 +787,7 @@ export const SidePanel = memo(function SidePanel({
 
       {/* 文件树常驻挂载：切标签只做显隐（与终端同一套 pane-hidden 机制），目录缓存/展开/选中不丢。
           target 取文件标签自身的记录（与 previewTarget 的定位来源一致），避免切标签时 undefined 抖动重放定位 */}
-      {filesMounted && (
+      {filesMountedNow && (
         <div className={view === 'files' ? 'pane-slot pane-slot-files' : 'pane-slot pane-slot-files pane-hidden'}>
           <FilesPane session={session} target={tabs.find((t) => t.view === 'files')?.target} />
         </div>
@@ -794,7 +806,7 @@ export const SidePanel = memo(function SidePanel({
             />
           </div>
         ))}
-      {termMounted && (
+      {termMountedNow && (
         <div className={view === 'terminal' ? 'pane-slot' : 'pane-slot pane-hidden'}>
           <TerminalPane sessionId={session.id} />
         </div>

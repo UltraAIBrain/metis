@@ -920,12 +920,14 @@ async function run() {
   win.setSize(1280, 840)
   await sleep(400)
 
-  /* 8c. 切会话：右侧面板保持打开，并停在原来的视图（不该被打回「新标签页」） */
+  /* 8c. 面板按会话归属：每个会话各自记住开/关与标签页，不是全局共用一份 */
   const beforeSwitch = await ev(`(() => {
     const active = document.querySelector('.panel-tab-item.active .panel-tab')
     return {
       open: Boolean(document.querySelector('.side-panel')),
       label: active ? active.textContent.trim() : null,
+      chips: [...document.querySelectorAll('.panel-tab')].map((el) => el.textContent.trim()),
+      openMap: localStorage.getItem('metis.panelOpenBySession'),
       title: document.querySelector('.topbar-title')?.textContent ?? ''
     }
   })()`)
@@ -940,24 +942,34 @@ async function run() {
       (await ev(`(() => document.querySelector('.topbar-title')?.textContent ?? '')()`)) !== beforeSwitch.title,
     '切到另一条会话'
   )
-  const afterSwitch = await ev(`(() => {
+  const otherSession = await ev(`(() => ({
+    open: Boolean(document.querySelector('.side-panel')),
+    files: document.querySelectorAll('.pane-slot-files:not(.pane-hidden)').length
+  }))()`)
+  check(
+    beforeSwitch.open && beforeSwitch.label === '工作空间' && !otherSession.open && otherSession.files === 0,
+    '切到没开过面板的会话时面板保持收起',
+    JSON.stringify({ beforeSwitch, otherSession })
+  )
+  // 在这条会话里打开面板：它是自己的「新标签页」，不该继承上一条会话的工作空间
+  await ev(`(() => {
+    document.querySelector('.topbar-right button[aria-label="功能面板"]').click()
+    return true
+  })()`)
+  await wait(async () => (await count('.side-panel')) === 1, '另一条会话打开面板')
+  const otherTabs = await ev(`(() => {
     const active = document.querySelector('.panel-tab-item.active .panel-tab')
     return {
-      open: Boolean(document.querySelector('.side-panel')),
       label: active ? active.textContent.trim() : null,
-      filesVisible: Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)'))
+      cards: document.querySelectorAll('.panel-action-card').length
     }
   })()`)
   check(
-    beforeSwitch.open &&
-      beforeSwitch.label === '工作空间' &&
-      afterSwitch.open &&
-      afterSwitch.label === '工作空间' &&
-      afterSwitch.filesVisible,
-    '切会话后右侧面板保持打开且停在原视图',
-    JSON.stringify({ beforeSwitch, afterSwitch })
+    otherTabs.label === '新标签页' && otherTabs.cards >= 4,
+    '另一条会话的面板是它自己的新标签页',
+    JSON.stringify(otherTabs)
   )
-  // 切回第二个会话：后续用例（followUp 的导航轨刻度等）都建立在它上面
+  // 切回第二个会话：恢复它自己的面板（工作空间仍开着）
   await ev(`(() => {
     const row = [...document.querySelectorAll('.session-row')].find((r) => r.textContent.includes('SECOND'))
     if (!row) throw new Error('missing SECOND session row')
@@ -968,6 +980,21 @@ async function run() {
     async () =>
       (await ev(`(() => document.querySelector('.topbar-title')?.textContent ?? '')()`)).includes('SECOND'),
     '切回第二个会话'
+  )
+  const backToSecond = await ev(`(() => {
+    const active = document.querySelector('.panel-tab-item.active .panel-tab')
+    return {
+      open: Boolean(document.querySelector('.side-panel')),
+      label: active ? active.textContent.trim() : null,
+      files: Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)')),
+      chips: [...document.querySelectorAll('.panel-tab')].map((el) => el.textContent.trim()),
+      title: document.querySelector('.topbar-title')?.textContent ?? ''
+    }
+  })()`)
+  check(
+    backToSecond.open && backToSecond.label === '工作空间' && backToSecond.files,
+    '切回后恢复该会话自己的面板与标签页',
+    JSON.stringify({ beforeSwitch, otherSession, otherTabs, backToSecond })
   )
 
   /* 2c. 完整视图下聊天区（连同顶栏）会被隐藏：面板标签栏必须提供恢复侧栏的入口 */
