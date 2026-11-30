@@ -920,6 +920,56 @@ async function run() {
   win.setSize(1280, 840)
   await sleep(400)
 
+  /* 8c. 切会话：右侧面板保持打开，并停在原来的视图（不该被打回「新标签页」） */
+  const beforeSwitch = await ev(`(() => {
+    const active = document.querySelector('.panel-tab-item.active .panel-tab')
+    return {
+      open: Boolean(document.querySelector('.side-panel')),
+      label: active ? active.textContent.trim() : null,
+      title: document.querySelector('.topbar-title')?.textContent ?? ''
+    }
+  })()`)
+  await ev(`(() => {
+    const row = [...document.querySelectorAll('.session-row')].find((r) => !r.classList.contains('active'))
+    if (!row) throw new Error('missing another session row')
+    row.click()
+    return true
+  })()`)
+  await wait(
+    async () =>
+      (await ev(`(() => document.querySelector('.topbar-title')?.textContent ?? '')()`)) !== beforeSwitch.title,
+    '切到另一条会话'
+  )
+  const afterSwitch = await ev(`(() => {
+    const active = document.querySelector('.panel-tab-item.active .panel-tab')
+    return {
+      open: Boolean(document.querySelector('.side-panel')),
+      label: active ? active.textContent.trim() : null,
+      filesVisible: Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)'))
+    }
+  })()`)
+  check(
+    beforeSwitch.open &&
+      beforeSwitch.label === '工作空间' &&
+      afterSwitch.open &&
+      afterSwitch.label === '工作空间' &&
+      afterSwitch.filesVisible,
+    '切会话后右侧面板保持打开且停在原视图',
+    JSON.stringify({ beforeSwitch, afterSwitch })
+  )
+  // 切回第二个会话：后续用例（followUp 的导航轨刻度等）都建立在它上面
+  await ev(`(() => {
+    const row = [...document.querySelectorAll('.session-row')].find((r) => r.textContent.includes('SECOND'))
+    if (!row) throw new Error('missing SECOND session row')
+    row.click()
+    return true
+  })()`)
+  await wait(
+    async () =>
+      (await ev(`(() => document.querySelector('.topbar-title')?.textContent ?? '')()`)).includes('SECOND'),
+    '切回第二个会话'
+  )
+
   /* 2c. 完整视图下聊天区（连同顶栏）会被隐藏：面板标签栏必须提供恢复侧栏的入口 */
   await ev(`(() => { document.querySelector('.brand-toggle').click(); return true })()`)
   await wait(

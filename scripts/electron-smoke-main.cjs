@@ -459,7 +459,11 @@ async function rendererRegressions(win) {
   await click('.tree-row', 'slow')
   await waitFor(() => releaseDirectory, 'slow directory requested')
   await selectSession('另一回归会话')
-  await click('.panel-action-card', '查看工作空间')
+  // 切会话不再把面板打回「新标签页」：仍停在工作空间，树按新会话重读
+  check(
+    await evaluate("Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)'))"),
+    'panel keeps workspace view across sessions'
+  )
   await visible('.pane-tree', 'A.txt')
   releaseDirectory([{ name: 'stale-child.txt', kind: 'file', size: 1 }])
   await delay(80)

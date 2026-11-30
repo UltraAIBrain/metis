@@ -231,6 +231,9 @@ export const SidePanel = memo(function SidePanel({
 
   /** 当前激活标签的视图（驱动内容区渲染） */
   const view = tabs.find((t) => t.id === activeId)?.view ?? 'menu'
+  /** 切会话的副作用只依赖 session.id，读不到最新 view，用 ref 同步 */
+  const viewRef = useRef(view)
+  viewRef.current = view
   /** 折叠起点：保证激活标签永远可见（从 ⌄ 列表点开被折叠的标签时把它顶回标签栏） */
   const activeIdx = tabs.findIndex((t) => t.id === activeId)
   const visibleFrom = activeIdx >= 0 ? Math.min(foldFrom, activeIdx) : foldFrom
@@ -287,18 +290,16 @@ export const SidePanel = memo(function SidePanel({
   useEffect(() => {
     changesRequest.current++
     diffRequest.current++
-    // 切会话：会话级视图（变更/目录/轨迹/终端）退回「新标签页」；
-    // 浏览器页与会话无关，保留激活态——否则 <webview> 被卸载，页面状态丢失。
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.view === 'changes' || (t.id === activeId && t.view !== 'browser') ? { ...t, view: 'menu' } : t
-      )
-    )
+    // 切会话只清「上一个会话的数据」，标签页与激活视图保留：
+    // 面板开着换会话时，用户正在看的工作空间 / 终端 / 轨迹 / 浏览器不该被打回「新标签页」。
+    // 各视图自己监听 sessionId 重新读取（FilesPane / TerminalPane / TracePane 均以它作依赖）。
     setChanges(null)
     setChangesLoading(false)
     setExpanded(null)
     setDiffText(null)
     setDiffLoading(false)
+    // 变更列表来自上一个会话的目录：仍停在变更视图就为新会话就地重读
+    if (viewRef.current === 'changes') void loadChanges()
   }, [session.id])
 
   const artifacts = useMemo(() => artifactsOf(session), [session])
