@@ -311,34 +311,78 @@
   font-size: 11.5px;
 }
 
-/* 文件预览：源代码 / 文本（等宽、保留空白、横向滚动）与 markdown 渲染 */
+/* 文件预览：源代码 / 文本（等宽、保留空白、横向滚动）与 markdown 渲染。
+   两者都当「一页文档」排：不铺灰底、不加描边圆角，留白交给内容区自己控制。 */
 .file-preview {
   margin: 0;
-  padding: 8px 10px;
+  padding: 8px 4px 16px;
   font-family: var(--mono);
   font-size: 11.5px;
-  line-height: 1.55;
+  line-height: 1.7;
   white-space: pre;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  background: transparent;
+  border: 0;
   max-height: 46vh;
   overflow: auto;
   tab-size: 4;
 }
 
 .file-md {
-  padding: 8px 10px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  padding: 8px 4px 16px;
+  background: transparent;
+  border: 0;
   max-height: 46vh;
   overflow: auto;
-  font-size: 12px;
+  font-size: 13px;
+  color: var(--text);
 }
 
+/* 文档正文排版：标题层级拉开、行距放松，接近一页打印稿 */
 .file-md .md {
-  font-size: 12px;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.file-md .md-p,
+.file-md .md-list,
+.file-md .md-quote {
+  line-height: 1.8;
+}
+
+.file-md h1.md-h {
+  margin-top: 2px;
+  font-size: 23px;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+.file-md h2.md-h {
+  margin-top: 10px;
+  font-size: 17.5px;
+  line-height: 1.35;
+}
+
+.file-md h3.md-h {
+  margin-top: 6px;
+  font-size: 15px;
+}
+
+.file-md .md-list {
+  padding-left: 18px;
+}
+
+/* 代码块不再是卡片：低对比描边 + 小圆角，突出来的是代码本身 */
+.file-md .code-block {
+  border-radius: 6px;
+  border-color: color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.file-md .code-head {
+  background: transparent;
+}
+
+.file-md .inline-code {
+  border-color: transparent;
 }
 
 /* HTML 渲染预览：webview 撑满预览区（guest 独立进程，白底贴近浏览器效果） */
@@ -1244,16 +1288,18 @@
   border-bottom: 1px solid var(--border);
 }
 
-/* 预览内容区：撑满列内剩余高度，左侧 18px 缩进在窄预览列里太浪费，收紧 */
+/* 预览内容区：撑满列内剩余高度，左侧 18px 缩进在窄预览列里太浪费，收紧；
+   底部留一点呼吸感，文档一直滚到面板底边会显得局促 */
 .pane-file .panel-diff {
   flex: 1 1 auto;
   overflow: auto;
   min-height: 0;
-  padding: 0 10px 10px;
+  padding: 0 12px 16px;
 }
 
-/* 并排时列宽有限：markdown 卡片不再限高（滚动交给外层），HTML 预览缩小外边距 */
-.pane-file .file-md {
+/* 并排时列宽有限：文档不再限高（滚动交给外层），HTML 预览缩小外边距 */
+.pane-file .file-md,
+.pane-file .file-preview {
   max-height: none;
 }
 
