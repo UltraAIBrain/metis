@@ -987,13 +987,17 @@ async function run() {
       open: Boolean(document.querySelector('.side-panel')),
       label: active ? active.textContent.trim() : null,
       files: Boolean(document.querySelector('.pane-slot-files:not(.pane-hidden)')),
-      chips: [...document.querySelectorAll('.panel-tab')].map((el) => el.textContent.trim()),
-      title: document.querySelector('.topbar-title')?.textContent ?? ''
+      preview: document.querySelector('.file-preview')?.textContent ?? '',
+      selectedRow: document.querySelector('.tree-selected')?.textContent ?? ''
     }
   })()`)
   check(
-    backToSecond.open && backToSecond.label === '工作空间' && backToSecond.files,
-    '切回后恢复该会话自己的面板与标签页',
+    backToSecond.open &&
+      backToSecond.label === '工作空间' &&
+      backToSecond.files &&
+      backToSecond.preview.includes('hello from ui e2e') &&
+      backToSecond.selectedRow.includes('ui-test.txt'),
+    '切回后恢复该会话自己的面板、标签页与文件预览',
     JSON.stringify({ beforeSwitch, otherSession, otherTabs, backToSecond })
   )
 

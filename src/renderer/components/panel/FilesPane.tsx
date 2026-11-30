@@ -11,10 +11,38 @@ import { Markdown } from '../Markdown'
  * 面板内嵌工作空间：目录树懒加载（每层一个 IPC），点文件打开内容预览
  * （markdown 渲染 / HTML 经本地静态服务器在 webview 中渲染 / 源码文本 /
  * 文档与图片引导系统打开），也可切换看对 HEAD 的 diff。
- * 树状态在组件内；会话切换时重置回根目录。
+ * 浏览状态（目录缓存 / 展开项 / 选中文件 / 预览内容 / 页签）按会话存在模块级快照里：
+ * 切会话或收起面板后回来，文件预览不该被清空重来。
  */
 
 type Entries = DirEntry[] | 'loading' | 'error'
+
+/** 一个会话的工作空间浏览状态快照 */
+interface FilesSnapshot {
+  dirs: Record<string, Entries>
+  expanded: Set<string>
+  selected: string | null
+  view: 'preview' | 'source' | 'diff'
+  preview: { loading: boolean; text: string | null; tooLarge: boolean } | null
+  htmlUrl: string | null
+  diff: { text: string; loading: boolean }
+}
+
+/** 会话 id → 上次离开时的浏览状态（内存态，不落盘） */
+const snapshots = new Map<string, FilesSnapshot>()
+/** 最多记住最近这么多个会话的浏览状态：预览正文可能有 256KB，避免长跑后无界增长 */
+const MAX_SNAPSHOTS = 30
+
+function rememberSnapshot(id: string, snap: FilesSnapshot): void {
+  // 重新插入以刷新「最近使用」顺序
+  snapshots.delete(id)
+  snapshots.set(id, snap)
+  while (snapshots.size > MAX_SNAPSHOTS) {
+    const oldest = snapshots.keys().next().value
+    if (oldest === undefined) break
+    snapshots.delete(oldest)
+  }
+}
 
 type PreviewKind = 'md' | 'html' | 'text' | 'image' | 'doc'
 
@@ -69,10 +97,52 @@ export const FilesPane = memo(function FilesPane({
   const diffRequest = useRef(0)
   const sessionRef = useRef(sessionId)
   sessionRef.current = sessionId
+  /** 每次渲染记录当前值：切会话/卸载时的清理函数拿它落快照（闭包里拿不到最新 state） */
+  const latest = useRef<FilesSnapshot>({ dirs, expanded, selected, view, preview, htmlUrl, diff })
+  latest.current = { dirs, expanded, selected, view, preview, htmlUrl, diff }
+
+  /** 读根目录：首次进入会话、或快照里没有可用根目录时补一次 */
+  const fetchRoot = (id: number, sid: string): void => {
+    store
+      .fetchDir(sid, '')
+      .then((list) => {
+        if (reqRef.current !== id || sessionRef.current !== sid) return
+        setDirs((d) => ({ ...d, '': list }))
+      })
+      .catch((err) => {
+        if (reqRef.current !== id || sessionRef.current !== sid) return
+        setDirs((d) => ({ ...d, '': 'error' }))
+        store.notify('error', `读取目录失败：${(err as Error).message}`)
+      })
+  }
+
+  // 切会话 / 收起面板（卸载）前把本会话的浏览状态存起来，回来时原样恢复
+  useEffect(() => {
+    const id = sessionId
+    return () => {
+      rememberSnapshot(id, latest.current)
+    }
+  }, [sessionId])
 
   useEffect(() => {
     const id = ++reqRef.current
     diffRequest.current++
+    const saved = snapshots.get(sessionId)
+    if (saved) {
+      setDirs(saved.dirs)
+      setExpanded(saved.expanded)
+      setSelected(saved.selected)
+      setView(saved.view)
+      setPreview(saved.preview)
+      setHtmlUrl(saved.htmlUrl)
+      setDiff(saved.diff)
+      // 快照是在读取中途存下的（根目录还没落地）就补读一次，其余目录沿用缓存
+      if (!saved.dirs[''] || saved.dirs[''] === 'loading' || saved.dirs[''] === 'error') fetchRoot(id, sessionId)
+      return () => {
+        reqRef.current++
+        diffRequest.current++
+      }
+    }
     setDirs({ '': 'loading' })
     setExpanded(new Set(['']))
     setSelected(null)
@@ -80,20 +150,8 @@ export const FilesPane = memo(function FilesPane({
     setHtmlUrl(null)
     setView('preview')
     setDiff({ text: '', loading: false })
-    let cancelled = false
-    store
-      .fetchDir(sessionId, '')
-      .then((list) => {
-        if (cancelled || reqRef.current !== id || sessionRef.current !== sessionId) return
-        setDirs({ '': list })
-      })
-      .catch((err) => {
-        if (cancelled || reqRef.current !== id || sessionRef.current !== sessionId) return
-        setDirs({ '': 'error' })
-        store.notify('error', `读取目录失败：${(err as Error).message}`)
-      })
+    fetchRoot(id, sessionId)
     return () => {
-      cancelled = true
       reqRef.current++
       diffRequest.current++
     }
