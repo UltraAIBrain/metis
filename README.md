@@ -1,5 +1,7 @@
 # pi web workspace
 
+**English** | [简体中文](README.zh-CN.md)
+
 A standalone, dependency-free local web interface for the pi coding agent. It drives `pi --mode rpc` in your workspace and mirrors the session as a three-pane workspace: sessions on the left, transcript and run trajectory in the middle, tools on the right.
 
 It is a single self-contained project — it does not need the pi source tree, a build step, or any npm dependencies. The only thing it expects from pi is a runnable install (`~/.pi/agent/bin/pi-launcher.js` or `pi` on `PATH`).
