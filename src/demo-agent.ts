@@ -76,7 +76,8 @@ function assistantMessage(content: unknown[], extra: Record<string, unknown> = {
 export class DemoAgent {
 	readonly mode = "demo" as const;
 	readonly label = "演示模式";
-	readonly cwd: string;
+	readonly defaultCwd: string;
+	cwd: string;
 	readonly commands = COMMANDS;
 	readonly models = MODELS;
 	readonly log: string[] = [];
@@ -96,9 +97,15 @@ export class DemoAgent {
 	private lastRun = { tokens: 0, startedAt: 0, ms: 0 };
 
 	constructor(options: { cwd: string; onEvent: (record: Record0) => void }) {
+		this.defaultCwd = options.cwd;
 		this.cwd = options.cwd;
 		this.emit = options.onEvent;
 		this.seed();
+	}
+
+	/** Demo-only: follow the active workspace without rebuilding the scripted transcript. */
+	setCwd(cwd: string): void {
+		this.cwd = cwd;
 	}
 
 	private contextTokens(): number {
@@ -630,7 +637,7 @@ export class DemoAgent {
 			{
 				id: "demo-2",
 				path: "(demo-2)",
-				cwd: this.cwd,
+				cwd: this.defaultCwd,
 				title: "把 SSE 转发改成增量快照",
 				updatedAt: base - 1000 * 60 * 60 * 26,
 				messages: 42,
@@ -641,7 +648,7 @@ export class DemoAgent {
 			{
 				id: "demo-3",
 				path: "(demo-3)",
-				cwd: this.cwd,
+				cwd: this.defaultCwd,
 				title: "D1 里额度表的索引怎么加",
 				updatedAt: base - 1000 * 60 * 60 * 24 * 31,
 				messages: 18,

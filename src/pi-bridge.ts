@@ -172,17 +172,7 @@ export class PiBridge {
 		}
 
 		if (record.type === "extension_ui_request") {
-			const id = typeof record.id === "string" ? record.id : "";
-			const method = String(record.method ?? "");
-			if (id && method !== "notify" && method !== "setStatus" && method !== "setWidget") {
-				this.send({ type: "extension_ui_response", id, cancelled: true });
-				this.options.onEvent({
-					type: "web_notice",
-					level: "warn",
-					text: `扩展请求「${method || "unknown"}」无法在 Web 界面交互，已自动取消`,
-				});
-			}
-			this.pushLog(`extension ui request ignored: ${method}`);
+			this.options.onEvent(record);
 			return;
 		}
 
@@ -193,6 +183,11 @@ export class PiBridge {
 		const stdin = this.child?.stdin;
 		if (!stdin || stdin.destroyed) return;
 		stdin.write(`${JSON.stringify(record)}\n`);
+	}
+
+	/** Answer an extension dialog request with the matching `id`. */
+	respondExtensionUi(id: string, response: Record<string, unknown>): void {
+		this.send({ type: "extension_ui_response", id, ...response });
 	}
 
 	command<T = Record<string, unknown>>(

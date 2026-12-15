@@ -1,10 +1,11 @@
 // Right rail: tabbed tool dock (文件 / 终端 / 会话信息) with a "开始" panel when no tabs are open.
-import { api, runTerminal } from "./api.js";
+import { api } from "./api.js";
 import { ctx } from "./context.js";
-import { icon } from "./icons.js";
+import { icon, piMark } from "./icons.js";
 import { copyWithToast, openMenu, toast } from "./overlays.js";
 import { store } from "./store.js";
-import { $, bytes, el, extension, formatNumber, formatPercent, formatTokens } from "./util.js";
+import { disposeTerminal, isTerminalBusy, mountTerminal, terminalHasHistory, terminalLabel } from "./terminal.js";
+import { $, bytes, el, extension, formatPercent, formatTokens, pathKey } from "./util.js";
 
 const TOOLS = {
 	files: { label: "文件浏览", icon: "folder" },
@@ -20,17 +21,43 @@ let dirLoading = false;
 let dirPromise = null;
 let fileFilter = "";
 let globalResults = null;
+let searchTruncated = false;
 let searchIndex = 0;
 let searchSeq = 0;
 const previewState = new Map();
-let termLines = [];
-let termInput = "";
-let termBusy = false;
-let termHistory = [];
-let termHistoryIndex = -1;
-let termOutputEl = null;
-let termCwd = "";
-let termShell = "";
+const treeNodes = new Map();
+let railWorkspaceKey = "";
+let workspaceEpoch = 0;
+
+/** Files, previews and search belong to one workspace; drop them when the active workspace changes. */
+function maybeResetWorkspace() {
+	const key = pathKey(store.workspace.cwd);
+	if (railWorkspaceKey === key) return;
+	const initial = railWorkspaceKey === "";
+	railWorkspaceKey = key;
+	workspaceEpoch += 1;
+	dirPath = "";
+	dirData = null;
+	dirLoading = false;
+	dirPromise = null;
+	fileFilter = "";
+	globalResults = null;
+	searchTruncated = false;
+	searchIndex = 0;
+	searchSeq += 1;
+	previewState.clear();
+	treeNodes.clear();
+	const tabs = store.ui.railTabs;
+	if (Array.isArray(tabs)) {
+		const filtered = tabs.filter((id) => !isPreviewTab(id));
+		if (filtered.length !== tabs.length) {
+			store.ui.railTabs = filtered;
+			if (isPreviewTab(store.ui.railActive)) store.ui.railActive = filtered[0] ?? null;
+		}
+		// A terminal that never ran a command should start in the new workspace; one with history keeps its shell.
+		if (!initial && store.ui.railTabs.includes("terminal") && !isTerminalBusy() && !terminalHasHistory()) disposeTerminal();
+	}
+}
 
 export function initRail() {
 	ctx.render.rail = renderRail;
@@ -70,7 +97,7 @@ function tabMeta(id) {
 	}
 	const meta = TOOLS[id];
 	if (!meta) return { label: id, icon: "file", title: id };
-	const label = id === "terminal" ? `终端 (${termShellLabel()})` : meta.label;
+	const label = id === "terminal" ? terminalLabel() : meta.label;
 	return { label, icon: meta.icon, title: label };
 }
 
@@ -102,6 +129,7 @@ export function closeRailTab(id) {
 	if (index < 0) return;
 	tabs.splice(index, 1);
 	if (isPreviewTab(id)) previewState.delete(previewPathOf(id));
+	if (id === "terminal") disposeTerminal();
 	if (store.ui.railActive === id) {
 		store.ui.railActive = tabs[index] ?? tabs[index - 1] ?? null;
 	}
@@ -141,6 +169,7 @@ function openAddMenu(anchor) {
 export function renderRail() {
 	const root = $("#rail");
 	if (!root) return;
+	maybeResetWorkspace();
 	root.classList.toggle("collapsed", store.ui.railCollapsed);
 	if (store.ui.railCollapsed) {
 		root.replaceChildren();
@@ -151,7 +180,7 @@ export function renderRail() {
 	if (!active) {
 		root.replaceChildren(
 			el("div", { class: "rail-head rail-head-start" }, [
-				el("div", { class: "rail-title", text: "开始" }),
+				el("div", { class: "rail-title" }, [el("span", { class: "rail-title-icon", html: icon("sparkles", 13) }), el("span", { text: "开始" })]),
 				el("button", { class: "icon-btn", type: "button", title: "收起面板", html: icon("panel-right", 15), onclick: () => toggleRail() }),
 			]),
 			renderStart(),
@@ -169,11 +198,12 @@ export function renderRail() {
 			const tab = el(
 				"div",
 				{
-					class: `rail-tab${selected ? " active" : ""}${id === "terminal" && termBusy ? " running" : ""}${isPreviewTab(id) ? " preview" : ""}`,
+					class: `rail-tab${selected ? " active" : ""}${id === "terminal" && isTerminalBusy() ? " running" : ""}${isPreviewTab(id) ? " preview" : ""}`,
 					role: "tab",
 					tabindex: "0",
 					title: meta.title,
 					"aria-selected": selected ? "true" : "false",
+					dataset: { tab: id },
 					onclick: () => activateTab(id),
 					onkeydown: (event) => {
 						if (event.key === "Enter" || event.key === " ") {
@@ -213,7 +243,7 @@ export function renderRail() {
 		body = renderFiles();
 		if (!dirData && !dirLoading) void loadDir(dirPath);
 	} else if (active === "terminal") {
-		body = renderTerminal();
+		body = mountTerminal();
 	} else if (isPreviewTab(active)) {
 		const path = previewPathOf(active);
 		body = renderPreview(path);
@@ -222,12 +252,25 @@ export function renderRail() {
 		body = renderInfo();
 	}
 	const focus = active === "files" ? captureSearchFocus() : null;
+	const activeNode = document.activeElement;
+	const termFocus = active === "terminal" && activeNode?.id === "termInput" ? { start: activeNode.selectionStart, end: activeNode.selectionEnd } : null;
+	const termScroll = active === "terminal" ? body?.querySelector?.(".term")?.scrollTop ?? null : null;
 	root.replaceChildren(header, body);
 	if (focus) restoreSearchFocus(focus);
-
-	if (active === "terminal") {
-		termOutputEl = $("#termOut");
-		scrollTerm();
+	if (termFocus) {
+		const input = $("#termInput");
+		if (input) {
+			input.focus();
+			try {
+				input.setSelectionRange(termFocus.start ?? input.value.length, termFocus.end ?? input.value.length);
+			} catch {
+				// ignore selection errors
+			}
+		}
+	}
+	if (active === "terminal" && termScroll !== null) {
+		const termEl = body?.querySelector?.(".term");
+		if (termEl) termEl.scrollTop = termScroll;
 	}
 }
 
@@ -251,16 +294,15 @@ function restoreSearchFocus(state) {
 // ------------------------------------------------------------------ start panel
 
 function renderStart() {
-	const model = store.state.model;
 	const cards = [
-		{ icon: "folder-open", cls: "browse", title: "文件浏览", desc: "浏览目录、搜索并引用工作区文件", kbd: "Ctrl P", act: () => void openWorkspaceFiles() },
-		{ icon: "terminal", cls: "terminal", title: "新建终端", desc: "在标签页中运行命令", kbd: "Ctrl `", act: () => openRailTab("terminal") },
+		{ icon: "folder-open", cls: "browse", title: "工作区文件", desc: "浏览目录、搜索并引用工作区文件", kbd: "Ctrl P", act: () => void openWorkspaceFiles() },
+		{ icon: "terminal", cls: "terminal", title: "新建终端", desc: "在持久终端中运行命令", kbd: "Ctrl `", act: () => openRailTab("terminal") },
 		{ icon: "chart", cls: "info", title: "会话信息", desc: "统计、导出、压缩与重命名", kbd: "", act: () => openRailTab("info") },
-		{ icon: "grid", cls: "tools", title: "更多工具", desc: "技能指令、插件、设置与诊断", kbd: "", act: () => ctx.actions.openMoreTools() },
+		{ icon: "grid", cls: "tools", title: "更多工具", desc: "技能指令、插件与设置", kbd: "", act: () => ctx.actions.openMoreTools() },
 	];
 
-	return el("div", { class: "rail-body" }, [
-		el("div", { class: "start-hero" }, [el("div", { class: "hero-ring", html: icon("pencil", 19) })]),
+	return el("div", { class: "rail-body rail-body-start" }, [
+		el("div", { class: "quick-mark", html: piMark(52) }),
 		el(
 			"div",
 			{ class: "quick-list" },
@@ -272,32 +314,6 @@ function renderStart() {
 				]),
 			),
 		),
-		el("div", { class: "rail-section" }, [
-			el("div", { class: "rail-section-head" }, [el("span", { text: "当前会话" }), el("span", { class: "spacer" })]),
-			el("div", { class: "big-stat" }, [
-				el("div", { class: "stat-tile" }, [
-					el("b", { text: formatNumber(store.stats?.contextUsage?.tokens ?? 0) }),
-					el("small", { text: "上下文 tok" }),
-				]),
-				el("div", { class: "stat-tile" }, [
-					el("b", { text: String(store.stats?.toolCalls ?? 0) }),
-					el("small", { text: "工具调用" }),
-				]),
-				el("div", { class: "stat-tile" }, [
-					el("b", { text: formatPercent(store.stats?.contextUsage?.percent ?? 0) }),
-					el("small", { text: "上下文占比" }),
-				]),
-			]),
-		]),
-		el("div", { class: "rail-section" }, [
-			el("div", { class: "rail-section-head" }, [el("span", { text: "环境" }), el("span", { class: "spacer" })]),
-			el("div", { class: "info-card" }, [
-				infoRow("模型", model ? `${model.name ?? model.id}` : "未选择", model?.provider),
-				infoRow("思考", String(store.state.thinkingLevel ?? "—")),
-				infoRow("工作区", store.workspace.cwd || "—", null, true),
-				infoRow("连接", store.mode === "demo" ? "演示模式" : "已连接 pi"),
-			]),
-		]),
 	]);
 }
 
@@ -334,26 +350,84 @@ function parentPath() {
 
 // ------------------------------------------------------------------ files tab
 
+function getTreeNode(path) {
+	let node = treeNodes.get(path);
+	if (!node) {
+		node = { expanded: false, status: "idle", entries: [], error: "" };
+		treeNodes.set(path, node);
+	}
+	return node;
+}
+
 function loadDir(path) {
+	const gen = workspaceEpoch;
 	dirLoading = true;
 	dirPromise = (async () => {
 		try {
 			const result = await api.files(path || "");
+			if (gen !== workspaceEpoch) return;
 			dirData = result;
 			dirPath = result.path === "." ? "" : result.path;
+			treeNodes.clear();
 			fileFilter = "";
 			globalResults = null;
+			searchTruncated = false;
 			searchIndex = 0;
 			searchSeq += 1;
 			renderRail();
 		} catch (error) {
-			toast(`读取目录失败：${error.message}`, "error");
+			if (gen === workspaceEpoch) toast(`读取目录失败：${error.message}`, "error");
 		} finally {
-			dirLoading = false;
-			dirPromise = null;
+			if (gen === workspaceEpoch) {
+				dirLoading = false;
+				dirPromise = null;
+			}
 		}
 	})();
 	return dirPromise;
+}
+
+function fetchChildren(path, node) {
+	node.status = "loading";
+	node.error = "";
+	return api
+		.files(path)
+		.then((result) => {
+			node.status = "ready";
+			node.entries = Array.isArray(result.entries) ? result.entries : [];
+		})
+		.catch((error) => {
+			node.status = "error";
+			node.entries = [];
+			node.error = error.message || String(error);
+		});
+}
+
+async function toggleFolder(entry) {
+	const node = getTreeNode(entry.path);
+	node.expanded = !node.expanded;
+	if (!node.expanded || node.status === "ready" || node.status === "loading") {
+		renderFileList();
+		return;
+	}
+	const pending = fetchChildren(entry.path, node);
+	renderFileList();
+	await pending;
+	renderFileList();
+}
+
+async function refreshTree() {
+	const expanded = [...treeNodes.entries()].filter(([, node]) => node.expanded).map(([path]) => path);
+	await loadDir(dirPath);
+	if (!expanded.length) return;
+	await Promise.all(
+		expanded.map((path) => {
+			const node = getTreeNode(path);
+			node.expanded = true;
+			return fetchChildren(path, node);
+		}),
+	);
+	if ($("#fileList")) renderFileList();
 }
 
 const runSearch = debounceLocal(async () => {
@@ -364,11 +438,13 @@ const runSearch = debounceLocal(async () => {
 		const result = await api.searchFiles(query);
 		if (seq !== searchSeq) return;
 		globalResults = result.files ?? [];
+		searchTruncated = Boolean(result.truncated);
 		searchIndex = 0;
 		renderFileList();
 	} catch (error) {
 		if (seq !== searchSeq) return;
 		globalResults = [];
+		searchTruncated = false;
 		renderFileList();
 		toast(`搜索失败：${error.message}`, "error");
 	}
@@ -392,7 +468,7 @@ function renderFiles() {
 				type: "button",
 				title: "刷新目录",
 				html: icon("refresh", 14),
-				onclick: () => void loadDir(dirPath),
+				onclick: () => void refreshTree(),
 			}),
 		]),
 	);
@@ -409,6 +485,7 @@ function renderFiles() {
 			fileFilter = event.target.value;
 			searchIndex = 0;
 			globalResults = null;
+			searchTruncated = false;
 			if (fileFilter.trim().length >= 1) {
 				renderFileList();
 				void runSearch();
@@ -436,6 +513,7 @@ function renderFiles() {
 				event.stopPropagation();
 				fileFilter = "";
 				globalResults = null;
+				searchTruncated = false;
 				searchIndex = 0;
 				searchSeq += 1;
 				input.value = "";
@@ -460,6 +538,7 @@ function renderFiles() {
 					onclick: () => {
 						fileFilter = "";
 						globalResults = null;
+						searchTruncated = false;
 						searchIndex = 0;
 						searchSeq += 1;
 						input.value = "";
@@ -503,9 +582,223 @@ function syncSearchClear(input) {
 function renderFileList() {
 	const list = $("#fileList");
 	if (!list) return;
+	const active = document.activeElement;
+	const focusPath = active?.classList?.contains("file-row") && list.contains(active) ? active.dataset.path : null;
+	const scroller = list.closest(".rail-body");
+	const scrollTop = scroller?.scrollTop ?? 0;
 	list.replaceChildren(...currentRows());
+	if (scroller) scroller.scrollTop = scrollTop;
+	if (focusPath) {
+		const next = [...list.querySelectorAll(".file-row")].find((row) => row.dataset.path === focusPath);
+		next?.focus({ preventScroll: true });
+	}
 	const activeRow = list.querySelector(".file-row.active");
 	activeRow?.scrollIntoView({ block: "nearest" });
+}
+
+function fileTypeInfo(name) {
+	const lower = String(name ?? "").toLowerCase();
+	const base = lower.split("/").pop() ?? lower;
+	const ext = extension(lower);
+	if (base === ".gitignore" || base === ".gitattributes" || base === ".gitmodules") return { icon: "git-branch", tone: "git" };
+	if (base === ".env" || base.startsWith(".env.") || base === ".npmrc" || base === ".editorconfig") return { icon: "settings", tone: "config" };
+	switch (ext) {
+		case "js":
+		case "mjs":
+		case "cjs":
+		case "jsx":
+			return { label: "JS", tone: "js" };
+		case "ts":
+		case "tsx":
+		case "mts":
+		case "cts":
+			return { label: "TS", tone: "ts" };
+		case "json":
+		case "jsonc":
+			return { label: "{}", tone: "json" };
+		case "html":
+		case "htm":
+		case "xml":
+		case "vue":
+		case "svelte":
+			return { label: "<>", tone: "html" };
+		case "md":
+		case "mdx":
+		case "markdown":
+			return { icon: "info", tone: "md" };
+		case "css":
+		case "scss":
+		case "sass":
+		case "less":
+			return { label: "#", tone: "css" };
+		case "py":
+		case "pyw":
+			return { label: "PY", tone: "py" };
+		case "sh":
+		case "bash":
+		case "zsh":
+		case "fish":
+		case "ps1":
+		case "bat":
+		case "cmd":
+			return { icon: "terminal", tone: "shell" };
+		case "png":
+		case "jpg":
+		case "jpeg":
+		case "gif":
+		case "webp":
+		case "ico":
+		case "bmp":
+		case "svg":
+			return { icon: "image", tone: "image" };
+		case "yml":
+		case "yaml":
+		case "toml":
+		case "ini":
+		case "conf":
+		case "cfg":
+		case "lock":
+			return { icon: "settings", tone: "config" };
+		default:
+			return { icon: "file", tone: "file" };
+	}
+}
+
+function fileTypeIcon(name) {
+	const info = fileTypeInfo(name);
+	if (info.label) return el("span", { class: `file-ft file-ft-text ft-${info.tone}`, text: info.label, "aria-hidden": "true" });
+	return el("span", { class: `file-ft ft-${info.tone}`, html: icon(info.icon, 15), "aria-hidden": "true" });
+}
+
+function quoteButton(entry) {
+	return el("button", {
+		class: "file-quote",
+		type: "button",
+		title: "插入 @引用",
+		"aria-label": `插入 ${entry.path} 的引用`,
+		text: "@",
+		onclick: (event) => {
+			event.stopPropagation();
+			ctx.actions.insertText(`@${entry.path} `);
+		},
+		onkeydown: (event) => event.stopPropagation(),
+	});
+}
+
+function treeRow(entry) {
+	const name = entry.name ?? entry.path?.split("/").at(-1) ?? "";
+	if (entry.dir) {
+		const node = treeNodes.get(entry.path);
+		const expanded = Boolean(node?.expanded);
+		const loading = expanded && node?.status === "loading";
+		return el(
+			"div",
+			{
+				class: `file-row dir${expanded ? " expanded" : ""}${loading ? " loading" : ""}`,
+				role: "button",
+				tabindex: "0",
+				"aria-expanded": expanded ? "true" : "false",
+				dataset: { path: entry.path, kind: "dir" },
+				title: `${entry.path}\n单击展开 / 收起，双击进入目录`,
+				onclick: (event) => {
+					if (event.detail > 1) return;
+					void toggleFolder(entry);
+				},
+				ondblclick: (event) => {
+					event.preventDefault();
+					void loadDir(entry.path);
+				},
+				onkeydown: (event) => {
+					if (event.key === "Enter" || event.key === " ") {
+						event.preventDefault();
+						void toggleFolder(entry);
+					}
+				},
+			},
+			[
+				el("span", { class: "file-chevron", html: icon("chevron-right", 11) }),
+				el("span", { class: "file-folder", html: icon(expanded ? "folder-open" : "folder", 16) }),
+				el("span", { class: "name", text: name, title: name }),
+				quoteButton(entry),
+			],
+		);
+	}
+	return el(
+		"div",
+		{
+			class: "file-row file",
+			role: "button",
+			tabindex: "0",
+			dataset: { path: entry.path, kind: "file" },
+			title: `${entry.path}${entry.size ? ` · ${bytes(entry.size)}` : ""}`,
+			onclick: () => openPreviewTab(entry.path),
+			onkeydown: (event) => {
+				if (event.key === "Enter" || event.key === " ") {
+					event.preventDefault();
+					openPreviewTab(entry.path);
+				}
+			},
+		},
+		[
+			el("span", { class: "file-dot" }),
+			fileTypeIcon(name),
+			el("span", { class: "name", text: name, title: name }),
+			quoteButton(entry),
+		],
+	);
+}
+
+function renderTree(entries) {
+	const nodes = [];
+	for (const entry of entries) {
+		nodes.push(treeRow(entry));
+		if (!entry.dir) continue;
+		const node = treeNodes.get(entry.path);
+		if (!node?.expanded) continue;
+		const children = el("div", { class: "file-children", role: "group" });
+		if (node.status === "loading" || node.status === "idle") {
+			children.append(el("div", { class: "tree-note", text: "加载中…" }));
+		} else if (node.status === "error") {
+			children.append(el("div", { class: "tree-note error", text: `读取失败：${node.error}` }));
+		} else if (!node.entries.length) {
+			children.append(el("div", { class: "tree-note", text: "空文件夹" }));
+		} else {
+			children.append(...renderTree(node.entries));
+		}
+		nodes.push(children);
+	}
+	return nodes;
+}
+
+function searchRow(entry, active) {
+	const path = entry.path ?? entry.name ?? "";
+	const name = entry.name ?? baseName(path);
+	const isDir = Boolean(entry.dir);
+	return el(
+		"div",
+		{
+			class: `file-row ${isDir ? "result-dir" : "file"} result${active ? " active" : ""}`,
+			role: "button",
+			tabindex: "0",
+			"aria-selected": active ? "true" : null,
+			dataset: { path },
+			title: isDir ? `进入 ${path}` : `${path}${entry.size ? ` · ${bytes(entry.size)}` : ""}`,
+			onclick: () => (isDir ? void loadDir(path) : openPreviewTab(path)),
+			onkeydown: (event) => {
+				if (event.key === "Enter" || event.key === " ") {
+					event.preventDefault();
+					if (isDir) void loadDir(path);
+					else openPreviewTab(path);
+				}
+			},
+		},
+		[
+			el("span", { class: "file-dot" }),
+			isDir ? el("span", { class: "file-folder", html: icon("folder", 16) }) : fileTypeIcon(name),
+			el("span", { class: "name", text: path, title: path }),
+			quoteButton(entry),
+		],
+	);
 }
 
 function currentRows() {
@@ -513,46 +806,20 @@ function currentRows() {
 	if (query) {
 		if (!globalResults) return [el("div", { class: "rail-empty", text: "搜索中…" })];
 		if (!globalResults.length) return [el("div", { class: "rail-empty", text: `没有匹配“${query}”的文件` })];
-		return fileRows(globalResults, true, searchIndex);
-	}
-	return fileRows(dirData?.entries ?? [], false);
-}
-
-function fileRows(entries, absolute, activeIndex = -1) {
-	if (!entries.length) return [el("div", { class: "rail-empty", text: "这里是空的" })];
-	return entries.map((entry, index) => {
-		const kind = entry.dir ? "dir" : "file";
-		const name = entry.name ?? entry.path?.split("/").at(-1) ?? "";
-		const iconName = entry.dir ? "folder" : fileIconFor(name);
-		const active = index === activeIndex;
-		return el(
-			"div",
-			{
-				class: `file-row ${kind}${active ? " active" : ""}`,
-				role: "button",
-				tabindex: "0",
-				"aria-selected": active ? "true" : null,
-				title: entry.dir ? `进入 ${entry.path}` : `在新标签页预览 ${entry.path}`,
-				onclick: () => (entry.dir ? void loadDir(entry.path) : openPreviewTab(entry.path)),
-				onkeydown: (event) => {
-					if (event.key === "Enter") entry.dir ? void loadDir(entry.path) : openPreviewTab(entry.path);
-				},
-			},
-			[
-				el("span", { html: icon(iconName, 14) }),
-				el("span", { class: "name", text: absolute ? entry.path : name }),
-				el("span", {
-					class: "ins",
-					text: "@引用",
-					onclick: (event) => {
-						event.stopPropagation();
-						ctx.actions.insertText(`@${entry.path} `);
-					},
+		const rows = globalResults.map((entry, index) => searchRow(entry, index === searchIndex));
+		if (searchTruncated) {
+			rows.push(
+				el("div", {
+					class: "rail-note",
+					text: "工作区文件超过当前索引上限，搜索结果可能不完整；可用 PI_WEB_FILE_INDEX_MAX 调高上限。",
 				}),
-				!entry.dir && entry.size ? el("span", { class: "size", text: bytes(entry.size) }) : null,
-			],
-		);
-	});
+			);
+		}
+		return rows;
+	}
+	const entries = dirData?.entries ?? [];
+	if (!entries.length) return [el("div", { class: "rail-empty", text: "这里是空的" })];
+	return renderTree(entries);
 }
 
 // ------------------------------------------------------------------ file preview tab
@@ -561,15 +828,19 @@ async function loadPreview(path, force = false) {
 	const existing = previewState.get(path);
 	if (existing && existing.status === "loading" && !force) return;
 	if (existing && existing.status === "ready" && !force) return;
+	const gen = workspaceEpoch;
 	previewState.set(path, { status: "loading" });
 	const id = previewTabId(path);
 	if (store.ui.railActive === id && !store.ui.railCollapsed) renderRail();
 	try {
 		const result = await api.fileContent(path);
+		if (gen !== workspaceEpoch) return;
 		previewState.set(path, { status: "ready", text: result.text, size: result.size, lines: result.text.split("\n").length });
 	} catch (error) {
+		if (gen !== workspaceEpoch) return;
 		previewState.set(path, { status: "error", error: error.message });
 	}
+	if (gen !== workspaceEpoch) return;
 	if (store.ui.railActive === id && !store.ui.railCollapsed) renderRail();
 }
 
@@ -618,135 +889,6 @@ function renderPreview(path) {
 	return body;
 }
 
-// ------------------------------------------------------------------ terminal tab
-
-function termShellLabel() {
-	if (termShell) return termShell;
-	const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-	return /Windows/i.test(ua) ? "cmd.exe" : "bash";
-}
-
-function termBannerPath() {
-	return termCwd || displayPath(dirPath);
-}
-
-function renderTerminal() {
-	const body = el("div", { class: "rail-body rail-body-term" });
-	const toolbar = el("div", { class: "tab-toolbar" }, [
-		el("span", { class: "tab-toolbar-title" }, [
-			el("span", { class: "tab-toolbar-icon", html: icon("terminal", 13) }),
-			el("span", { text: termShellLabel() }),
-		]),
-		el("span", { class: "spacer" }),
-		el("button", {
-			class: "copy-mini",
-			type: "button",
-			title: "清屏",
-			html: icon("trash", 13),
-			onclick: () => {
-				termLines = [];
-				renderRail();
-			},
-		}),
-	]);
-
-	const out = el("div", { class: "term-out", id: "termOut" });
-	out.append(
-		el("div", { class: "term-banner" }, [
-			el("div", { class: "term-banner-line" }, [el("b", { text: termShellLabel() }), el("span", { text: " · pi web terminal" })]),
-			el("div", { class: "term-banner-path", text: termBannerPath() }),
-		]),
-	);
-	for (const line of termLines) {
-		if (line.kind === "cmd") {
-			out.append(
-				el("div", {}, [el("span", { class: "prompt", text: "❯ " }), el("span", { class: "cmd", text: line.text })]),
-			);
-			continue;
-		}
-		out.append(el("span", { class: line.kind === "err" ? "err" : undefined, text: line.text }));
-	}
-	if (!termLines.length) {
-		out.append(el("div", { class: "term-hint", text: "输入命令，Enter 执行。命令不会进入模型上下文。" }));
-	}
-
-	const input = el("input", {
-		id: "termInput",
-		type: "text",
-		placeholder: termBusy ? "命令执行中…" : "输入命令，Enter 执行",
-		value: termInput,
-		disabled: termBusy,
-		oninput: (event) => {
-			termInput = event.target.value;
-		},
-		onkeydown: (event) => {
-			if (event.key === "Enter") {
-				event.preventDefault();
-				void submitTerminal();
-			} else if (event.key === "ArrowUp") {
-				event.preventDefault();
-				if (!termHistory.length) return;
-				termHistoryIndex = termHistoryIndex <= 0 ? termHistory.length - 1 : termHistoryIndex - 1;
-				termInput = termHistory[termHistoryIndex] ?? "";
-				renderRail();
-			} else if (event.key === "ArrowDown") {
-				event.preventDefault();
-				if (!termHistory.length) return;
-				termHistoryIndex = Math.min(termHistory.length - 1, termHistoryIndex + 1);
-				termInput = termHistory[termHistoryIndex] ?? "";
-				renderRail();
-			}
-		},
-	});
-
-	const inputRow = el("div", { class: "term-input" }, [el("span", { class: "ps1", text: "❯" }), input]);
-	body.append(toolbar, el("div", { class: "term-box", id: "termBox" }, [out, inputRow]));
-	return body;
-}
-
-function scrollTerm() {
-	if (termOutputEl) termOutputEl.scrollTop = termOutputEl.scrollHeight;
-}
-
-async function submitTerminal() {
-	if (termBusy) return;
-	const command = termInput.trim();
-	if (!command) return;
-	termInput = "";
-	termHistory.push(command);
-	termHistoryIndex = termHistory.length;
-	termLines.push({ kind: "cmd", text: command });
-	termBusy = true;
-	renderRail();
-	try {
-		await runTerminal(command, dirPath || "", {
-			onStart: (record) => {
-				termCwd = record.cwd ?? termCwd;
-				const shell = String(record.shell ?? "").split(/[\\/]/).pop();
-				if (shell) termShell = shell;
-			},
-			onOutput: (text, stream) => {
-				termLines.push({ kind: stream === "stderr" ? "err" : "out", text });
-				termOutputEl = $("#termOut");
-				if (termOutputEl) {
-					termOutputEl.append(el("span", { class: stream === "stderr" ? "err" : undefined, text }));
-					scrollTerm();
-				}
-			},
-			onExit: (code) => {
-				if (code !== 0 && code !== null) termLines.push({ kind: "err", text: `\n[exit ${code}]\n` });
-				else termLines.push({ kind: "out", text: "\n" });
-			},
-		});
-	} catch (error) {
-		termLines.push({ kind: "err", text: `${error.message}\n` });
-		toast(error.message, "error");
-	} finally {
-		termBusy = false;
-		renderRail();
-	}
-}
-
 // ------------------------------------------------------------------ info tab
 
 function renderInfo() {
@@ -767,6 +909,15 @@ function renderInfo() {
 				infoRow("助手", String(stats.assistantMessages ?? 0)),
 				infoRow("工具", `${stats.toolCalls ?? 0} 次调用 / ${stats.toolResults ?? 0} 结果`),
 				infoRow("缓存", `${formatTokens(tokens.cacheRead ?? 0).replace(" tok", "")} 读 / ${formatTokens(tokens.cacheWrite ?? 0).replace(" tok", "")} 写`),
+			]),
+		]),
+		el("div", { class: "rail-section" }, [
+			el("div", { class: "rail-section-head" }, [el("span", { text: "环境" }), el("span", { class: "spacer" })]),
+			el("div", { class: "info-card" }, [
+				infoRow("模型", store.state.model ? `${store.state.model.name ?? store.state.model.id}` : "未选择", store.state.model?.provider),
+				infoRow("思考", String(store.state.thinkingLevel ?? "—")),
+				infoRow("工作区", store.workspace.cwd || "—", null, true),
+				infoRow("连接", store.mode === "demo" ? "演示模式" : "已连接 pi"),
 			]),
 		]),
 		el("div", { class: "rail-section" }, [

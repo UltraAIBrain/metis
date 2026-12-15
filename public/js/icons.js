@@ -83,3 +83,23 @@ export function piMark(size = 28) {
 		<path d="M12.6 11.5v10.2M19.4 11.5v7.8c0 2.2 1.3 3 2.9 3" stroke="#fff" stroke-width="2.6" stroke-linecap="round" fill="none"/>
 	</svg>`;
 }
+
+/**
+ * Two-tone workspace folder: closed has a flat tabbed silhouette with a fold seam,
+ * open flares out with a lifted front flap and a stronger fill.
+ */
+export function folderGlyph(open, size = 19) {
+	if (open) {
+		return `<svg class="icon folder-glyph open" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+			<path d="M3.1 7.4A2.4 2.4 0 0 1 5.5 5h3.25c.62 0 1.2.24 1.64.66l1.25 1.24h6.56A2.4 2.4 0 0 1 20.6 9.3v1.35H3.1z" fill="currentColor" fill-opacity=".34"/>
+			<path d="M3.1 7.4A2.4 2.4 0 0 1 5.5 5h3.25c.62 0 1.2.24 1.64.66l1.25 1.24h6.56A2.4 2.4 0 0 1 20.6 9.3v1.35H3.1z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+			<path d="M5.7 10.65h14.45a1.55 1.55 0 0 1 1.5 1.94l-1.45 5.3a2.6 2.6 0 0 1-2.5 1.93H5.5a2.4 2.4 0 0 1-2.4-2.4v-5.27a1.5 1.5 0 0 1 1.5-1.5z" fill="currentColor" fill-opacity=".22"/>
+			<path d="M5.7 10.65h14.45a1.55 1.55 0 0 1 1.5 1.94l-1.45 5.3a2.6 2.6 0 0 1-2.5 1.93H5.5a2.4 2.4 0 0 1-2.4-2.4v-5.27a1.5 1.5 0 0 1 1.5-1.5z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+		</svg>`;
+	}
+	return `<svg class="icon folder-glyph closed" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+		<path d="M3.1 7A2.4 2.4 0 0 1 5.5 4.6h3.3c.64 0 1.25.25 1.7.7l1.15 1.15h6.85a2.4 2.4 0 0 1 2.4 2.4v8.05a2.4 2.4 0 0 1-2.4 2.4H5.5a2.4 2.4 0 0 1-2.4-2.4z" fill="currentColor" fill-opacity=".14"/>
+		<path d="M3.1 7A2.4 2.4 0 0 1 5.5 4.6h3.3c.64 0 1.25.25 1.7.7l1.15 1.15h6.85a2.4 2.4 0 0 1 2.4 2.4v8.05a2.4 2.4 0 0 1-2.4 2.4H5.5a2.4 2.4 0 0 1-2.4-2.4z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+		<path d="M3.7 9.45h16.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" opacity=".5"/>
+	</svg>`;
+}

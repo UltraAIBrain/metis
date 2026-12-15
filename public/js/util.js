@@ -21,6 +21,15 @@ export function el(tag, attrs = {}, children = []) {
 
 export const $ = (selector, root = document) => root.querySelector(selector);
 
+/** Normalized comparison key for filesystem paths (Windows-style case folding, slash unified). */
+export function pathKey(value) {
+	return String(value ?? "")
+		.replace(/\\/g, "/")
+		.replace(/\/+$/, "")
+		.replace(/\/{2,}/g, "/")
+		.toLowerCase();
+}
+
 export function escapeHtml(text) {
 	return String(text ?? "")
 		.replace(/&/g, "&amp;")

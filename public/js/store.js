@@ -5,6 +5,7 @@ export const store = {
 	mode: "demo",
 	binary: "",
 	workspace: { cwd: "", name: "pi", root: "" },
+	workspaces: [],
 	sessionDir: "",
 	state: {},
 	stats: {},
@@ -15,6 +16,8 @@ export const store = {
 	running: false,
 	metrics: { tokens: 0, runTokens: 0, runMs: 0, tokPerSec: 0, contextPercent: 0, turns: 0, steps: 0 },
 	policy: "full",
+	epoch: 0,
+	extensionRequests: [],
 	queue: { steering: [], followUp: [] },
 	live: { blocks: [], startedAt: 0, endedAt: 0, usage: null, source: null },
 	tools: new Map(),
@@ -26,19 +29,32 @@ export const store = {
 		railActive: null,
 		railCollapsed: false,
 		theme: localStorage.getItem("pi-web-theme") || "light",
+		fontScale: normalizeFontScale(localStorage.getItem("pi-web-font-scale")),
 		sidebarScope: localStorage.getItem("pi-web-scope") || "workspace",
-		sessionQuery: "",
+		sessionTree: {
+			query: "",
+			filter: "default",
+			collapsed: new Set(),
+		},
 		traceQuery: "",
 		traceLane: "all",
 		scrollToEntry: null,
 	},
 };
 
+function normalizeFontScale(value) {
+	const scale = Number(value);
+	return Number.isFinite(scale) && scale >= 0.85 && scale <= 1.45 ? scale : 1;
+}
+
 export function applySnapshot(payload) {
-	if (!payload) return;
+	if (!payload) return false;
+	if (Number.isFinite(payload.epoch) && payload.epoch < store.epoch) return false;
+	if (Number.isFinite(payload.epoch)) store.epoch = payload.epoch;
 	store.mode = payload.mode ?? store.mode;
 	store.binary = payload.binary ?? store.binary;
 	store.workspace = payload.workspace ?? store.workspace;
+	store.workspaces = Array.isArray(payload.workspaces) ? payload.workspaces : store.workspaces;
 	store.sessionDir = payload.sessionDir ?? store.sessionDir;
 	store.state = payload.state ?? {};
 	store.stats = payload.stats ?? {};
@@ -51,12 +67,14 @@ export function applySnapshot(payload) {
 	store.running = Boolean(payload.running);
 	store.metrics = payload.metrics ?? store.metrics;
 	if (payload.policy) store.policy = payload.policy;
+	store.extensionRequests = Array.isArray(payload.extensionRequests) ? payload.extensionRequests : [];
 	if (Array.isArray(payload.log)) store.log = payload.log;
 	if (!keepLive) {
 		store.live = { blocks: [], startedAt: 0, endedAt: 0, usage: null, source: null };
 		store.tools.clear();
 	}
 	store.ready = true;
+	return true;
 }
 
 export function currentModel() {
@@ -168,6 +186,12 @@ export function setTheme(theme) {
 	store.ui.theme = theme;
 	document.documentElement.dataset.theme = theme;
 	localStorage.setItem("pi-web-theme", theme);
+}
+
+export function setFontScale(scale) {
+	store.ui.fontScale = normalizeFontScale(scale);
+	localStorage.setItem("pi-web-font-scale", String(store.ui.fontScale));
+	document.documentElement.style.setProperty("--font-scale", String(store.ui.fontScale));
 }
 
 export function setPolicy(policy) {

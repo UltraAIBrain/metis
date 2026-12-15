@@ -22,6 +22,7 @@ export function initChat() {
 	ctx.render.composer = renderComposer;
 	ctx.render.metrics = renderMetrics;
 	buildComposer();
+	setupJumpButton();
 	renderHeader();
 	renderTabs();
 	renderTranscript();
@@ -34,25 +35,36 @@ export function renderHeader() {
 	const root = $("#chatHead");
 	if (!root) return;
 	const title = sessionTitle();
+	const queue = (store.queue.steering?.length ?? 0) + (store.queue.followUp?.length ?? 0);
+	const tasks = (store.running ? 1 : 0) + queue;
+	const policyIcon = store.policy === "full" ? "lock" : store.policy === "readonly" ? "eye" : "list";
 	root.replaceChildren(
 		el("div", { class: "chat-title", title: "双击重命名会话", ondblclick: () => ctx.actions.renameSession() }, [
 			document.createTextNode(title),
 			el("span", { class: "title-pencil", html: icon("pencil", 12), style: { marginLeft: "6px", verticalAlign: "-1px", color: "var(--text-4)" } }),
 		]),
-		el("button", { class: "mode-pill", type: "button", onclick: (event) => ctx.actions.openPolicyMenu(event.currentTarget) }, [
+		el("button", { class: "mode-pill", type: "button", title: "切换运行策略", onclick: (event) => ctx.actions.openPolicyMenu(event.currentTarget) }, [
+			el("span", { class: "mode-icon", html: icon(policyIcon, 12) }),
 			el("span", { text: policyLabel() }),
-			el("span", { html: icon("chevron-down", 12) }),
+			el("span", { class: "mode-chevron", html: icon("chevron-down", 11) }),
 		]),
 		el("div", { class: "head-spacer" }),
 		el("div", { class: "head-actions" }, [
-			el("button", { class: "icon-btn", type: "button", title: "搜索当前会话", html: icon("search", 15), onclick: () => ctx.actions.openSearch() }),
-			el("button", {
-				class: "icon-btn",
-				type: "button",
-				title: "右侧面板",
-				html: icon("panel-right", 15),
-				onclick: () => ctx.actions.toggleRail(),
-			}),
+			tasks
+				? el(
+						"button",
+						{
+							class: `bg-task${store.running ? " running" : ""}`,
+							type: "button",
+							title: store.running ? "后台任务运行中，点击查看轨迹" : `${queue} 条消息排队中，点击查看轨迹`,
+							onclick: () => ctx.actions.setTab("trace"),
+						},
+						[
+							el("span", { class: "bg-task-dot" }),
+							el("span", { text: `后台任务 ${tasks}` }),
+						],
+					)
+				: null,
 			el("button", { class: "icon-btn", type: "button", title: "更多", html: icon("dots", 16), onclick: (event) => ctx.actions.openChatMenu(event.currentTarget) }),
 		]),
 	);
@@ -61,7 +73,6 @@ export function renderHeader() {
 export function renderTabs() {
 	const root = $("#tabs");
 	if (!root) return;
-	const turns = store.entries.filter((entry) => entry.type === "message" && entry.message?.role === "user").length;
 	const traceCount = store.entries.length + (store.live.blocks.length ? 1 : 0);
 	const chatTab = el("button", { class: `tab${store.ui.tab === "chat" ? " active" : ""}`, type: "button", onclick: () => ctx.actions.setTab("chat") }, [
 		el("span", { text: "对话" }),
@@ -70,7 +81,15 @@ export function renderTabs() {
 		el("span", { text: "轨迹" }),
 		el("span", { class: "tab-count", text: String(traceCount) }),
 	]);
-	root.replaceChildren(chatTab, traceTab);
+	const moreTab = el("button", {
+		class: "tab-more",
+		type: "button",
+		title: "更多会话操作",
+		"aria-label": "更多会话操作",
+		html: icon("dots", 15),
+		onclick: (event) => ctx.actions.openChatMenu(event.currentTarget),
+	});
+	root.replaceChildren(chatTab, traceTab, moreTab);
 }
 
 export function updateTabsVisibility() {
@@ -156,13 +175,15 @@ export function buildItems() {
 				});
 			} else if (role === "assistant") {
 				const time = timestampOf(message.timestamp) || entryTime;
+				// pi stamps the assistant message when streaming starts; the entry timestamp marks when it settled.
+				const endTime = Math.max(time, entryTime || 0);
 				if (!group) {
 					group = {
 						kind: "assistant",
 						id: entry.id,
 						blocks: [],
 						startAt: lastUserAt || time,
-						endAt: time,
+						endAt: endTime,
 						usage: 0,
 						steps: 0,
 						model: message.model ? `${message.model}` : "",
@@ -174,7 +195,7 @@ export function buildItems() {
 				}
 				group.id = entry.id;
 				group.blocks.push(...(Array.isArray(message.content) ? message.content : []));
-				group.endAt = Math.max(group.endAt, time);
+				group.endAt = Math.max(group.endAt, endTime);
 				group.usage = Number(message.usage?.totalTokens ?? group.usage ?? 0);
 				group.steps = group.blocks.filter((block) => block.type === "toolCall").length;
 				if (message.stopReason && message.stopReason !== "toolUse") group.stopReason = message.stopReason;
@@ -237,11 +258,13 @@ export function renderTranscript() {
 	const root = $("#transcript");
 	if (!root) return;
 	const nearBottom = isNearBottom(root);
+	const previousTop = root.scrollTop;
 	const items = buildItems();
 
 	if (!items.length) {
 		root.replaceChildren(renderEmpty());
 		updateTabsVisibility();
+		updateJumpButton();
 		return;
 	}
 
@@ -254,7 +277,37 @@ export function renderTranscript() {
 	}
 	root.replaceChildren(thread);
 	updateTabsVisibility();
-	if (nearBottom) root.scrollTop = root.scrollHeight;
+	// Keep readers in place when a snapshot re-renders the thread; only follow new output when already at the bottom.
+	if (nearBottom) {
+		root.scrollTop = root.scrollHeight;
+		// The dock and fonts settle after the first paint; follow again once layout is final.
+		requestAnimationFrame(() => {
+			root.scrollTop = root.scrollHeight;
+			updateJumpButton();
+		});
+	} else root.scrollTop = previousTop;
+	updateJumpButton();
+}
+
+/** Floating "back to latest" button, shown when the transcript is scrolled away from the bottom. */
+function setupJumpButton() {
+	const view = $("#viewChat");
+	const transcript = $("#transcript");
+	if (!view || !transcript) return;
+	const button = el("button", { class: "jump-latest hidden", type: "button", title: "回到底部", "aria-label": "回到底部", html: icon("arrow-down", 15) });
+	button.addEventListener("click", () => {
+		transcript.scrollTo({ top: transcript.scrollHeight, behavior: "smooth" });
+	});
+	view.append(button);
+	transcript.addEventListener("scroll", updateJumpButton, { passive: true });
+	window.addEventListener("resize", updateJumpButton);
+}
+
+function updateJumpButton() {
+	const transcript = $("#transcript");
+	const button = $(".jump-latest");
+	if (!transcript || !button) return;
+	button.classList.toggle("hidden", isNearBottom(transcript, 96));
 }
 
 function renderEmpty() {
@@ -492,6 +545,7 @@ export function renderLive() {
 	if (meta) meta.innerHTML = metaHtml(live);
 	if (body) body.innerHTML = renderAssistantBody(live);
 	if (nearBottom) root.scrollTop = root.scrollHeight;
+	updateJumpButton();
 }
 
 // ------------------------------------------------------------------ delegation
@@ -605,13 +659,18 @@ function buildComposer() {
 		]),
 	]);
 
-	const statusbar = el("div", { class: "statusbar" }, [
-		el("span", { class: "group", id: "statTurns", text: "0 轮 0 步" }),
-		el("span", { class: "group", id: "statRate", text: "0 tok/s" }),
-		el("span", { class: "spacer" }),
-		el("span", { class: "group", id: "statTokens", text: "0 tok" }),
-		el("span", { class: "group", id: "statCache", text: "缓存命中 0%" }),
+	const statusGroup = (iconName, id, text) =>
 		el("span", { class: "group" }, [
+			el("span", { class: "stat-icon", html: icon(iconName, 11) }),
+			el("span", { id, text }),
+		]);
+	const statusbar = el("div", { class: "statusbar" }, [
+		statusGroup("list", "statTurns", "0 轮 0 步"),
+		statusGroup("zap", "statRate", "0 tok/s"),
+		statusGroup("cpu", "statTokens", "0 tok"),
+		statusGroup("sparkles", "statCache", "缓存命中 0%"),
+		el("span", { class: "group" }, [
+			el("span", { class: "stat-icon", html: icon("circle-dot", 11) }),
 			el("span", { class: "context-meter" }, [el("i", { id: "contextBar", style: { width: "0%" } })]),
 			el("span", { id: "statContext", text: "0%" }),
 		]),
@@ -624,6 +683,7 @@ function buildComposer() {
 
 	textarea.addEventListener("input", () => {
 		autosize();
+		syncSendState();
 		updateSuggestions();
 	});
 	textarea.addEventListener("keydown", onComposerKeydown);
@@ -661,6 +721,15 @@ function autosize() {
 	const { textarea } = composerRefs;
 	textarea.style.height = "auto";
 	textarea.style.height = `${Math.min(textarea.scrollHeight, 220)}px`;
+}
+
+/** Send is only meaningful with text or an attachment; keep the button state in sync with the draft. */
+function syncSendState() {
+	if (!composerRefs) return;
+	const { textarea, sendButton } = composerRefs;
+	const ready = textarea.value.trim().length > 0 || attachments.length > 0;
+	sendButton.disabled = !ready;
+	sendButton.title = ready ? "发送 (Enter)" : "输入内容后发送";
 }
 
 export function renderComposer() {
@@ -705,6 +774,7 @@ export function renderComposer() {
 			}),
 		);
 	}
+	syncSendState();
 }
 
 function levelLabel(level) {
@@ -788,6 +858,7 @@ function renderAttachments() {
 			]),
 		),
 	);
+	syncSendState();
 }
 
 // ------------------------------------------------------------------ send / abort
@@ -853,6 +924,7 @@ export function insertText(text) {
 	textarea.selectionStart = textarea.value.length;
 	textarea.selectionEnd = textarea.value.length;
 	autosize();
+	syncSendState();
 }
 
 export function clearDraft() {
@@ -861,6 +933,19 @@ export function clearDraft() {
 	attachments = [];
 	renderAttachments();
 	autosize();
+	syncSendState();
+}
+
+/** Replace the composer contents (extension `set_editor_text`). */
+export function setComposerText(text) {
+	if (!composerRefs) return;
+	const { textarea } = composerRefs;
+	textarea.value = String(text ?? "");
+	textarea.focus();
+	textarea.selectionStart = textarea.value.length;
+	textarea.selectionEnd = textarea.value.length;
+	autosize();
+	syncSendState();
 }
 
 export function focusComposer() {
@@ -899,6 +984,15 @@ const updateSuggestions = debounce(async () => {
 		return;
 	}
 	try {
+		if (!trigger.query) {
+			// Bare `@`: offer the top-level entries of the active workspace instead of an empty list.
+			const result = await api.files("");
+			const items = (result.entries ?? [])
+				.slice(0, 12)
+				.map((entry) => ({ label: entry.path, name: entry.name ?? entry.path, desc: entry.dir ? "目录" : "文件", value: `@${entry.path} `, icon: entry.dir ? "folder" : "file" }));
+			showSuggest(items, trigger, composer);
+			return;
+		}
 		const result = await api.searchFiles(trigger.query);
 		const items = (result.files ?? [])
 			.slice(0, 12)
@@ -991,6 +1085,7 @@ function applySuggest(index) {
 	textarea.selectionEnd = position;
 	closeSuggest();
 	autosize();
+	syncSendState();
 	if (suggestState.kind === "command") {
 		textarea.focus();
 	}

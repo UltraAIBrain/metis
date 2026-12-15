@@ -3,21 +3,21 @@ import { api, connectEvents } from "./api.js";
 import { actions } from "./actions.js";
 import { initChat, renderComposer, renderHeader, renderMetrics, renderTabs, renderTranscript, scheduleLiveRender, updateTabsVisibility } from "./chat.js";
 import { ctx } from "./context.js";
-import { icon, piMark } from "./icons.js";
+import { handleExtensionResolved, handleExtensionUi, syncExtensionRequests } from "./extensions.js";
+import { icon } from "./icons.js";
 import { initOverlays, openMenu, toast } from "./overlays.js";
 import { initRail, openRailTab, renderRail } from "./rail.js";
 import { initSidebar, renderSidebar } from "./sidebar.js";
 import {
 	applyAssistantUpdate,
 	applySnapshot,
-	modelLabel,
-	policyLabel,
 	registerTool,
 	resetLive,
+	setFontScale,
 	sessionTitle,
 	store,
 } from "./store.js";
-import { initTrace, renderTrace } from "./trace.js";
+import { initTrace, refreshTraceBody, renderTrace } from "./trace.js";
 import { $, el } from "./util.js";
 
 let connection = "connecting";
@@ -33,9 +33,11 @@ ctx.actions = actions;
 ctx.render.all = renderAll;
 ctx.render.allViews = updateTabsVisibility;
 ctx.render.tabs = renderTabs;
+ctx.render.chrome = renderTitlebarChrome;
 
 renderAll();
 wireTitlebar();
+wireSidebarResize();
 wireShortcuts();
 
 void bootstrap();
@@ -58,7 +60,7 @@ function setThemeEarly() {
 		store.ui.railActive = rail;
 	}
 	document.documentElement.dataset.theme = store.ui.theme === "dark" ? "dark" : "light";
-	store.ui.scopeAll = store.ui.sidebarScope === "all";
+	setFontScale(store.ui.fontScale);
 	if (window.innerWidth < 1100 && !params.has("rail")) store.ui.railCollapsed = true;
 	if (window.innerWidth < 880) document.addEventListener("DOMContentLoaded", () => document.querySelector("#sidebar")?.classList.add("hidden"));
 }
@@ -80,8 +82,6 @@ function renderAll() {
 // ------------------------------------------------------------------ titlebar
 
 function wireTitlebar() {
-	$("#brandMark").innerHTML = piMark(19);
-	document.getElementById("appMenuBtn")?.addEventListener("click", (event) => openAppMenu(event.currentTarget));
 	for (const button of document.querySelectorAll(".tb-menu")) {
 		button.addEventListener("click", (event) => {
 			const kind = button.dataset.menu;
@@ -100,22 +100,44 @@ function wireTitlebar() {
 	$("#railToggle")?.addEventListener("click", () => actions.toggleRail());
 }
 
+function wireSidebarResize() {
+	const resizer = $("#sidebarResizer");
+	const sidebar = $("#sidebar");
+	if (!resizer || !sidebar) return;
+	try {
+		const saved = Number(localStorage.getItem("pi-web-sidebar-width"));
+		if (Number.isFinite(saved) && saved >= 240) {
+			document.documentElement.style.setProperty("--sidebar-width", `${Math.min(saved, 560)}px`);
+		}
+	} catch {}
+	let startX = 0;
+	let startWidth = 0;
+	let width = 0;
+	const onMove = (event) => {
+		width = Math.min(560, Math.max(240, startWidth + event.clientX - startX));
+		document.body.classList.add("sidebar-resizing");
+		document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
+	};
+	const stop = () => {
+		document.removeEventListener("pointermove", onMove);
+		document.removeEventListener("pointerup", stop);
+		document.body.classList.remove("sidebar-resizing");
+		try {
+			localStorage.setItem("pi-web-sidebar-width", String(Math.round(width)));
+		} catch {}
+	};
+	resizer.addEventListener("pointerdown", (event) => {
+		startX = event.clientX;
+		startWidth = sidebar.getBoundingClientRect().width;
+		width = startWidth;
+		document.addEventListener("pointermove", onMove);
+		document.addEventListener("pointerup", stop);
+	});
+}
+
 function renderTitlebarChrome() {
 	const center = $("#tbCenter");
-	if (center) {
-		center.replaceChildren(
-			el("span", { class: "crumb" }, [
-				el("span", { html: icon("folder", 12) }),
-				el("span", { text: store.workspace.name || "workspace" }),
-			]),
-			el("span", { class: "sep", text: "›" }),
-			el("span", { class: "crumb", text: sessionTitle() }),
-			el("span", { class: "sep", text: "·" }),
-			el("span", { text: modelLabel() }),
-			el("span", { class: "sep", text: "·" }),
-			el("span", { text: policyLabel() }),
-		);
-	}
+	if (center) center.replaceChildren();
 	const themeButton = $("#themeToggle");
 	if (themeButton) themeButton.innerHTML = icon(store.ui.theme === "dark" ? "sun" : "moon", 15);
 	const sidebarButton = $("#sidebarToggle");
@@ -213,8 +235,10 @@ function wireShortcuts() {
 async function bootstrap() {
 	try {
 		const payload = await api.bootstrap();
-		applySnapshot(payload);
-		renderAll();
+		if (applySnapshot(payload)) {
+			renderAll();
+			syncExtensionRequests(store.extensionRequests);
+		}
 	} catch (error) {
 		setConnection("offline");
 		toast(`无法连接本地服务：${error.message}`, "error", 6000);
@@ -224,8 +248,9 @@ async function bootstrap() {
 async function reload() {
 	try {
 		const payload = await api.refresh();
-		applySnapshot(payload);
+		if (!applySnapshot(payload)) return;
 		renderAll();
+		syncExtensionRequests(store.extensionRequests);
 		toast("已重新读取 pi 状态", "success", 1600);
 	} catch (error) {
 		toast(error.message, "error");
@@ -236,20 +261,28 @@ const STATIC_RENDER = new URLSearchParams(location.search).has("static");
 if (!STATIC_RENDER) connectEvents({
 	onOpen: () => setConnection(store.mode === "demo" ? "demo" : "live"),
 	onSnapshot: (payload) => {
-		applySnapshot(payload);
+		if (!applySnapshot(payload)) return;
 		renderAll();
+		syncExtensionRequests(store.extensionRequests);
 		setConnection(payload.mode === "demo" ? "demo" : "live");
 	},
 	onAgent: (record) => handleAgentEvent(record),
 	onMetrics: (metrics) => {
+		if (Number.isFinite(metrics?.epoch) && metrics.epoch !== store.epoch) return;
 		store.metrics = metrics;
 		renderMetrics();
 	},
 	onNotice: (notice) => toast(notice.text, notice.level ?? "info"),
+	onExtensionUi: (payload) => {
+		if (Number.isFinite(payload?.epoch) && payload.epoch !== store.epoch) return;
+		handleExtensionUi(payload);
+	},
+	onExtensionResolved: (payload) => handleExtensionResolved(payload),
 	onDisconnect: () => setConnection("offline"),
 });
 
 function handleAgentEvent(record) {
+	if (Number.isFinite(record?.epoch) && record.epoch !== store.epoch) return;
 	switch (record.type) {
 		case "agent_start":
 			store.running = true;
@@ -257,6 +290,7 @@ function handleAgentEvent(record) {
 			store.live.startedAt = Date.now();
 			store.tools.clear();
 			renderComposer();
+			renderHeader();
 			renderTranscript();
 			renderTabs();
 			break;
@@ -285,6 +319,7 @@ function handleAgentEvent(record) {
 			applyAssistantUpdate(record.assistantMessageEvent);
 			if (record.usage) store.metrics = { ...store.metrics, runTokens: Number(record.usage.output ?? store.metrics.runTokens) };
 			scheduleLiveRender();
+			scheduleTraceRender();
 			break;
 		}
 		case "message_end": {
@@ -305,10 +340,12 @@ function handleAgentEvent(record) {
 		case "tool_execution_start":
 			registerTool(record.toolCallId, { status: "running", name: record.toolName, args: record.args, output: "" });
 			scheduleLiveRender();
+			scheduleTraceRender();
 			break;
 		case "tool_execution_update":
 			registerTool(record.toolCallId, { output: resultText(record.partialResult) });
 			scheduleLiveRender();
+			scheduleTraceRender();
 			break;
 		case "tool_execution_end":
 			registerTool(record.toolCallId, {
@@ -318,6 +355,7 @@ function handleAgentEvent(record) {
 				durationMs: record.durationMs,
 			});
 			scheduleLiveRender();
+			scheduleTraceRender();
 			renderMetrics();
 			break;
 		case "turn_end":
@@ -346,6 +384,7 @@ function handleAgentEvent(record) {
 				resetLive();
 			}
 			renderComposer();
+			renderHeader();
 			renderTranscript();
 			break;
 		}
@@ -355,6 +394,7 @@ function handleAgentEvent(record) {
 				followUp: Array.isArray(record.followUp) ? record.followUp : [],
 			};
 			renderComposer();
+			renderHeader();
 			break;
 		case "compaction_start":
 			toast("正在压缩上下文…", "info");
@@ -394,4 +434,14 @@ function resultText(result) {
 			.join("\n");
 	}
 	return "";
+}
+
+/** The trajectory tab mirrors the live run too; throttle re-renders while tokens stream in. */
+let traceRenderTimer = null;
+function scheduleTraceRender() {
+	if (store.ui.tab !== "trace" || traceRenderTimer) return;
+	traceRenderTimer = setTimeout(() => {
+		traceRenderTimer = null;
+		if (store.ui.tab === "trace") refreshTraceBody();
+	}, 250);
 }

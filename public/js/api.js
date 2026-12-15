@@ -27,16 +27,24 @@ export const api = {
 	setModel: (provider, modelId) =>
 		request("/api/model", { method: "POST", body: JSON.stringify({ provider, modelId }) }),
 	setThinking: (level) => request("/api/thinking", { method: "POST", body: JSON.stringify({ level }) }),
-	newSession: (name) => request("/api/session/new", { method: "POST", body: JSON.stringify({ name }) }),
+	newSession: (workspace, name) => request("/api/session/new", { method: "POST", body: JSON.stringify({ workspace, name }) }),
+	addWorkspace: (path) => request("/api/workspaces", { method: "POST", body: JSON.stringify({ path }) }),
+	removeWorkspace: (path) => request("/api/workspaces/remove", { method: "POST", body: JSON.stringify({ path }) }),
 	switchSession: (path) => request("/api/session/switch", { method: "POST", body: JSON.stringify({ path }) }),
 	renameSession: (name) => request("/api/session/rename", { method: "POST", body: JSON.stringify({ name }) }),
 	sessions: (all) => request(`/api/sessions${all ? "?all=1" : ""}`),
 	compact: () => request("/api/compact", { method: "POST", body: "{}" }),
 	exportHtml: () => request("/api/export", { method: "POST", body: "{}" }),
 	setPolicy: (policy) => request("/api/policy", { method: "POST", body: JSON.stringify({ policy }) }),
+	respondExtension: (body) => request("/api/extension/respond", { method: "POST", body: JSON.stringify(body) }),
 	files: (path) => request(`/api/files?path=${encodeURIComponent(path ?? ".")}`),
 	searchFiles: (query) => request(`/api/files/search?q=${encodeURIComponent(query)}`),
 	fileContent: (path) => request(`/api/files/content?path=${encodeURIComponent(path)}`),
+	terminalSession: (cwd) => request("/api/terminal/session", { method: "POST", body: JSON.stringify({ cwd: cwd ?? "" }) }),
+	terminalInterrupt: (sessionId) => request("/api/terminal/interrupt", { method: "POST", body: JSON.stringify({ sessionId }) }),
+	terminalClose: (sessionId) => request("/api/terminal/close", { method: "POST", body: JSON.stringify({ sessionId }) }),
+	terminalComplete: (sessionId, line, cursor) =>
+		request(`/api/terminal/complete?${new URLSearchParams({ sessionId: sessionId ?? "", line, cursor: String(cursor) }).toString()}`),
 	log: () => request("/api/log"),
 };
 
@@ -63,6 +71,12 @@ export function connectEvents(handlers = {}) {
 		source.addEventListener("notice", (event) => {
 			handlers.onNotice?.(JSON.parse(event.data));
 		});
+		source.addEventListener("extension_ui", (event) => {
+			handlers.onExtensionUi?.(JSON.parse(event.data));
+		});
+		source.addEventListener("extension_ui_resolved", (event) => {
+			handlers.onExtensionResolved?.(JSON.parse(event.data));
+		});
 		source.onerror = () => {
 			source?.close();
 			if (closed) return;
@@ -81,11 +95,11 @@ export function connectEvents(handlers = {}) {
 	};
 }
 
-export async function runTerminal(command, cwd, { onStart, onOutput, onExit } = {}) {
+export async function runTerminal(command, sessionId, { onStart, onOutput, onExit } = {}) {
 	const response = await fetch("/api/terminal", {
 		method: "POST",
 		headers: { "content-type": "application/json" },
-		body: JSON.stringify({ command, cwd }),
+		body: JSON.stringify({ command, sessionId: sessionId ?? "" }),
 	});
 	if (!response.ok) {
 		let message = `HTTP ${response.status}`;
@@ -113,11 +127,12 @@ export async function runTerminal(command, cwd, { onStart, onOutput, onExit } = 
 				try {
 					record = JSON.parse(line);
 				} catch {
+					index = buffer.indexOf("\n");
 					continue;
 				}
 				if (record.type === "start") onStart?.(record);
 				else if (record.type === "out") onOutput?.(record.text, record.stream);
-				else if (record.type === "exit") onExit?.(record.code);
+				else if (record.type === "exit") onExit?.(record);
 			}
 			index = buffer.indexOf("\n");
 		}

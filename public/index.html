@@ -12,17 +12,12 @@
 		<div class="app">
 			<header class="titlebar">
 				<div class="tb-left">
-					<button class="tb-brand" id="appMenuBtn" type="button" title="pi 菜单">
-						<span class="tb-brand-mark" id="brandMark"></span>
-						<span class="tb-brand-name">pi</span>
-					</button>
 					<button class="tb-menu" data-menu="app" type="button">应用</button>
 					<button class="tb-menu" data-menu="edit" type="button">编辑</button>
 					<button class="tb-menu" data-menu="view" type="button">视图</button>
 				</div>
 				<div class="tb-center" id="tbCenter"></div>
 				<div class="tb-right">
-					<span class="tb-status" id="connStatus"><i class="dot"></i><span>连接中…</span></span>
 					<button class="tb-icon" id="themeToggle" type="button" title="切换主题"></button>
 					<button class="tb-icon" id="sidebarToggle" type="button" title="切换侧边栏"></button>
 					<button class="tb-icon" id="railToggle" type="button" title="切换右侧面板"></button>
@@ -30,7 +25,8 @@
 			</header>
 
 			<div class="shell" id="shell">
-				<aside class="sidebar" id="sidebar"></aside>
+			<aside class="sidebar" id="sidebar"></aside>
+			<div class="sidebar-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度"></div>
 				<main class="main" id="main">
 					<header class="chat-head" id="chatHead"></header>
 					<nav class="tabs" id="tabs"></nav>

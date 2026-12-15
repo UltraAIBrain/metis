@@ -1,25 +1,33 @@
 // pi web workspace server: local HTTP + SSE in front of `pi --mode rpc`.
 // Zero runtime dependencies, runs on Node >= 22.19 via built-in type stripping.
-import { createReadStream } from "node:fs";
+import { accessSync, constants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { DemoAgent } from "./demo-agent.ts";
-import { type PiRecord, PiBridge, resolvePiLaunch } from "./pi-bridge.ts";
+import { type LaunchSpec, type PiRecord, PiBridge, resolvePiLaunch } from "./pi-bridge.ts";
 import { listSessions, sessionsRoot, type SessionSummary } from "./sessions.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(HERE, "..");
 const PUBLIC_DIR = join(APP_DIR, "public");
 const WORKSPACE = resolve(process.env.PI_WEB_CWD ?? process.cwd());
+const WORKSPACE_CONFIG = process.env.PI_WEB_WORKSPACES_FILE ?? join(homedir(), ".pi", "agent", "pi-web-workspaces.json");
 const PORT = Number(process.env.PORT ?? 4321);
 const HOST = process.env.HOST ?? "127.0.0.1";
 const FORCE_DEMO = process.argv.includes("--demo") || process.env.PI_WEB_DEMO === "1";
 const MAX_BODY = 32 * 1024 * 1024;
 const BIND_ALL = HOST === "0.0.0.0" || HOST === "::";
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]", HOST.toLowerCase()]);
+const AUTH_DISABLED = ["0", "false", "off", "no"].includes(String(process.env.PI_WEB_AUTH ?? "1").trim().toLowerCase());
+const AUTH_ENABLED = !AUTH_DISABLED;
+const AUTH_TOKEN = String(process.env.PI_WEB_TOKEN ?? "").trim() || (AUTH_ENABLED ? randomBytes(24).toString("base64url") : "");
+const AUTH_COOKIE = "pi_web_auth";
 
 type Json = Record<string, unknown>;
 
@@ -46,6 +54,71 @@ interface Metrics {
 const sseClients = new Set<ServerResponse>();
 const log: string[] = [];
 
+// ---------------------------------------------------------------- workspaces
+
+interface WorkspaceInfo {
+	cwd: string;
+	name: string;
+	isDefault: boolean;
+	exists: boolean;
+}
+
+function workspaceKey(value: string): string {
+	const resolved = resolve(value);
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function readAddedWorkspaces(): string[] {
+	try {
+		const raw = JSON.parse(readFileSync(WORKSPACE_CONFIG, "utf8")) as unknown;
+		const list = Array.isArray(raw) ? raw : Array.isArray((raw as Json)?.workspaces) ? ((raw as Json).workspaces as unknown[]) : [];
+		const seen = new Set([workspaceKey(WORKSPACE)]);
+		const out: string[] = [];
+		for (const item of list) {
+			if (typeof item !== "string" || !item.trim()) continue;
+			const resolved = resolve(item);
+			const key = workspaceKey(resolved);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			out.push(resolved);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+
+let addedWorkspaces = readAddedWorkspaces();
+
+function writeAddedWorkspaces(): void {
+	mkdirSync(dirname(WORKSPACE_CONFIG), { recursive: true });
+	writeFileSync(WORKSPACE_CONFIG, `${JSON.stringify({ workspaces: addedWorkspaces }, null, 2)}\n`, "utf8");
+}
+
+function listWorkspaces(): WorkspaceInfo[] {
+	const items: WorkspaceInfo[] = [{ cwd: WORKSPACE, name: basename(WORKSPACE) || WORKSPACE, isDefault: true, exists: existsSync(WORKSPACE) }];
+	for (const cwd of addedWorkspaces) {
+		let exists = false;
+		try {
+			exists = statSync(cwd).isDirectory();
+		} catch {
+			// directory was removed or is unreadable
+		}
+		items.push({ cwd, name: basename(cwd) || cwd, isDefault: false, exists });
+	}
+	return items;
+}
+
+function workspaceDisplayName(cwd: string): string {
+	return listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(cwd))?.name ?? (basename(cwd) || cwd);
+}
+
+function expandHomePath(value: string): string {
+	if (value === "~") return homedir();
+	if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
+	return value;
+}
+
 function note(message: string, level: "info" | "warn" | "error" = "info"): void {
 	const line = `${new Date().toISOString()} ${level} ${message}`;
 	log.push(line);
@@ -68,6 +141,9 @@ class WorkspaceHub {
 	mode: "live" | "demo" = "demo";
 	binary = "";
 	agent: PiBridge | DemoAgent | null = null;
+	/** Workspace of the active session; also the root for files, search and new terminals. */
+	workspaceCwd = WORKSPACE;
+	private launch: LaunchSpec | null = null;
 	state: Json = {};
 	models: unknown[] = [];
 	commands: unknown[] = [];
@@ -76,6 +152,13 @@ class WorkspaceHub {
 	sessions: SessionSummary[] = [];
 	running = false;
 	policy: "full" | "readonly" | "plan" = "full";
+	private sessionEpoch = 0;
+	private sessionOpsInFlight = 0;
+	private sessionQueue: Promise<void> = Promise.resolve();
+	private readonly pendingUi = new Map<
+		string,
+		{ id: string; method: string; request: PiRecord; timer: NodeJS.Timeout | null }
+	>();
 	private runStartedAt = 0;
 	private runOutputTokens = 0;
 	private steps = 0;
@@ -110,11 +193,11 @@ class WorkspaceHub {
 		await this.refreshBootstrap();
 	}
 
-	private async startBridge(launch: ReturnType<typeof resolvePiLaunch>, extraArgs: string[]): Promise<boolean> {
+	private async startBridge(launch: ReturnType<typeof resolvePiLaunch>, extraArgs: string[], cwd = WORKSPACE): Promise<boolean> {
 		if (!launch) return false;
 		const bridge = new PiBridge(
 			{
-				cwd: WORKSPACE,
+				cwd,
 				extraArgs,
 				onEvent: (record) => this.onAgentEvent(record),
 				onExit: ({ code }) => {
@@ -131,7 +214,8 @@ class WorkspaceHub {
 			this.agent = bridge;
 			this.mode = "live";
 			this.binary = launch.label;
-			note(`connected to pi (${launch.label}) in ${WORKSPACE}`);
+			this.launch = launch;
+			note(`connected to pi (${launch.label}) in ${cwd}`);
 			const state = await bridge.command("get_state", {}, 12_000);
 			if (!state) throw new Error("pi did not answer get_state");
 			return true;
@@ -146,10 +230,18 @@ class WorkspaceHub {
 	/** Demo-only: rebuild the scripted agent so the seeded conversation is reproducible. */
 	async resetDemo(): Promise<void> {
 		if (this.mode !== "demo") return;
+		this.sessionEpoch += 1;
+		this.cancelPendingExtensionUi("demo-reset");
 		const previous = this.agent;
 		await previous?.dispose();
-		this.agent = new DemoAgent({ cwd: WORKSPACE, onEvent: (record) => this.onAgentEvent(record) });
+		this.agent = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
 		this.running = false;
+		this.stopMetricsLoop();
+		if (this.snapshotTimer) {
+			clearTimeout(this.snapshotTimer);
+			this.snapshotTimer = null;
+		}
+		this.snapshotDueAt = 0;
 		this.state = {};
 		this.stats = {};
 		this.entries = [];
@@ -157,10 +249,19 @@ class WorkspaceHub {
 
 	private async fallbackToDemo(reason: string): Promise<void> {
 		if (this.mode === "demo") return;
+		this.sessionEpoch += 1;
+		this.cancelPendingExtensionUi("pi-exited");
 		const previous = this.agent;
 		this.mode = "demo";
 		this.binary = "scripted demo";
-		this.agent = new DemoAgent({ cwd: WORKSPACE, onEvent: (record) => this.onAgentEvent(record) });
+		this.agent = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
+		this.running = false;
+		this.stopMetricsLoop();
+		if (this.snapshotTimer) {
+			clearTimeout(this.snapshotTimer);
+			this.snapshotTimer = null;
+		}
+		this.snapshotDueAt = 0;
 		note(`fallback to demo: ${reason}`, "warn");
 		try {
 			await previous?.command("abort", {}, 5_000);
@@ -180,6 +281,7 @@ class WorkspaceHub {
 	}
 
 	async refreshBootstrap(): Promise<void> {
+		const epoch = this.sessionEpoch;
 		const state = await this.tryCommand<Json>("get_state", {}, 20_000);
 		const [stats, entries, models, commands] = await Promise.all([
 			this.tryCommand<Json>("get_session_stats"),
@@ -187,6 +289,7 @@ class WorkspaceHub {
 			this.tryCommand<{ models: unknown[] }>("get_available_models"),
 			this.tryCommand<{ commands: unknown[] }>("get_commands"),
 		]);
+		if (epoch !== this.sessionEpoch) return;
 		if (state) this.state = state;
 		if (stats) this.stats = stats;
 		if (entries) this.entries = entries.entries ?? [];
@@ -196,21 +299,45 @@ class WorkspaceHub {
 	}
 
 	async refreshSessions(): Promise<void> {
+		const epoch = this.sessionEpoch;
 		if (this.agent instanceof DemoAgent) {
 			this.sessions = this.agent.sessions();
 			return;
 		}
-		this.sessions = await listSessions(WORKSPACE, { all: false, limit: 60 });
+		const sessions = await this.collectSessions();
+		if (epoch !== this.sessionEpoch) return;
+		this.sessions = sessions;
 	}
 
-	async refreshSnapshot(): Promise<void> {
+	/** Sessions of every configured workspace, newest first. */
+	async collectSessions(): Promise<SessionSummary[]> {
+		const roots = new Map<string, string>();
+		for (const ws of listWorkspaces()) {
+			if (ws.exists) roots.set(workspaceKey(ws.cwd), ws.cwd);
+		}
+		const active = workspaceKey(this.workspaceCwd);
+		if (!roots.has(active)) roots.set(active, this.workspaceCwd);
+		const batches = await Promise.all(
+			[...roots.values()].map((cwd) =>
+				listSessions(cwd, { all: false, limit: 80 }).catch(() => [] as SessionSummary[]),
+			),
+		);
+		return batches
+			.flat()
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.slice(0, 300);
+	}
+
+	async refreshSnapshot(expectedEpoch = this.sessionEpoch): Promise<void> {
 		this.lastSnapshotAt = Date.now();
 		const state = await this.tryCommand<Json>("get_state", {}, 20_000);
 		const [stats, entries] = await Promise.all([this.tryCommand<Json>("get_session_stats"), this.tryCommand<{ entries: unknown[] }>("get_entries")]);
+		if (expectedEpoch !== this.sessionEpoch) return;
 		if (state) this.state = state;
 		if (stats) this.stats = stats;
 		if (entries) this.entries = entries.entries ?? [];
 		await this.refreshSessions();
+		if (expectedEpoch !== this.sessionEpoch) return;
 		sendSse("snapshot", this.snapshot());
 	}
 
@@ -218,7 +345,8 @@ class WorkspaceHub {
 		return {
 			mode: this.mode,
 			binary: this.binary,
-			workspace: { cwd: WORKSPACE, name: basename(WORKSPACE) },
+			workspace: { cwd: this.workspaceCwd, name: workspaceDisplayName(this.workspaceCwd) },
+			workspaces: listWorkspaces(),
 			state: this.state,
 			stats: this.stats,
 			entries: this.entries,
@@ -228,6 +356,8 @@ class WorkspaceHub {
 			running: this.running,
 			metrics: this.metrics(),
 			policy: this.policy,
+			epoch: this.sessionEpoch,
+			extensionRequests: [...this.pendingUi.values()].map((entry) => entry.request),
 			uptimeMs: Date.now() - this.startedAt,
 			sessionDir: sessionsRoot(),
 		};
@@ -258,6 +388,21 @@ class WorkspaceHub {
 	private lastRunMs = 0;
 
 	private onAgentEvent(record: PiRecord): void {
+		if (record.type === "extension_ui_request") {
+			if (this.sessionOpsInFlight > 0) {
+				// A dialog asked for by the old session must not block pi while we switch: cancel it.
+				const id = typeof record.id === "string" ? record.id : "";
+				const method = String(record.method ?? "");
+				const isDialog = method === "select" || method === "confirm" || method === "input" || method === "editor";
+				if (id && isDialog && this.agent instanceof PiBridge) this.agent.respondExtensionUi(id, { cancelled: true });
+				return;
+			}
+			this.handleExtensionUi(record);
+			return;
+		}
+		// Events emitted by the old session while a switch/new-session command is in flight
+		// belong to the epoch that was just replaced; dropping them keeps the new session clean.
+		if (this.sessionOpsInFlight > 0) return;
 		switch (record.type) {
 			case "agent_start":
 				this.running = true;
@@ -332,15 +477,15 @@ class WorkspaceHub {
 		}
 
 		if (record.type === "web_notice") return;
-		sendSse("agent", record);
+		sendSse("agent", { ...record, epoch: this.sessionEpoch });
 		if (record.type === "message_end" || record.type === "tool_execution_end") {
-			sendSse("metrics", this.metrics());
+			sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch });
 		}
 	}
 
 	private startMetricsLoop(): void {
 		this.stopMetricsLoop();
-		this.metricsTimer = setInterval(() => sendSse("metrics", this.metrics()), 500);
+		this.metricsTimer = setInterval(() => sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch }), 500);
 		this.metricsTimer.unref?.();
 	}
 
@@ -351,6 +496,7 @@ class WorkspaceHub {
 
 	private scheduleSnapshot(delay: number): void {
 		// Coalesce bursts, but let a shorter delay (agent_settled after agent_end) win.
+		const epoch = this.sessionEpoch;
 		if (this.snapshotTimer) {
 			if (!this.pendingSnapshotEarlier(delay)) return;
 			clearTimeout(this.snapshotTimer);
@@ -359,7 +505,7 @@ class WorkspaceHub {
 		this.snapshotTimer = setTimeout(() => {
 			this.snapshotTimer = null;
 			this.snapshotDueAt = 0;
-			void this.refreshSnapshot();
+			if (epoch === this.sessionEpoch) void this.refreshSnapshot(epoch);
 		}, Math.max(delay, 0));
 	}
 
@@ -369,7 +515,267 @@ class WorkspaceHub {
 		return this.snapshotDueAt > 0 && Date.now() + Math.max(delay, 0) < this.snapshotDueAt;
 	}
 
+	private handleExtensionUi(record: PiRecord): void {
+		const id = typeof record.id === "string" ? record.id : "";
+		const method = String(record.method ?? "");
+		if (!id) return;
+		if (method === "notify") {
+			const notifyType = String(record.notifyType ?? "info");
+			const level = notifyType === "error" ? "error" : notifyType === "warning" ? "warn" : "info";
+			sendSse("notice", { level, text: String(record.message ?? "") });
+			return;
+		}
+		if (method === "select" || method === "confirm" || method === "input" || method === "editor") {
+			const timeout = typeof record.timeout === "number" && record.timeout > 0 ? record.timeout : 0;
+			const timer = timeout
+				? setTimeout(() => {
+						const pending = this.pendingUi.get(id);
+						if (!pending) return;
+						if (pending.timer) clearTimeout(pending.timer);
+						this.pendingUi.delete(id);
+						sendSse("extension_ui_resolved", { id, timedOut: true });
+					}, timeout)
+				: null;
+			timer?.unref?.();
+			this.pendingUi.set(id, { id, method, request: record, timer });
+			sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
+			return;
+		}
+		// Fire-and-forget updates (setTitle, set_editor_text, setStatus, setWidget) are
+		// forwarded so the browser can apply the ones it supports.
+		sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
+	}
+
+	/** Answer a pending extension dialog. Returns why a response was not sent otherwise. */
+	respondExtensionUi(id: string, body: Json): "sent" | "missing" | "invalid" {
+		const entry = this.pendingUi.get(id);
+		if (!entry) return "missing";
+		let response: Json;
+		if (body.cancelled === true) {
+			response = { cancelled: true };
+		} else if (entry.method === "confirm" && typeof body.confirmed === "boolean") {
+			response = { confirmed: body.confirmed };
+		} else if ((entry.method === "select" || entry.method === "input" || entry.method === "editor") && typeof body.value === "string") {
+			response = { value: body.value };
+		} else {
+			return "invalid";
+		}
+		if (entry.timer) clearTimeout(entry.timer);
+		this.pendingUi.delete(id);
+		if (this.agent instanceof PiBridge) this.agent.respondExtensionUi(id, response);
+		sendSse("extension_ui_resolved", { id });
+		return "sent";
+	}
+
+	private cancelPendingExtensionUi(reason: string): void {
+		for (const [id, entry] of this.pendingUi) {
+			if (entry.timer) clearTimeout(entry.timer);
+			if (this.agent instanceof PiBridge) this.agent.respondExtensionUi(id, { cancelled: true });
+			sendSse("extension_ui_resolved", { id, reason });
+		}
+		this.pendingUi.clear();
+	}
+
+	private beginSessionChange(): number {
+		this.sessionEpoch += 1;
+		this.sessionOpsInFlight += 1;
+		this.running = false;
+		this.runOutputTokens = 0;
+		this.steps = 0;
+		this.stopMetricsLoop();
+		if (this.snapshotTimer) {
+			clearTimeout(this.snapshotTimer);
+			this.snapshotTimer = null;
+		}
+		this.snapshotDueAt = 0;
+		this.cancelPendingExtensionUi("session-changed");
+		// Do not let a snapshot served mid-switch pair old entries with the new epoch.
+		this.state = {};
+		this.stats = {};
+		this.entries = [];
+		return this.sessionEpoch;
+	}
+
+	private endSessionChange(): void {
+		this.sessionOpsInFlight = Math.max(0, this.sessionOpsInFlight - 1);
+	}
+
+	/** Serialize session mutations so pi sees switch/new commands in request order. */
+	private enqueueSessionOp<T>(operation: () => Promise<T>): Promise<T> {
+		const run = this.sessionQueue.then(operation, operation);
+		this.sessionQueue = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	/** Resolve a requested workspace to a configured, existing workspace directory. */
+	private resolveTargetWorkspace(workspace?: string): string {
+		if (!workspace) return this.workspaceCwd;
+		const found = listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(workspace));
+		if (!found) throw new HttpError(400, "未知的工作区，请先添加该工作区");
+		if (!found.exists || !existsSync(found.cwd)) throw new HttpError(400, `工作区目录不存在：${found.cwd}`);
+		return found.cwd;
+	}
+
+	/** Live mode: pi binds its cwd at launch, so entering another workspace restarts pi there. */
+	private async restartInWorkspace(target: string, prevState: Json): Promise<void> {
+		const launch = this.launch;
+		if (!launch) throw new HttpError(500, "pi 未连接，无法切换工作区");
+		const previousCwd = this.workspaceCwd;
+		const previous = this.agent;
+		this.agent = null;
+		await previous?.dispose();
+		const ok = await this.startBridge(launch, [], target);
+		if (!ok) {
+			const restored = await this.startBridge(launch, [], previousCwd);
+			if (restored) await this.restoreSelection(prevState);
+			throw new HttpError(500, `无法在工作区「${workspaceDisplayName(target)}」启动 pi`);
+		}
+		this.workspaceCwd = target;
+		await this.restoreSelection(prevState);
+	}
+
+	/** Keep the user's model and thinking level when pi restarts for another workspace. */
+	private async restoreSelection(prevState: Json): Promise<void> {
+		const model = prevState?.model as Json | undefined;
+		const level = typeof prevState?.thinkingLevel === "string" ? prevState.thinkingLevel : "";
+		const current = await this.tryCommand<Json>("get_state", {}, 10_000);
+		const activeModel = current?.model as Json | undefined;
+		if (model && typeof model.provider === "string" && typeof model.id === "string") {
+			if (!activeModel || activeModel.provider !== model.provider || activeModel.id !== model.id) {
+				await this.tryCommand("set_model", { provider: model.provider, modelId: model.id }, 15_000);
+			}
+		}
+		if (level && current?.thinkingLevel !== level) {
+			await this.tryCommand("set_thinking_level", { level }, 10_000);
+		}
+	}
+
+	async newSession(name?: string, workspace?: string): Promise<Json> {
+		const target = this.resolveTargetWorkspace(workspace);
+		return this.enqueueSessionOp(async () => {
+			const prevState = this.state;
+			const epoch = this.beginSessionChange();
+			let failure: unknown = null;
+			try {
+				const changingWorkspace = workspaceKey(target) !== workspaceKey(this.workspaceCwd);
+				if (this.agent instanceof DemoAgent) {
+					// Demo mode keeps one scripted agent; only the active workspace marker moves.
+					if (changingWorkspace) {
+						this.agent.setCwd(target);
+						this.workspaceCwd = target;
+					}
+					await this.agent.command("new_session", name ? { name } : {}, 30_000);
+				} else if (changingWorkspace) {
+					await this.restartInWorkspace(target, prevState);
+					if (name) await this.agent?.command("set_session_name", { name }, 15_000);
+				} else {
+					await this.agent?.command("new_session", name ? { name } : {}, 30_000);
+				}
+			} catch (error) {
+				failure = error;
+			}
+			try {
+				if (epoch === this.sessionEpoch) await this.refreshSnapshot(epoch);
+			} finally {
+				this.endSessionChange();
+			}
+			if (failure !== null) throw failure;
+			return this.snapshot();
+		});
+	}
+
+	/** Add a workspace folder on disk; it appears as a top-level workspace that can host sessions. */
+	async addWorkspace(input: unknown): Promise<Json> {
+		const raw = typeof input === "string" ? input.trim() : "";
+		if (!raw) throw new HttpError(400, "请输入文件夹路径");
+		const expanded = expandHomePath(raw);
+		if (!isAbsolute(expanded)) throw new HttpError(400, "请输入绝对路径（支持 ~ 开头）");
+		let real: string;
+		try {
+			real = realpathSync(expanded);
+		} catch {
+			throw new HttpError(400, "目录不存在或无法访问");
+		}
+		let info: ReturnType<typeof statSync>;
+		try {
+			info = statSync(real);
+		} catch {
+			throw new HttpError(400, "目录不存在或无法访问");
+		}
+		if (!info.isDirectory()) throw new HttpError(400, "该路径不是文件夹");
+		if (listWorkspaces().some((ws) => workspaceKey(ws.cwd) === workspaceKey(real))) {
+			throw new HttpError(409, "该工作区已在列表中");
+		}
+		addedWorkspaces.push(resolve(real));
+		try {
+			writeAddedWorkspaces();
+		} catch (error) {
+			addedWorkspaces = addedWorkspaces.filter((item) => workspaceKey(item) !== workspaceKey(real));
+			throw new HttpError(500, `保存工作区失败：${(error as Error).message}`);
+		}
+		note(`workspace added: ${real}`);
+		await this.refreshSessions();
+		sendSse("snapshot", this.snapshot());
+		return this.snapshot();
+	}
+
+	/** Remove an added workspace from the list; its folder and session files stay on disk. */
+	async removeWorkspace(input: unknown): Promise<Json> {
+		const raw = typeof input === "string" ? input.trim() : "";
+		if (!raw) throw new HttpError(400, "缺少工作区路径");
+		const found = listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(expandHomePath(raw)));
+		if (!found) throw new HttpError(404, "工作区不存在");
+		if (found.isDefault) throw new HttpError(400, "默认工作区不能移除");
+		if (workspaceKey(found.cwd) === workspaceKey(this.workspaceCwd)) {
+			throw new HttpError(409, "当前活动工作区不能移除，请先切换到其他工作区");
+		}
+		addedWorkspaces = addedWorkspaces.filter((item) => workspaceKey(item) !== workspaceKey(found.cwd));
+		try {
+			writeAddedWorkspaces();
+		} catch (error) {
+			throw new HttpError(500, `保存工作区失败：${(error as Error).message}`);
+		}
+		note(`workspace removed: ${found.cwd}`);
+		await this.refreshSessions();
+		sendSse("snapshot", this.snapshot());
+		return this.snapshot();
+	}
+
+	async switchSession(sessionPath: string): Promise<{ result: Json; snapshot: Json }> {
+		return this.enqueueSessionOp(async () => {
+			const target = this.sessions.find((session) => workspaceKey(session.path) === workspaceKey(sessionPath));
+			const epoch = this.beginSessionChange();
+			let result: Json = {};
+			let failure: unknown = null;
+			try {
+				result = (await this.agent?.command<Json>("switch_session", { sessionPath }, 60_000)) ?? {};
+				if (target?.cwd) {
+					if (this.agent instanceof DemoAgent) this.agent.setCwd(target.cwd);
+					this.workspaceCwd = target.cwd;
+				}
+			} catch (error) {
+				failure = error;
+			}
+			try {
+				if (epoch === this.sessionEpoch) await this.refreshSnapshot(epoch);
+			} finally {
+				this.endSessionChange();
+			}
+			if (failure !== null) throw failure;
+			return { result, snapshot: this.snapshot() };
+		});
+	}
+
+	async abort(): Promise<void> {
+		this.cancelPendingExtensionUi("aborted");
+		await this.agent?.command("abort", {}, 180_000);
+	}
+
 	async prompt(text: string, images: unknown[] | undefined, behavior: "steer" | "followUp" | undefined, policy: string): Promise<Json> {
+		if (this.sessionOpsInFlight > 0) throw new HttpError(409, "会话正在切换，请稍后重试");
 		if (!text.trim() && !(images && images.length)) throw new HttpError(400, "消息为空");
 		this.policy = policy === "readonly" || policy === "plan" ? policy : "full";
 		const message = this.wrapPolicy(text, this.policy);
@@ -391,6 +797,7 @@ class WorkspaceHub {
 	}
 
 	async dispose(): Promise<void> {
+		this.cancelPendingExtensionUi("shutdown");
 		this.stopMetricsLoop();
 		if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
 		await this.agent?.dispose();
@@ -398,6 +805,11 @@ class WorkspaceHub {
 }
 
 const hub = new WorkspaceHub();
+
+/** Files, search and new terminals follow the active session's workspace. */
+function activeWorkspaceRoot(): string {
+	return hub.workspaceCwd;
+}
 
 // ---------------------------------------------------------------- http helpers
 
@@ -468,6 +880,77 @@ function trustedRequest(req: IncomingMessage): boolean {
 	return true;
 }
 
+function isLoopbackHost(host: string): boolean {
+	const value = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+	if (value === "localhost" || value === "::1" || value === "0:0:0:0:0:0:0:1") return true;
+	return /^127(?:\.\d{1,3}){3}$/.test(value);
+}
+
+function tokenMatches(candidate: string): boolean {
+	if (!AUTH_ENABLED) return true;
+	if (!candidate) return false;
+	const given = Buffer.from(candidate);
+	const expected = Buffer.from(AUTH_TOKEN);
+	return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+function requestToken(req: IncomingMessage): string {
+	const authorization = req.headers.authorization;
+	if (typeof authorization === "string" && authorization.toLowerCase().startsWith("bearer ")) {
+		return authorization.slice(7).trim();
+	}
+	const cookies = req.headers.cookie;
+	if (typeof cookies === "string") {
+		for (const part of cookies.split(";")) {
+			const separator = part.indexOf("=");
+			if (separator < 0) continue;
+			if (part.slice(0, separator).trim() !== AUTH_COOKIE) continue;
+			const value = part.slice(separator + 1).trim();
+			try {
+				return decodeURIComponent(value);
+			} catch {
+				return value;
+			}
+		}
+	}
+	return "";
+}
+
+function authRedirect(res: ServerResponse, url: URL): void {
+	url.searchParams.delete("token");
+	res.writeHead(302, {
+		location: `${url.pathname}${url.search}`,
+		"set-cookie": `${AUTH_COOKIE}=${encodeURIComponent(AUTH_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 30}`,
+		"cache-control": "no-store",
+	});
+	res.end();
+}
+
+const AUTH_PAGE = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>pi · 需要访问令牌</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f6f7;color:#1b1b1f;font:14px/1.6 system-ui,sans-serif}
+form{width:min(360px,90vw);background:#fff;border:1px solid #e4e4e7;border-radius:14px;padding:24px;box-shadow:0 12px 32px rgba(0,0,0,.08)}
+h1{font-size:16px;margin:0 0 8px}p{color:#666;margin:0 0 16px;font-size:12.5px}
+input{width:100%;box-sizing:border-box;height:36px;border:1px solid #d4d4d8;border-radius:8px;padding:0 10px;font:inherit;margin-bottom:12px}
+button{height:36px;width:100%;border:0;border-radius:8px;background:#1b1b1f;color:#fff;font:inherit;cursor:pointer}</style>
+</head><body><form method="get" action="/"><h1>需要访问令牌</h1>
+<p>从启动终端的地址打开（地址带有 token 参数），或在下方粘贴 PI_WEB_TOKEN。</p>
+<input name="token" type="password" autocomplete="off" autofocus placeholder="访问令牌"/>
+<button type="submit">进入工作台</button></form></body></html>`;
+
+function unauthorized(res: ServerResponse, url: URL): void {
+	if (url.pathname.startsWith("/api/")) {
+		error(res, 401, "需要访问令牌：请使用启动终端里的链接打开，或在请求中发送 Authorization: Bearer <token>");
+		return;
+	}
+	res.writeHead(401, {
+		"content-type": "text/html; charset=utf-8",
+		"cache-control": "no-store",
+	});
+	res.end(AUTH_PAGE);
+}
+
 /** True when `target` is `root` itself or something below it; unlike a string prefix test this
  * does not accept a sibling whose name merely starts with root's name (`sessions-evil`). */
 function insideDir(root: string, target: string): boolean {
@@ -476,12 +959,12 @@ function insideDir(root: string, target: string): boolean {
 }
 
 function insideWorkspace(target: string): boolean {
-	return insideDir(WORKSPACE, target);
+	return insideDir(activeWorkspaceRoot(), target);
 }
 
 function resolveWorkspacePath(input: unknown): string {
 	const value = typeof input === "string" && input.trim() ? input : ".";
-	const target = resolve(WORKSPACE, value);
+	const target = resolve(activeWorkspaceRoot(), value);
 	if (!insideWorkspace(target)) throw new HttpError(403, "路径超出工作区范围");
 	return target;
 }
@@ -521,6 +1004,7 @@ const MIME: Record<string, string> = {
 const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", ".next", "coverage", ".artifacts", "__pycache__"]);
 
 async function listDirectory(target: string): Promise<Json> {
+	const root = activeWorkspaceRoot();
 	const entries = await readdir(target, { withFileTypes: true });
 	const items = await Promise.all(
 		entries
@@ -538,7 +1022,7 @@ async function listDirectory(target: string): Promise<Json> {
 				}
 				return {
 					name: entry.name,
-					path: relative(WORKSPACE, full).split(sep).join("/"),
+					path: relative(root, full).split(sep).join("/"),
 					dir: entry.isDirectory(),
 					size,
 					mtime,
@@ -547,8 +1031,8 @@ async function listDirectory(target: string): Promise<Json> {
 	);
 	items.sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1));
 	return {
-		path: relative(WORKSPACE, target).split(sep).join("/") || ".",
-		parent: insideWorkspace(dirname(target)) && target !== WORKSPACE ? relative(WORKSPACE, dirname(target)).split(sep).join("/") : null,
+		path: relative(root, target).split(sep).join("/") || ".",
+		parent: insideWorkspace(dirname(target)) && target !== root ? relative(root, dirname(target)).split(sep).join("/") : null,
 		entries: items,
 	};
 }
@@ -561,13 +1045,17 @@ interface FileIndexEntry {
 	lowerName: string;
 }
 
-const MAX_INDEX_ENTRIES = 60_000;
+const MAX_INDEX_ENTRIES = (() => {
+	const raw = Number(process.env.PI_WEB_FILE_INDEX_MAX ?? 200_000);
+	return Number.isFinite(raw) && raw >= 1000 ? Math.floor(raw) : 200_000;
+})();
 const FILE_INDEX_TTL_MS = 10_000;
-let fileIndex: { at: number; entries: FileIndexEntry[]; truncated: boolean } | null = null;
+let fileIndex: { root: string; at: number; entries: FileIndexEntry[]; truncated: boolean } | null = null;
 
 /** One cached walk of the workspace; repeated searches filter this list instead of hitting the disk. */
 async function getFileIndex(): Promise<{ entries: FileIndexEntry[]; truncated: boolean }> {
-	if (fileIndex && Date.now() - fileIndex.at < FILE_INDEX_TTL_MS) return fileIndex;
+	const root = activeWorkspaceRoot();
+	if (fileIndex && fileIndex.root === root && Date.now() - fileIndex.at < FILE_INDEX_TTL_MS) return fileIndex;
 	const entries: FileIndexEntry[] = [];
 	let truncated = false;
 
@@ -590,29 +1078,29 @@ async function getFileIndex(): Promise<{ entries: FileIndexEntry[]; truncated: b
 			if (entry.name.startsWith(".") && entry.name !== ".pi") continue;
 			if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
 			const full = join(dir, entry.name);
-			const rel = relative(WORKSPACE, full).split(sep).join("/");
+			const rel = relative(root, full).split(sep).join("/");
 			const dirFlag = entry.isDirectory();
 			entries.push({ path: rel, name: entry.name, dir: dirFlag, lowerPath: rel.toLowerCase(), lowerName: entry.name.toLowerCase() });
 			if (dirFlag) await walk(full);
 		}
 	}
 
-	await walk(WORKSPACE);
-	fileIndex = { at: Date.now(), entries, truncated };
+	await walk(root);
+	fileIndex = { root, at: Date.now(), entries, truncated };
 	return fileIndex;
 }
 
-async function searchFiles(query: string): Promise<unknown[]> {
+async function searchFiles(query: string): Promise<{ files: unknown[]; truncated: boolean }> {
 	const needle = query.trim().toLowerCase();
-	if (!needle) return [];
-	const { entries } = await getFileIndex();
+	if (!needle) return { files: [], truncated: false };
+	const { entries, truncated } = await getFileIndex();
 	const results: Array<FileIndexEntry & { score: number }> = [];
 	for (const entry of entries) {
 		if (!entry.lowerPath.includes(needle)) continue;
 		const score = entry.lowerName === needle ? 0 : entry.lowerName.startsWith(needle) ? 1 : entry.lowerName.includes(needle) ? 2 : 3;
 		results.push({ ...entry, score });
 	}
-	return results
+	const files = results
 		.sort(
 			(a, b) =>
 				a.score - b.score ||
@@ -622,6 +1110,7 @@ async function searchFiles(query: string): Promise<unknown[]> {
 		)
 		.slice(0, 40)
 		.map(({ path, name, dir }) => ({ path, name, dir }));
+	return { files, truncated };
 }
 
 async function readTextFile(target: string): Promise<Json> {
@@ -631,7 +1120,7 @@ async function readTextFile(target: string): Promise<Json> {
 	const buffer = await readFile(target);
 	if (buffer.includes(0)) throw new HttpError(415, "二进制文件，暂不支持预览");
 	return {
-		path: relative(WORKSPACE, target).split(sep).join("/"),
+		path: relative(activeWorkspaceRoot(), target).split(sep).join("/"),
 		size: info.size,
 		mtime: info.mtimeMs,
 		text: buffer.toString("utf8"),
@@ -703,7 +1192,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	}
 
 	if (path === "/api/abort" && req.method === "POST") {
-		await hub.agent?.command("abort", {}, 180_000);
+		await hub.abort();
 		json(res, 200, { ok: true });
 		return;
 	}
@@ -736,9 +1225,23 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/session/new" && req.method === "POST") {
 		const body = await readBody(req);
-		await hub.agent?.command("new_session", body.name ? { name: body.name } : {}, 30_000);
-		await hub.refreshSnapshot();
-		json(res, 200, { ok: true, ...hub.snapshot() });
+		const workspace = typeof body.workspace === "string" && body.workspace ? body.workspace : undefined;
+		const snapshot = await hub.newSession(typeof body.name === "string" && body.name ? body.name : undefined, workspace);
+		json(res, 200, { ok: true, ...snapshot });
+		return;
+	}
+
+	if (path === "/api/workspaces" && req.method === "POST") {
+		const body = await readBody(req);
+		const snapshot = await hub.addWorkspace(body.path);
+		json(res, 200, { ok: true, ...snapshot });
+		return;
+	}
+
+	if (path === "/api/workspaces/remove" && req.method === "POST") {
+		const body = await readBody(req);
+		const snapshot = await hub.removeWorkspace(body.path);
+		json(res, 200, { ok: true, ...snapshot });
 		return;
 	}
 
@@ -746,9 +1249,12 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		const body = await readBody(req);
 		const target = typeof body.path === "string" ? body.path : "";
 		if (hub.mode === "demo") {
-			await hub.agent?.command("switch_session", { sessionPath: target }, 15_000);
-			await hub.refreshSnapshot();
-			json(res, 200, { ok: true, ...hub.snapshot() });
+			if (!/^\(demo(?:-\d+)?\)$/.test(target)) {
+				error(res, 400, "演示模式只能切换到演示会话");
+				return;
+			}
+			const { result, snapshot } = await hub.switchSession(target);
+			json(res, 200, { ok: true, cancelled: Boolean(result.cancelled), ...snapshot });
 			return;
 		}
 		const absolute = resolve(target);
@@ -764,9 +1270,28 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			error(res, 404, "会话文件不存在");
 			return;
 		}
-		const result = await hub.agent?.command<Json>("switch_session", { sessionPath: targetReal }, 60_000);
-		await hub.refreshSnapshot();
-		json(res, 200, { ok: true, cancelled: Boolean(result?.cancelled), ...hub.snapshot() });
+		const { result, snapshot } = await hub.switchSession(targetReal);
+		json(res, 200, { ok: true, cancelled: Boolean(result.cancelled), ...snapshot });
+		return;
+	}
+
+	if (path === "/api/extension/respond" && req.method === "POST") {
+		const body = await readBody(req);
+		const id = typeof body.id === "string" ? body.id : "";
+		if (!id) {
+			error(res, 400, "缺少扩展请求 id");
+			return;
+		}
+		const outcome = hub.respondExtensionUi(id, body);
+		if (outcome === "missing") {
+			error(res, 404, "扩展请求不存在或已结束");
+			return;
+		}
+		if (outcome === "invalid") {
+			error(res, 400, "扩展请求响应格式无效");
+			return;
+		}
+		json(res, 200, { ok: true });
 		return;
 	}
 
@@ -786,10 +1311,16 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	if (path === "/api/sessions" && req.method === "GET") {
 		const all = url.searchParams.get("all") === "1";
 		if (hub.agent instanceof DemoAgent) {
-			json(res, 200, { ok: true, sessions: hub.agent.sessions() });
+			const sessions = hub.agent.sessions();
+			json(res, 200, { ok: true, sessions: all ? sessions : sessions.filter((s) => workspaceKey(s.cwd) === workspaceKey(hub.workspaceCwd)) });
 			return;
 		}
-		json(res, 200, { ok: true, sessions: await listSessions(WORKSPACE, { all, limit: 80 }) });
+		if (!all) {
+			json(res, 200, { ok: true, sessions: await listSessions(hub.workspaceCwd, { all: false, limit: 80 }) });
+			return;
+		}
+		await hub.refreshSessions();
+		json(res, 200, { ok: true, sessions: hub.sessions });
 		return;
 	}
 
@@ -845,21 +1376,59 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	}
 
 	if (path === "/api/files" && req.method === "GET") {
+		const root = activeWorkspaceRoot();
 		const target = resolveWorkspacePath(url.searchParams.get("path"));
-		await assertRealInside(WORKSPACE, target);
+		await assertRealInside(root, target);
 		json(res, 200, { ok: true, ...(await listDirectory(target)) });
 		return;
 	}
 
 	if (path === "/api/files/search" && req.method === "GET") {
-		json(res, 200, { ok: true, files: await searchFiles(url.searchParams.get("q") ?? "") });
+		json(res, 200, { ok: true, ...(await searchFiles(url.searchParams.get("q") ?? "")) });
 		return;
 	}
 
 	if (path === "/api/files/content" && req.method === "GET") {
 		const target = resolveWorkspacePath(url.searchParams.get("path"));
-		await assertRealInside(WORKSPACE, target);
+		await assertRealInside(activeWorkspaceRoot(), target);
 		json(res, 200, { ok: true, ...(await readTextFile(target)) });
+		return;
+	}
+
+	if (path === "/api/terminal/session" && req.method === "POST") {
+		const body = await readBody(req);
+		const session = await createTerminalSession(body.cwd);
+		json(res, 200, { ok: true, id: session.id, cwd: session.cwd, shell: session.shell });
+		return;
+	}
+
+	if (path === "/api/terminal/interrupt" && req.method === "POST") {
+		const body = await readBody(req);
+		const session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		if (!session) {
+			error(res, 404, "终端会话不存在");
+			return;
+		}
+		interruptTerminal(session);
+		json(res, 200, { ok: true });
+		return;
+	}
+
+	if (path === "/api/terminal/close" && req.method === "POST") {
+		const body = await readBody(req);
+		const session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		if (session) closeTerminalSession(session);
+		json(res, 200, { ok: true });
+		return;
+	}
+
+	if (path === "/api/terminal/complete" && req.method === "GET") {
+		const sessionId = url.searchParams.get("sessionId") ?? "";
+		const session = sessionId ? terminalSessions.get(sessionId) : undefined;
+		const line = (url.searchParams.get("line") ?? "").slice(0, 4000);
+		const cursorRaw = Number(url.searchParams.get("cursor") ?? line.length);
+		const cursor = Number.isFinite(cursorRaw) ? Math.max(0, Math.min(line.length, Math.trunc(cursorRaw))) : line.length;
+		json(res, 200, { ok: true, ...(await completeTerminalLine(session, line, cursor)) });
 		return;
 	}
 
@@ -869,19 +1438,18 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			return;
 		}
 		const body = await readBody(req);
-		const command = typeof body.command === "string" ? body.command.trim() : "";
-		if (!command) {
+		const command = typeof body.command === "string" ? body.command.replace(/\r\n?/g, "\n").replace(/\0/g, "").replace(/\n+$/, "") : "";
+		if (!command.trim()) {
 			error(res, 400, "命令为空");
 			return;
 		}
-		let cwd = WORKSPACE;
-		try {
-			cwd = resolveWorkspacePath(body.cwd);
-			await assertRealInside(WORKSPACE, cwd);
-		} catch {
-			cwd = WORKSPACE;
+		let session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		if (!session) session = await createTerminalSession(body.cwd);
+		if (session.run) {
+			error(res, 409, "终端正忙：上一条命令尚未结束");
+			return;
 		}
-		await streamTerminal(res, command, cwd);
+		await streamTerminalCommand(res, session, command);
 		return;
 	}
 
@@ -900,6 +1468,14 @@ class MixedDecoder {
 	private readonly gbk = new TextDecoder("gbk");
 
 	push(chunk: Buffer): string {
+		if (!this.buffer.length) {
+			try {
+				// Valid UTF-8 streaming chunks (node/python/modern CLIs) pass through immediately.
+				return this.strictUtf8.decode(chunk);
+			} catch {
+				// cmd/PowerShell builtins emit the OEM code page (GBK on zh-CN Windows); buffer for line decoding.
+			}
+		}
 		this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
 		let output = "";
 		let index = this.buffer.indexOf(0x0a);
@@ -927,85 +1503,507 @@ class MixedDecoder {
 	}
 }
 
-/** How to invoke a shell for one command: cmd uses verbatim /s /c, PowerShell -Command, POSIX shells -lc. */
-function shellInvocation(shell: string, command: string): { args: string[]; verbatim: boolean } {
-	const name = basename(shell).toLowerCase().replace(/\.exe$/, "");
-	if (name === "cmd") {
-		// cmd /s /c with one verbatim quoted string: Node's default argument escaping would
-		// turn inner quotes into \" (which cmd does not understand), breaking `node -e "..."`.
-		return { args: [`/d /s /c "${command}"`], verbatim: true };
+class TerminalDecoder {
+	private readonly mixed = process.platform === "win32" ? new MixedDecoder() : null;
+	private readonly utf8 = new StringDecoder("utf8");
+
+	push(chunk: Buffer): string {
+		return this.mixed ? this.mixed.push(chunk) : this.utf8.write(chunk);
 	}
-	if (name === "powershell" || name === "pwsh") {
-		return { args: ["-NoProfile", "-NonInteractive", "-Command", command], verbatim: false };
+
+	flush(): string {
+		return this.mixed ? this.mixed.flush() : this.utf8.end();
 	}
-	return { args: ["-lc", command], verbatim: false };
 }
 
-async function streamTerminal(res: ServerResponse, command: string, cwd: string): Promise<void> {
-	const isWin = process.platform === "win32";
-	const shell = process.env.PI_WEB_SHELL || (isWin ? process.env.ComSpec || "cmd.exe" : "/bin/bash");
+// ---------------------------------------------------------------- terminal sessions
 
+type ShellKind = "cmd" | "powershell" | "posix";
+
+interface TerminalRun {
+	res: ServerResponse;
+	parser: TerminalParser;
+	write: (value: Json) => void;
+}
+
+interface TerminalSession {
+	id: string;
+	cwd: string;
+	shell: string;
+	child: ChildProcess | null;
+	run: TerminalRun | null;
+	lastUsed: number;
+}
+
+const terminalSessions = new Map<string, TerminalSession>();
+const TERMINAL_IDLE_MS = 30 * 60_000;
+const TERMINAL_MAX_SESSIONS = 16;
+
+function terminalShellKind(shell: string): ShellKind {
+	const name = basename(shell).toLowerCase().replace(/\.exe$/, "");
+	if (name === "cmd") return "cmd";
+	if (name === "powershell" || name === "pwsh") return "powershell";
+	return "posix";
+}
+
+function defaultTerminalShell(): string {
+	if (process.env.PI_WEB_SHELL) return process.env.PI_WEB_SHELL;
+	return process.platform === "win32" ? process.env.ComSpec || "cmd.exe" : "/bin/bash";
+}
+
+/** Splits shell output from the sentinel line carrying exit code and the shell's final cwd. */
+class TerminalParser {
+	private buffer = "";
+	private state: "text" | "marker" | "cwd" | "done" = "text";
+	private code: number | null = null;
+	private readonly marker: string;
+	private readonly inlineCwd: boolean;
+	private readonly onText: (text: string) => void;
+	private readonly onDone: (result: { code: number | null; cwd: string }) => void;
+
+	constructor(
+		marker: string,
+		inlineCwd: boolean,
+		onText: (text: string) => void,
+		onDone: (result: { code: number | null; cwd: string }) => void,
+	) {
+		this.marker = marker;
+		this.inlineCwd = inlineCwd;
+		this.onText = onText;
+		this.onDone = onDone;
+	}
+
+	push(text: string): void {
+		if (this.state === "done" || !text) return;
+		this.buffer += text;
+		if (this.state === "text") {
+			const index = this.buffer.indexOf(this.marker);
+			if (index === -1) {
+				const keep = this.marker.length - 1;
+				if (this.buffer.length > keep) {
+					const emit = this.buffer.slice(0, this.buffer.length - keep);
+					this.buffer = this.buffer.slice(this.buffer.length - keep);
+					if (emit) this.onText(emit);
+				}
+				return;
+			}
+			const before = this.buffer.slice(0, index);
+			if (before) this.onText(before);
+			this.buffer = this.buffer.slice(index);
+			this.state = "marker";
+		}
+		if (this.state === "marker") {
+			const end = this.buffer.indexOf("\n");
+			if (end === -1) return;
+			const line = this.buffer.slice(0, end).replace(/\r$/, "");
+			const payload = line.slice(this.marker.length);
+			this.buffer = this.buffer.slice(end + 1);
+			if (this.inlineCwd) {
+				const separator = payload.indexOf("|");
+				const digits = (separator >= 0 ? payload.slice(0, separator) : payload).trim();
+				const cwd = separator >= 0 ? payload.slice(separator + 1).trim() : "";
+				this.code = /^-?\d+$/.test(digits) ? Number(digits) : null;
+				this.state = "done";
+				this.onDone({ code: this.code, cwd });
+				return;
+			}
+			const digits = payload.trim();
+			this.code = /^-?\d+$/.test(digits) ? Number(digits) : null;
+			this.state = "cwd";
+		}
+		if (this.state === "cwd") {
+			const end = this.buffer.indexOf("\n");
+			if (end === -1) return;
+			const cwd = this.buffer.slice(0, end).replace(/\r$/, "").trim();
+			this.buffer = this.buffer.slice(end + 1);
+			this.state = "done";
+			this.onDone({ code: this.code, cwd });
+		}
+	}
+
+	/** Emit pending text when the shell exits before reporting a sentinel. */
+	flush(): void {
+		if (this.state === "done") return;
+		if (this.buffer) {
+			const rest = this.buffer;
+			this.buffer = "";
+			this.onText(rest);
+		}
+		this.state = "done";
+	}
+}
+
+/**
+ * Interactive cmd.exe prints a prompt and startup banner even with piped stdin. The shell gets a
+ * unique PROMPT token through the environment; this filter drops the banner and strips each prompt
+ * together with the blank line cmd inserts before it.
+ */
+class CmdPromptFilter {
+	private buffer = "";
+	private seenFirst = false;
+	private readonly token: string;
+
+	constructor(token: string) {
+		this.token = token;
+	}
+
+	push(text: string): string {
+		this.buffer += text;
+		if (!this.seenFirst) {
+			const index = this.buffer.indexOf(this.token);
+			if (index === -1) {
+				const keep = this.token.length;
+				if (this.buffer.length > keep) this.buffer = this.buffer.slice(this.buffer.length - keep);
+				return "";
+			}
+			this.buffer = this.buffer.slice(index + this.token.length);
+			this.seenFirst = true;
+		}
+		let output = "";
+		while (true) {
+			const index = this.buffer.indexOf(this.token);
+			if (index === -1) break;
+			let before = this.buffer.slice(0, index);
+			if (before.endsWith("\r\n")) before = before.slice(0, -2);
+			else if (before.endsWith("\n") || before.endsWith("\r")) before = before.slice(0, -1);
+			output += before;
+			this.buffer = this.buffer.slice(index + this.token.length);
+		}
+		const keep = this.token.length - 1;
+		if (this.buffer.length > keep) {
+			output += this.buffer.slice(0, this.buffer.length - keep);
+			this.buffer = this.buffer.slice(this.buffer.length - keep);
+		}
+		return output;
+	}
+
+	flush(): string {
+		const rest = this.buffer;
+		this.buffer = "";
+		return rest;
+	}
+}
+
+function pruneTerminalSessions(): void {
+	const cutoff = Date.now() - TERMINAL_IDLE_MS;
+	for (const session of [...terminalSessions.values()]) {
+		if (!session.run && session.lastUsed < cutoff) closeTerminalSession(session);
+	}
+	if (terminalSessions.size < TERMINAL_MAX_SESSIONS) return;
+	const idle = [...terminalSessions.values()].filter((session) => !session.run).sort((a, b) => a.lastUsed - b.lastUsed);
+	while (terminalSessions.size >= TERMINAL_MAX_SESSIONS && idle.length) {
+		const oldest = idle.shift();
+		if (oldest) closeTerminalSession(oldest);
+	}
+}
+
+async function createTerminalSession(cwdInput?: unknown): Promise<TerminalSession> {
+	pruneTerminalSessions();
+	const root = activeWorkspaceRoot();
+	let cwd = root;
+	try {
+		const target = resolveWorkspacePath(typeof cwdInput === "string" && cwdInput.trim() ? cwdInput : "");
+		const real = await assertRealInside(root, target);
+		const info = await stat(real);
+		if (info.isDirectory()) cwd = real;
+	} catch {
+		cwd = root;
+	}
+	const session: TerminalSession = {
+		id: randomBytes(9).toString("hex"),
+		cwd,
+		shell: defaultTerminalShell(),
+		child: null,
+		run: null,
+		lastUsed: Date.now(),
+	};
+	terminalSessions.set(session.id, session);
+	return session;
+}
+
+function killShellTree(child: ChildProcess | null): void {
+	if (!child || child.exitCode !== null) return;
+	const pid = child.pid;
+	if (process.platform === "win32" && pid) {
+		const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+		killer.on("error", () => {
+			try {
+				child.kill();
+			} catch {
+				// already gone
+			}
+		});
+		return;
+	}
+	try {
+		if (pid && process.platform !== "win32") process.kill(-pid, "SIGINT");
+		else child.kill("SIGINT");
+	} catch {
+		try {
+			child.kill();
+		} catch {
+			// already gone
+		}
+	}
+	if (pid && process.platform !== "win32") {
+		const timer = setTimeout(() => {
+			try {
+				process.kill(-pid, "SIGKILL");
+			} catch {
+				// already gone
+			}
+		}, 1200);
+		timer.unref?.();
+	}
+}
+
+function closeTerminalSession(session: TerminalSession): void {
+	terminalSessions.delete(session.id);
+	const child = session.child;
+	session.child = null;
+	if (child) killShellTree(child);
+	if (session.run) finishTerminalRun(session, { code: null, signal: "closed", cwd: session.cwd });
+}
+
+function interruptTerminal(session: TerminalSession): void {
+	const child = session.child;
+	session.child = null;
+	if (child) killShellTree(child);
+	finishTerminalRun(session, { code: null, signal: "SIGINT", cwd: session.cwd });
+}
+
+function finishTerminalRun(
+	session: TerminalSession,
+	result: { code: number | null; signal?: string | null; cwd?: string },
+): void {
+	const run = session.run;
+	if (!run) return;
+	session.run = null;
+	session.lastUsed = Date.now();
+	const nextCwd = typeof result.cwd === "string" ? result.cwd.trim() : "";
+	if (nextCwd && isAbsolute(nextCwd)) session.cwd = nextCwd;
+	const payload = { type: "exit", code: result.code ?? null, signal: result.signal ?? null, cwd: session.cwd };
+	if (!run.res.writableEnded && !run.res.destroyed) {
+		try {
+			run.write(payload);
+			run.res.end();
+		} catch {
+			// client already gone
+		}
+	}
+}
+
+function ensureShell(session: TerminalSession): ChildProcess {
+	if (session.child && session.child.exitCode === null && !session.child.killed) return session.child;
+	const kind = terminalShellKind(session.shell);
+	let args: string[];
+	if (kind === "cmd") args = ["/D", "/Q"];
+	else if (kind === "powershell") args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"];
+	else {
+		const name = basename(session.shell).toLowerCase().replace(/\.exe$/, "");
+		args = name === "bash" || name === "zsh" ? ["--noprofile", "--norc"] : [];
+	}
+	const promptToken = kind === "cmd" ? `__PIW_P_${randomBytes(6).toString("hex")}__` : "";
+	const child = spawn(session.shell, args, {
+		cwd: session.cwd,
+		env: promptToken ? { ...process.env, PROMPT: promptToken } : process.env,
+		windowsHide: true,
+		detached: process.platform !== "win32",
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	session.child = child;
+	const outDecoder = new TerminalDecoder();
+	const errDecoder = new TerminalDecoder();
+	const promptFilter = promptToken ? new CmdPromptFilter(promptToken) : null;
+	child.stdin?.on("error", () => {
+		// EPIPE when the shell exits between commands; close/error handlers below report it.
+	});
+	child.stdout?.on("data", (chunk: Buffer) => {
+		if (session.child !== child) return;
+		let text = outDecoder.push(chunk);
+		if (text && promptFilter) text = promptFilter.push(text);
+		if (text) session.run?.parser.push(text);
+	});
+	child.stderr?.on("data", (chunk: Buffer) => {
+		if (session.child !== child) return;
+		const text = errDecoder.push(chunk);
+		if (text) session.run?.write({ type: "out", stream: "stderr", text });
+	});
+	child.on("error", (error) => {
+		if (session.child !== child) return;
+		session.child = null;
+		const run = session.run;
+		if (!run) return;
+		run.write({ type: "out", stream: "stderr", text: `启动 shell 失败：${error.message}\n` });
+		finishTerminalRun(session, { code: null, signal: "spawn-error", cwd: session.cwd });
+	});
+	child.on("close", (code, signal) => {
+		if (session.child !== child) return;
+		session.child = null;
+		let restOut = outDecoder.flush();
+		if (promptFilter) restOut = promptFilter.push(restOut) + promptFilter.flush();
+		if (restOut) session.run?.parser.push(restOut);
+		const restErr = errDecoder.flush();
+		if (restErr) session.run?.write({ type: "out", stream: "stderr", text: restErr });
+		const run = session.run;
+		if (!run) return;
+		run.parser.flush();
+		finishTerminalRun(session, { code: code ?? null, signal: signal ?? null, cwd: session.cwd });
+	});
+	return child;
+}
+
+function writeShellLine(session: TerminalSession, line: string): void {
+	const eol = terminalShellKind(session.shell) === "posix" ? "\n" : "\r\n";
+	const stdin = session.child?.stdin;
+	if (stdin && !stdin.destroyed) stdin.write(`${line}${eol}`);
+}
+
+async function streamTerminalCommand(res: ServerResponse, session: TerminalSession, command: string): Promise<void> {
+	const shell = session.shell;
 	res.writeHead(200, {
 		"content-type": "application/x-ndjson; charset=utf-8",
 		"cache-control": "no-store",
 		"x-accel-buffering": "no",
 	});
 	const write = (value: Json): void => {
-		if (!res.writableEnded) res.write(`${JSON.stringify(value)}\n`);
+		if (res.writableEnded || res.destroyed) return;
+		try {
+			res.write(`${JSON.stringify(value)}\n`);
+		} catch {
+			// client disconnected mid-write
+		}
 	};
-	write({ type: "start", command, cwd, shell });
-	const invocation = shellInvocation(shell, command);
-	const child = spawn(shell, invocation.args, {
-		cwd,
-		env: process.env,
-		windowsHide: true,
-		windowsVerbatimArguments: invocation.verbatim,
-	});
-	if (isWin) {
-		// Windows pipes mix encodings: cmd/PowerShell builtins speak the OEM code page (GBK on
-		// zh-CN systems) while node/python/modern CLIs emit UTF-8. Decode line by line: valid
-		// UTF-8 wins, otherwise fall back to GBK, so both look right in the browser.
-		const outDecoder = new MixedDecoder();
-		const errDecoder = new MixedDecoder();
-		child.stdout.on("data", (chunk: Buffer) => {
-			const text = outDecoder.push(chunk);
-			if (text) write({ type: "out", stream: "stdout", text });
-		});
-		child.stderr.on("data", (chunk: Buffer) => {
-			const text = errDecoder.push(chunk);
-			if (text) write({ type: "out", stream: "stderr", text });
-		});
-		child.on("error", (err) => {
-			write({ type: "out", stream: "stderr", text: `启动失败：${err.message}\n` });
-			write({ type: "exit", code: null });
-			res.end();
-		});
-		child.on("close", (code) => {
-			const rest = outDecoder.flush();
-			if (rest) write({ type: "out", stream: "stdout", text: rest });
-			const restErr = errDecoder.flush();
-			if (restErr) write({ type: "out", stream: "stderr", text: restErr });
-			write({ type: "exit", code });
-			res.end();
-		});
-	} else {
-		child.stdout.setEncoding("utf8");
-		child.stderr.setEncoding("utf8");
-		child.stdout.on("data", (chunk: string) => write({ type: "out", stream: "stdout", text: chunk }));
-		child.stderr.on("data", (chunk: string) => write({ type: "out", stream: "stderr", text: chunk }));
-		child.on("error", (err) => {
-			write({ type: "out", stream: "stderr", text: `启动失败：${err.message}\n` });
-			write({ type: "exit", code: null });
-			res.end();
-		});
-		child.on("close", (code) => {
-			write({ type: "exit", code });
-			res.end();
-		});
+	write({ type: "start", command, cwd: session.cwd, shell, sessionId: session.id });
+	try {
+		ensureShell(session);
+	} catch (error) {
+		write({ type: "out", stream: "stderr", text: `启动 shell 失败：${(error as Error).message}\n` });
+		write({ type: "exit", code: null, signal: "spawn-error", cwd: session.cwd });
+		res.end();
+		return;
 	}
+	const marker = `__PIW_${randomBytes(8).toString("hex")}__`;
+	const kind = terminalShellKind(session.shell);
+	const parser = new TerminalParser(
+		marker,
+		kind === "cmd",
+		(text) => write({ type: "out", stream: "stdout", text }),
+		(result) => finishTerminalRun(session, result),
+	);
+	const run: TerminalRun = { res, parser, write };
+	session.run = run;
+	session.lastUsed = Date.now();
 	res.on("close", () => {
-		if (child.exitCode === null) child.kill();
+		if (session.run === run && !res.writableEnded) interruptTerminal(session);
 	});
+	try {
+		for (const line of command.split("\n")) writeShellLine(session, line);
+		if (kind === "cmd") {
+			// Single line parsed after the user command finished, so %errorlevel% and %CD% are current.
+			writeShellLine(session, `echo ${marker}%errorlevel%^|%CD%`);
+		} else if (kind === "powershell") {
+			writeShellLine(session, `Write-Output ("${marker}" + $(if ($?) { 0 } else { 1 }))`);
+			writeShellLine(session, "(Get-Location).Path");
+		} else {
+			writeShellLine(session, `__piw_ec=$?; printf '%s%s\\n' '${marker}' "$__piw_ec"; pwd; (exit "$__piw_ec")`);
+		}
+	} catch (error) {
+		write({ type: "out", stream: "stderr", text: `写入命令失败：${(error as Error).message}\n` });
+		finishTerminalRun(session, { code: null, signal: "write-error", cwd: session.cwd });
+	}
+}
+
+function disposeTerminalSessions(): void {
+	for (const session of [...terminalSessions.values()]) closeTerminalSession(session);
+}
+
+// ---------------------------------------------------------------- terminal completion
+
+interface TerminalCompletion {
+	start: number;
+	end: number;
+	items: string[];
+}
+
+let pathCommandCache: { at: number; values: string[] } | null = null;
+
+function terminalPathCommands(): string[] {
+	if (pathCommandCache && Date.now() - pathCommandCache.at < 60_000) return pathCommandCache.values;
+	const names = new Set<string>();
+	const isWin = process.platform === "win32";
+	const builtins = isWin
+		? ["cd", "cls", "dir", "echo", "set", "type", "copy", "move", "del", "md", "rd", "start", "where", "tasklist", "taskkill", "powershell", "cmd", "ver", "title", "color", "exit", "help"]
+		: ["cd", "clear", "ls", "pwd", "echo", "cat", "grep", "mkdir", "rm", "cp", "mv", "touch", "export", "env", "which", "exit"];
+	for (const name of builtins) names.add(name);
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		try {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				if (isWin) {
+					const match = /^(.+)\.(exe|cmd|bat|com)$/i.exec(entry.name);
+					if (match) names.add(match[1]);
+					continue;
+				}
+				if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+				try {
+					accessSync(join(dir, entry.name), constants.X_OK);
+					names.add(entry.name);
+				} catch {
+					// not executable
+				}
+			}
+		} catch {
+			// unreadable PATH entry
+		}
+	}
+	const values = [...names].sort((a, b) => a.localeCompare(b));
+	pathCommandCache = { at: Date.now(), values };
+	return values;
+}
+
+function completionMatches(name: string, prefix: string): boolean {
+	if (!prefix) return true;
+	if (process.platform === "win32") return name.toLowerCase().startsWith(prefix.toLowerCase());
+	return name.startsWith(prefix);
+}
+
+async function completeTerminalLine(session: TerminalSession | undefined, line: string, cursor: number): Promise<TerminalCompletion> {
+	const text = line.slice(0, cursor);
+	let start = cursor;
+	while (start > 0 && !/\s/.test(text[start - 1])) start--;
+	const token = text.slice(start);
+	const empty: TerminalCompletion = { start, end: cursor, items: [] };
+	if (!token) return empty;
+	const isWin = process.platform === "win32";
+	const sepChar = isWin ? "\\" : "/";
+	const before = text.slice(0, start).trim();
+	const isFirstToken = before === "";
+	const lastSep = Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\"));
+	const dirPart = lastSep >= 0 ? token.slice(0, lastSep + 1) : "";
+	const basePart = lastSep >= 0 ? token.slice(lastSep + 1) : token;
+	const items = new Set<string>();
+
+	if (isFirstToken && !dirPart && !/^[a-zA-Z]:/.test(token)) {
+		for (const name of terminalPathCommands()) {
+			if (completionMatches(name, basePart)) items.add(name);
+		}
+	}
+
+	try {
+		const baseCwd = session?.cwd ?? activeWorkspaceRoot();
+		const targetDir = isAbsolute(dirPart) ? dirPart : resolve(baseCwd, dirPart || ".");
+		for (const entry of await readdir(targetDir, { withFileTypes: true })) {
+			const name = entry.name;
+			if (name.startsWith(".") && !basePart.startsWith(".")) continue;
+			if (!completionMatches(name, basePart)) continue;
+			items.add(`${dirPart}${name}${entry.isDirectory() ? sepChar : ""}`);
+		}
+	} catch {
+		// Missing or unreadable directory: no path candidates.
+	}
+
+	return { start, end: cursor, items: [...items].slice(0, 500) };
 }
 
 async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -1056,6 +2054,21 @@ const server = createServer((req, res) => {
 				error(res, 403, "拒绝来自未知来源的请求");
 				return;
 			}
+			if (AUTH_ENABLED) {
+				const queryToken = url.searchParams.get("token");
+				if (queryToken !== null) {
+					if (tokenMatches(queryToken)) {
+						authRedirect(res, url);
+						return;
+					}
+					unauthorized(res, url);
+					return;
+				}
+				if (!tokenMatches(requestToken(req))) {
+					unauthorized(res, url);
+					return;
+				}
+			}
 			if (url.pathname.startsWith("/api/")) {
 				await handleApi(req, res, url);
 				return;
@@ -1077,13 +2090,27 @@ const server = createServer((req, res) => {
 });
 
 async function main(): Promise<void> {
+	if (!AUTH_ENABLED && !isLoopbackHost(HOST)) {
+		note(`refusing to bind ${HOST} with authentication disabled; set PI_WEB_TOKEN or PI_WEB_AUTH=1`, "error");
+		process.exit(1);
+	}
 	await hub.start();
 	server.on("error", (cause) => {
 		note(`server failed to listen on ${HOST}:${PORT}: ${cause.message}`, "error");
 		process.exit(1);
 	});
 	server.listen(PORT, HOST, () => {
-		process.stdout.write(`\n  pi web  ·  http://${HOST}:${PORT}\n  workspace  ${WORKSPACE}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n\n`);
+		const urlHost = BIND_ALL ? "127.0.0.1" : HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST}]` : HOST;
+		const base = `http://${urlHost}:${PORT}`;
+		const openUrl = AUTH_ENABLED ? `${base}/?token=${encodeURIComponent(AUTH_TOKEN)}` : base;
+		const authLabel = AUTH_ENABLED
+			? process.env.PI_WEB_TOKEN
+				? "token (PI_WEB_TOKEN)"
+				: "token (generated, changes each start)"
+			: "disabled (loopback only)";
+		process.stdout.write(
+			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  workspace  ${WORKSPACE}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
+		);
 	});
 }
 
@@ -1099,6 +2126,7 @@ async function shutdown(code = 0): Promise<void> {
 		}
 	}
 	server.close();
+	disposeTerminalSessions();
 	await hub.dispose();
 	process.exit(code);
 }

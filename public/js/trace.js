@@ -7,6 +7,10 @@ import { $, copyText, el, escapeHtml, formatClock, formatDuration, formatNumber,
 
 const expandedRows = new Set();
 let searchValue = "";
+const TRACE_PAGE = 200;
+const RULER_SEGMENTS = 200;
+let traceLimit = TRACE_PAGE;
+let traceEpoch = store.epoch;
 
 export function initTrace() {
 	ctx.render.trace = renderTrace;
@@ -162,11 +166,62 @@ function activeDuration(rows) {
 	return total;
 }
 
+/** Keep the lane ruler DOM bounded: merge rows into buckets of equal width. */
+function appendLaneSegments(line, rows, laneName) {
+	if (!rows.length) return;
+	const bucketSize = Math.max(1, Math.ceil(rows.length / RULER_SEGMENTS));
+	for (let start = 0; start < rows.length; start += bucketSize) {
+		const bucket = rows.slice(start, start + bucketSize);
+		let laneWeight = 0;
+		let otherWeight = 0;
+		let first = null;
+		for (const row of bucket) {
+			const weight = Math.max(1, row.weight);
+			if (row.lane === laneName) {
+				laneWeight += weight;
+				if (!first) first = row;
+			} else {
+				otherWeight += weight;
+			}
+		}
+		const addSpacer = () => line.append(el("div", { class: "seg spacer", style: { flex: `${otherWeight} 1 0` } }));
+		const addSegment = () => {
+			const segment = el("div", {
+				class: `seg ${laneName}`,
+				title: `${formatClock(first.timestamp)} · ${first.type} · ${first.text.slice(0, 90)}`,
+				style: { flex: `${laneWeight} 1 0` },
+			});
+			segment.addEventListener("click", () => reveal(first.id, false));
+			line.append(segment);
+		};
+		const laneFirst = bucket[0]?.lane === laneName;
+		if (laneWeight && otherWeight) {
+			if (laneFirst) {
+				addSegment();
+				addSpacer();
+			} else {
+				addSpacer();
+				addSegment();
+			}
+		} else if (laneWeight) {
+			addSegment();
+		} else if (otherWeight) {
+			addSpacer();
+		}
+	}
+}
+
 export function renderTrace() {
 	const root = $("#viewTrace");
 	if (!root) return;
+	if (store.epoch !== traceEpoch) {
+		traceEpoch = store.epoch;
+		traceLimit = TRACE_PAGE;
+		expandedRows.clear();
+	}
 	const rows = traceModel();
 	const filtered = rows.filter((row) => !searchValue || row.text.toLowerCase().includes(searchValue.toLowerCase()));
+	const rendered = filtered.slice(-traceLimit);
 	const users = rows.filter((row) => row.cls === "user").length;
 	const assistants = rows.filter((row) => row.cls === "assistant").length;
 	const tools = rows.filter((row) => row.cls === "tool").length;
@@ -183,19 +238,29 @@ export function renderTrace() {
 				type: "text",
 				placeholder: "搜索",
 				value: searchValue,
-				oninput: (event) => {
-					searchValue = event.target.value;
-					renderTrace();
-					const input = root.querySelector(".trace-search input");
-					if (input) {
-						input.focus();
-						input.selectionStart = input.value.length;
-					}
-				},
+			oninput: (event) => {
+				searchValue = event.target.value;
+				traceLimit = TRACE_PAGE;
+				refreshTraceBody();
+			},
 			}),
 		]),
 	]);
 
+	const legend = el("div", { class: "lane-legend" }, [
+		el("span", { class: "lane" }, [el("i", { class: "swatch" }), el("span", { text: "输入" })]),
+		el("span", { class: "lane" }, [el("i", { class: "swatch model" }), el("span", { text: "模型" })]),
+		el("span", { class: "lane" }, [el("i", { class: "swatch tool" }), el("span", { text: "工具" })]),
+		el("span", { class: "lane" }, [el("i", { class: "swatch ctx" }), el("span", { text: "上下文" })]),
+		el("span", { class: "spacer" }),
+		el("span", { class: "hint", text: "点击刻度定位，点击条目展开全文" }),
+	]);
+	const { ruler, list } = buildTraceBody(rows, filtered, rendered);
+	root.replaceChildren(el("div", { class: "trace" }, [toolbar, legend, ruler, list]));
+}
+
+/** Ruler + list for the current rows; the toolbar (and its search input) stay untouched while typing. */
+function buildTraceBody(rows, filtered, rendered) {
 	const ruler = el("div", { class: "ruler" }, [
 		el("div", { class: "ruler-label", html: "输入<br/>模型<br/>工具" }),
 		el("div", { class: "lane-ruler" }),
@@ -203,19 +268,7 @@ export function renderTrace() {
 	const lane = ruler.querySelector(".lane-ruler");
 	for (const laneName of ["user", "model", "tool"]) {
 		const line = el("div", { class: "lane-line" });
-		for (const row of rows) {
-			if (row.lane !== laneName) {
-				line.append(el("div", { class: "seg spacer", style: { flex: `${Math.max(1, row.weight)} 1 0` } }));
-				continue;
-			}
-			const segment = el("div", {
-				class: `seg ${row.lane}`,
-				title: `${formatClock(row.timestamp)} · ${row.type} · ${row.text.slice(0, 90)}`,
-				style: { flex: `${Math.max(1, row.weight)} 1 0` },
-			});
-			segment.addEventListener("click", () => reveal(row.id, false));
-			line.append(segment);
-		}
+		appendLaneSegments(line, rows, laneName);
 		lane.append(line);
 	}
 	if (store.running) {
@@ -226,7 +279,18 @@ export function renderTrace() {
 	if (!filtered.length) {
 		list.append(el("div", { class: "trace-empty", text: rows.length ? "没有匹配的条目" : "还没有轨迹数据，发送一条消息后这里会记录每一步。" }));
 	}
-	for (const row of filtered) {
+	if (filtered.length > rendered.length) {
+		const hidden = filtered.length - rendered.length;
+		list.append(
+			el("button", {
+				class: "trace-more",
+				type: "button",
+				text: `显示更早的 ${Math.min(TRACE_PAGE, hidden)} 条（已显示 ${rendered.length} / 共 ${filtered.length} 条）`,
+				onclick: () => showEarlierTrace(),
+			}),
+		);
+	}
+	for (const row of rendered) {
 		const isExpanded = expandedRows.has(row.id);
 		const item = el("div", { class: `trace-row${isExpanded ? " expanded" : ""}${row.live ? " leaf" : ""}`, "data-row-id": row.id });
 		item.append(
@@ -242,23 +306,51 @@ export function renderTrace() {
 		});
 		list.append(item);
 	}
+	return { ruler, list };
+}
 
-	const legend = el("div", { class: "lane-legend" }, [
-		el("span", { class: "lane" }, [el("i", { class: "swatch" }), el("span", { text: "输入" })]),
-		el("span", { class: "lane" }, [el("i", { class: "swatch model" }), el("span", { text: "模型" })]),
-		el("span", { class: "lane" }, [el("i", { class: "swatch tool" }), el("span", { text: "工具" })]),
-		el("span", { class: "lane" }, [el("i", { class: "swatch ctx" }), el("span", { text: "上下文" })]),
-		el("span", { class: "spacer" }),
-		el("span", { class: "hint", text: "点击刻度定位，点击条目展开全文" }),
-	]);
+/** Re-render only the ruler and rows (search typing, live updates) so the search input keeps focus and caret. */
+export function refreshTraceBody() {
+	const root = $("#viewTrace");
+	if (!root) return;
+	const rows = traceModel();
+	const filtered = rows.filter((row) => !searchValue || row.text.toLowerCase().includes(searchValue.toLowerCase()));
+	const rendered = filtered.slice(-traceLimit);
+	const { ruler, list } = buildTraceBody(rows, filtered, rendered);
+	root.querySelector(".ruler")?.replaceWith(ruler);
+	root.querySelector(".trace-list")?.replaceWith(list);
+}
 
-	root.replaceChildren(el("div", { class: "trace" }, [toolbar, legend, ruler, list]));
+function showEarlierTrace() {
+	const list = document.querySelector("#viewTrace .trace-list");
+	const beforeHeight = list?.scrollHeight ?? 0;
+	const beforeTop = list?.scrollTop ?? 0;
+	traceLimit += TRACE_PAGE;
+	renderTrace();
+	requestAnimationFrame(() => {
+		const next = document.querySelector("#viewTrace .trace-list");
+		if (!next) return;
+		next.scrollTop = beforeTop + (next.scrollHeight - beforeHeight);
+	});
+}
+
+/** Grow the rendered window (and clear a non-matching filter) so `entryId` is in the DOM. */
+function includeRow(entryId) {
+	const rows = traceModel();
+	const index = rows.findIndex((row) => row.id === entryId);
+	if (index < 0) return;
+	if (searchValue) {
+		const needle = searchValue.toLowerCase();
+		if (!rows[index].text.toLowerCase().includes(needle)) searchValue = "";
+	}
+	traceLimit = Math.max(traceLimit, rows.length - index);
 }
 
 export function revealInTrace(entryId) {
 	ctx.actions.setTab("trace");
 	if (entryId) {
 		expandedRows.add(entryId);
+		includeRow(entryId);
 		renderTrace();
 		requestAnimationFrame(() => {
 			const row = document.querySelector(`[data-row-id="${cssEscape(entryId)}"]`);
@@ -271,6 +363,7 @@ export function revealInTrace(entryId) {
 
 function reveal(id, expand = true) {
 	if (expand) expandedRows.add(id);
+	includeRow(id);
 	renderTrace();
 	requestAnimationFrame(() => {
 		const row = document.querySelector(`[data-row-id="${cssEscape(id)}"]`);

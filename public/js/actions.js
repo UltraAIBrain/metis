@@ -5,10 +5,11 @@ import { ctx } from "./context.js";
 import { icon } from "./icons.js";
 import { askText, confirmDialog, copyWithToast, openMenu, openModal, toast } from "./overlays.js";
 import { openRailTab, openWorkspaceFiles, toggleRail } from "./rail.js";
-import { openConnectionInfo, openSessionMenu } from "./sidebar.js";
-import { applySnapshot, policyLabel, setPolicy, store } from "./store.js";
+import { syncExtensionRequests } from "./extensions.js";
+import { openAddWorkspaceDialog, openConnectionInfo, openSessionMenu } from "./sidebar.js";
+import { applySnapshot, policyLabel, setPolicy, setFontScale, store } from "./store.js";
 import { openEntryJson, revealInTrace } from "./trace.js";
-import { el, formatNumber } from "./util.js";
+import { el, formatNumber, pathKey } from "./util.js";
 
 const THINKING_LABELS = { off: "关闭", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最大" };
 
@@ -17,10 +18,11 @@ function toastError(error) {
 }
 
 function applyServerSnapshot(payload) {
-	if (payload && payload.state !== undefined) {
-		applySnapshot({ ...payload, sessions: payload.sessions });
-		ctx.render.all();
-	}
+	if (!payload || payload.state === undefined) return false;
+	if (!applySnapshot(payload)) return false;
+	syncExtensionRequests(store.extensionRequests);
+	ctx.render.all();
+	return true;
 }
 
 export const actions = {
@@ -66,13 +68,64 @@ export const actions = {
 	openConnectionInfo,
 	openSessionMenu,
 
-	async newSession() {
+	/** 新建会话：先选择工作区（或添加工作区）。 */
+	newSession(anchor) {
+		const fallback = document.querySelector(".new-session") ?? document.querySelector(".tb-left");
+		const target = anchor instanceof Element ? anchor : fallback;
+		const workspaces = store.workspaces?.length
+			? store.workspaces
+			: store.workspace?.cwd
+				? [{ cwd: store.workspace.cwd, name: store.workspace.name || "工作区", isDefault: true, exists: true }]
+				: [];
+		const items = workspaces.map((ws) => ({
+			label: ws.name,
+			icon: "folder",
+			description: ws.cwd,
+			hint: pathKey(ws.cwd) === pathKey(store.workspace.cwd) ? "当前" : ws.isDefault ? "默认" : "",
+			disabled: !ws.exists,
+			onClick: () => void this.newSessionInWorkspace(ws.cwd),
+		}));
+		if (items.length) items.push("separator");
+		items.push({ label: "添加工作区…", icon: "plus", onClick: () => openAddWorkspaceDialog() });
+		if (target) openMenu(target, items, { width: 320 });
+	},
+
+	async newSessionInWorkspace(workspaceCwd) {
+		if (!workspaceCwd) return;
+		store.ui.sessionTree.collapsed.delete(workspaceCwd);
 		try {
-			const result = await api.newSession();
+			const result = await api.newSession(workspaceCwd);
+			if (!applyServerSnapshot(result)) return;
 			clearDraft();
-			applyServerSnapshot(result);
-			toast("已创建新会话", "success");
+			const ws = store.workspaces.find((item) => pathKey(item.cwd) === pathKey(workspaceCwd));
+			toast(`已在「${ws?.name ?? workspaceCwd}」创建新会话`, "success");
 			focusComposer();
+		} catch (error) {
+			toastError(error);
+		}
+	},
+
+	async addWorkspace(path) {
+		const known = new Set((store.workspaces ?? []).map((ws) => pathKey(ws.cwd)));
+		const result = await api.addWorkspace(path);
+		const added = (result.workspaces ?? []).find((ws) => !known.has(pathKey(ws.cwd)));
+		if (!applyServerSnapshot(result)) return result;
+		toast(added ? `已添加工作区「${added.name}」` : "已添加工作区", "success");
+		return result;
+	},
+
+	async removeWorkspace(ws) {
+		if (!ws?.cwd) return;
+		const ok = await confirmDialog({
+			title: "移除工作区",
+			message: `从左侧移除工作区「${ws.name}」？不会删除该文件夹及其会话文件。`,
+			confirmLabel: "移除",
+			danger: true,
+		});
+		if (!ok) return;
+		try {
+			const result = await api.removeWorkspace(ws.cwd);
+			if (applyServerSnapshot(result)) toast(`已移除工作区「${ws.name}」`, "success");
 		} catch (error) {
 			toastError(error);
 		}
@@ -81,7 +134,9 @@ export const actions = {
 	async switchSession(path) {
 		try {
 			const result = await api.switchSession(path);
-			applyServerSnapshot(result);
+			if (!applyServerSnapshot(result)) return;
+			// A half-written draft belongs to the session it was typed in.
+			clearDraft();
 			ctx.render.trace();
 			toast("已切换会话", "success");
 		} catch (error) {
@@ -91,7 +146,7 @@ export const actions = {
 
 	async refreshSessions() {
 		try {
-			const result = await api.sessions(store.ui.scopeAll);
+			const result = await api.sessions(true);
 			store.sessions = result.sessions ?? [];
 			ctx.render.sidebar();
 			toast("会话列表已刷新", "info", 1600);
@@ -200,6 +255,7 @@ export const actions = {
 		ctx.render.header();
 		ctx.render.composer();
 		ctx.render.sidebar();
+		ctx.render.rail?.();
 		const description =
 			policy === "readonly"
 				? "只读：要求模型不写入、不执行，终端已锁定"
@@ -322,23 +378,6 @@ export const actions = {
 		);
 	},
 
-	openScopeMenu(anchor) {
-		openMenu(
-			anchor,
-			[
-				{ label: "仅当前工作区", icon: "folder", checked: !store.ui.scopeAll, onClick: () => void this.setScope(false) },
-				{ label: "全部工作区", icon: "layers", checked: Boolean(store.ui.scopeAll), onClick: () => void this.setScope(true) },
-			],
-			{ width: 220 },
-		);
-	},
-
-	async setScope(all) {
-		store.ui.scopeAll = all;
-		localStorage.setItem("pi-web-scope", all ? "all" : "workspace");
-		await this.refreshSessions();
-	},
-
 	// ---------------------------------------------------------------- dialogs
 
 	openCommands() {
@@ -421,6 +460,24 @@ export const actions = {
 	},
 
 	openSettings() {
+		const fontSizes = [0.9, 1, 1.1, 1.2, 1.3];
+		// Update the chip highlight in place so switching theme/font/policy does not flicker the modal.
+		const syncSettingsChips = () => {
+			const panel = modal?.panel;
+			if (!panel) return;
+			for (const chip of panel.querySelectorAll(".thinking-chip")) {
+				const text = chip.textContent.trim();
+				const percent = /^(\d+)%$/.exec(text);
+				const active = percent
+					? Math.round(store.ui.fontScale * 100) === Number(percent[1])
+					: text === "浅色"
+						? store.ui.theme === "light"
+						: text === "深色"
+							? store.ui.theme === "dark"
+							: policyLabel(store.policy) === text;
+				chip.classList.toggle("active", active);
+			}
+		};
 		const body = el("div", {}, [
 			el("div", { class: "rail-section-head", text: "外观" }),
 			el("div", { class: "thinking-row", style: { padding: "0 0 10px" } }, [
@@ -430,8 +487,7 @@ export const actions = {
 					text: "浅色",
 					onclick: () => {
 						ctx.actions.setTheme("light");
-						modal.close();
-						this.openSettings();
+						syncSettingsChips();
 					},
 				}),
 				el("button", {
@@ -440,11 +496,26 @@ export const actions = {
 					text: "深色",
 					onclick: () => {
 						ctx.actions.setTheme("dark");
-						modal.close();
-						this.openSettings();
+						syncSettingsChips();
 					},
 				}),
 			]),
+			el("div", { class: "rail-section-head", text: "界面字号" }),
+			el(
+				"div",
+				{ class: "thinking-row", style: { padding: "0 0 10px" } },
+				fontSizes.map((size) =>
+					el("button", {
+						class: `thinking-chip${store.ui.fontScale === size ? " active" : ""}`,
+						type: "button",
+						text: `${Math.round(size * 100)}%`,
+						onclick: () => {
+							setFontScale(size);
+							syncSettingsChips();
+						},
+					}),
+				),
+			),
 			el("div", { class: "rail-section-head", text: "运行策略" }),
 			el("div", { class: "thinking-row", style: { padding: "0 0 10px" } },
 				["full", "plan", "readonly"].map((value) =>
@@ -454,7 +525,7 @@ export const actions = {
 						text: policyLabel(value),
 						onclick: () => {
 							void this.applyPolicy(value);
-							modal.close();
+							syncSettingsChips();
 						},
 					}),
 				),
@@ -554,6 +625,7 @@ export const actions = {
 		store.ui.theme = theme;
 		document.documentElement.dataset.theme = theme;
 		localStorage.setItem("pi-web-theme", theme);
+		ctx.render.chrome?.();
 	},
 };
 
