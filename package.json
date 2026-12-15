@@ -1,0 +1,16 @@
+{
+	"name": "pi-web",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Standalone local web workspace for the pi coding agent: sessions, live transcript, run trajectory, tools",
+	"scripts": {
+		"start": "node src/server.ts",
+		"dev": "node --watch src/server.ts",
+		"demo": "node src/server.ts --demo",
+		"check": "tsc --noEmit -p tsconfig.json"
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	}
+}
