@@ -69,12 +69,13 @@ function workspaceList() {
 
 function isWorkspaceOpen(ws) {
 	if (store.ui.sessionTree.query.trim()) return true;
-	return !store.ui.sessionTree.collapsed.has(ws.cwd);
+	return !store.ui.sessionTree.collapsed.has(pathKey(ws.cwd));
 }
 
 function toggleWorkspace(ws) {
-	if (store.ui.sessionTree.collapsed.has(ws.cwd)) store.ui.sessionTree.collapsed.delete(ws.cwd);
-	else store.ui.sessionTree.collapsed.add(ws.cwd);
+	const key = pathKey(ws.cwd);
+	if (store.ui.sessionTree.collapsed.has(key)) store.ui.sessionTree.collapsed.delete(key);
+	else store.ui.sessionTree.collapsed.add(key);
 	renderSidebar();
 }
 
@@ -453,7 +454,7 @@ export function openAddWorkspaceDialog() {
 		error.textContent = "";
 	});
 	input.addEventListener("keydown", (event) => {
-		if (event.key === "Enter") {
+		if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
 			event.preventDefault();
 			void submit();
 		}

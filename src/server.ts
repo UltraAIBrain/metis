@@ -1,7 +1,7 @@
 // pi web workspace server: local HTTP + SSE in front of `pi --mode rpc`.
 // Zero runtime dependencies, runs on Node >= 22.19 via built-in type stripping.
 import { accessSync, constants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
@@ -24,12 +24,66 @@ const FORCE_DEMO = process.argv.includes("--demo") || process.env.PI_WEB_DEMO ==
 const MAX_BODY = 32 * 1024 * 1024;
 const BIND_ALL = HOST === "0.0.0.0" || HOST === "::";
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]", HOST.toLowerCase()]);
+/** Optional Host allowlist for public/VPS deployments; hostnames only, comma separated. */
+const HOST_ALLOWLIST = new Set(
+	String(process.env.PI_WEB_ALLOWED_HOSTS ?? "")
+		.split(",")
+		.map((item) => item.trim().toLowerCase())
+		.filter(Boolean),
+);
 const AUTH_DISABLED = ["0", "false", "off", "no"].includes(String(process.env.PI_WEB_AUTH ?? "1").trim().toLowerCase());
 const AUTH_ENABLED = !AUTH_DISABLED;
-const AUTH_TOKEN = String(process.env.PI_WEB_TOKEN ?? "").trim() || (AUTH_ENABLED ? randomBytes(24).toString("base64url") : "");
+const TOKEN_FILE = String(process.env.PI_WEB_TOKEN_FILE ?? "").trim();
+const AUTH_TOKEN = initialAuthToken();
 const AUTH_COOKIE = "pi_web_auth";
+const COOKIE_SECURE_MODE = String(process.env.PI_WEB_COOKIE_SECURE ?? "auto").trim().toLowerCase();
+const FILE_INDEX_TTL_MS = envNumber("PI_WEB_FILE_INDEX_TTL_MS", 10_000, 1_000, 600_000);
+const TERMINAL_MAX_SESSIONS = envNumber("PI_WEB_TERMINAL_MAX_SESSIONS", 16, 1, 256);
+const TERMINAL_IDLE_MS = envNumber("PI_WEB_TERMINAL_IDLE_MS", 30 * 60_000, 60_000, 24 * 60 * 60_000);
+const SSE_HEARTBEAT_MS = envNumber("PI_WEB_SSE_HEARTBEAT_MS", 20_000, 5_000, 120_000);
 
 type Json = Record<string, unknown>;
+
+function envNumber(name: string, fallback: number, min: number, max: number): number {
+	const raw = Number(process.env[name] ?? "");
+	return Number.isFinite(raw) && raw >= min && raw <= max ? Math.floor(raw) : fallback;
+}
+
+/** Token precedence: explicit env, then a persistent file (created 0600), then a per-start token. */
+function initialAuthToken(): string {
+	const explicit = String(process.env.PI_WEB_TOKEN ?? "").trim();
+	if (explicit) return explicit;
+	if (!AUTH_ENABLED) return "";
+	if (TOKEN_FILE) {
+		try {
+			const existing = readFileSync(TOKEN_FILE, "utf8").trim();
+			if (existing) return existing;
+		} catch {
+			// no file yet
+		}
+		const generated = randomBytes(24).toString("base64url");
+		try {
+			mkdirSync(dirname(TOKEN_FILE), { recursive: true });
+			writeFileSync(TOKEN_FILE, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+			return generated;
+		} catch (cause) {
+			process.stderr.write(`could not write token file ${TOKEN_FILE}: ${(cause as Error).message}\n`);
+		}
+	}
+	return randomBytes(24).toString("base64url");
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+	"x-content-type-options": "nosniff",
+	"referrer-policy": "no-referrer",
+	"x-frame-options": "DENY",
+	"content-security-policy":
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+};
+
+function securityHeaders(): Record<string, string> {
+	return { ...SECURITY_HEADERS };
+}
 
 /** A request-level failure with an HTTP status; anything else that escapes a route is a 500. */
 class HttpError extends Error {
@@ -816,6 +870,7 @@ function activeWorkspaceRoot(): string {
 function json(res: ServerResponse, status: number, body: unknown): void {
 	const payload = JSON.stringify(body);
 	res.writeHead(status, {
+		...securityHeaders(),
 		"content-type": "application/json; charset=utf-8",
 		"cache-control": "no-store",
 		"content-length": Buffer.byteLength(payload),
@@ -863,7 +918,10 @@ function trustedRequest(req: IncomingMessage): boolean {
 	const host = String(req.headers.host ?? "").trim();
 	if (!host) return false;
 	const hostname = hostnameOf(host);
-	if (!BIND_ALL && !ALLOWED_HOSTNAMES.has(hostname)) return false;
+	// A reverse proxy forwards the public hostname while the socket is bound to loopback.
+	if (HOST_ALLOWLIST.size) {
+		if (!HOST_ALLOWLIST.has(hostname) && !ALLOWED_HOSTNAMES.has(hostname) && !isLoopbackHost(hostname)) return false;
+	} else if (!BIND_ALL && !ALLOWED_HOSTNAMES.has(hostname)) return false;
 	const origin = req.headers.origin;
 	if (origin !== undefined) {
 		if (origin === "null") return false;
@@ -916,11 +974,21 @@ function requestToken(req: IncomingMessage): string {
 	return "";
 }
 
-function authRedirect(res: ServerResponse, url: URL): void {
+/** Behind TLS termination the browser must see a Secure cookie even though Node itself speaks HTTP. */
+function cookieShouldBeSecure(req: IncomingMessage): boolean {
+	if (["1", "true", "always"].includes(COOKIE_SECURE_MODE)) return true;
+	if (["0", "false", "never"].includes(COOKIE_SECURE_MODE)) return false;
+	const forwarded = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim().toLowerCase();
+	return forwarded === "https" || Boolean((req.socket as { encrypted?: boolean }).encrypted);
+}
+
+function authRedirect(req: IncomingMessage, res: ServerResponse, url: URL): void {
 	url.searchParams.delete("token");
+	const secure = cookieShouldBeSecure(req) ? "; Secure" : "";
 	res.writeHead(302, {
+		...securityHeaders(),
 		location: `${url.pathname}${url.search}`,
-		"set-cookie": `${AUTH_COOKIE}=${encodeURIComponent(AUTH_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 30}`,
+		"set-cookie": `${AUTH_COOKIE}=${encodeURIComponent(AUTH_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 30}${secure}`,
 		"cache-control": "no-store",
 	});
 	res.end();
@@ -945,6 +1013,7 @@ function unauthorized(res: ServerResponse, url: URL): void {
 		return;
 	}
 	res.writeHead(401, {
+		...securityHeaders(),
 		"content-type": "text/html; charset=utf-8",
 		"cache-control": "no-store",
 	});
@@ -1049,7 +1118,6 @@ const MAX_INDEX_ENTRIES = (() => {
 	const raw = Number(process.env.PI_WEB_FILE_INDEX_MAX ?? 200_000);
 	return Number.isFinite(raw) && raw >= 1000 ? Math.floor(raw) : 200_000;
 })();
-const FILE_INDEX_TTL_MS = 10_000;
 let fileIndex: { root: string; at: number; entries: FileIndexEntry[]; truncated: boolean } | null = null;
 
 /** One cached walk of the workspace; repeated searches filter this list instead of hitting the disk. */
@@ -1127,6 +1195,39 @@ async function readTextFile(target: string): Promise<Json> {
 	};
 }
 
+/** Minimal standalone transcript export for demo mode (live exports are produced by pi itself). */
+function demoExportHtml(entries: unknown[]): string {
+	const escape = (value: string): string =>
+		value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+	const messages = entries
+		.filter((entry): entry is Json => Boolean(entry) && typeof entry === "object" && (entry as Json).type === "message")
+		.map((entry) => {
+			const message = (entry.message ?? {}) as Json;
+			const role = String(message.role ?? "unknown");
+			const content = message.content;
+			const text = Array.isArray(content)
+				? content
+						.map((block) => {
+							const item = block as Json | null;
+							if (item?.type === "text") return String(item.text ?? "");
+							if (item?.type === "thinking") return `[思考] ${String(item.thinking ?? "")}`;
+							if (item?.type === "toolCall") return `[工具 ${String(item.name ?? "")}] ${JSON.stringify(item.arguments ?? {})}`;
+							if (item?.type === "image") return "[图片]";
+							return "";
+						})
+						.filter(Boolean)
+						.join("\n")
+				: String(content ?? "");
+			return `<article class="msg ${escape(role)}"><div class="role">${escape(role)}</div><pre>${escape(text)}</pre></article>`;
+		})
+		.join("\n");
+	return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>pi 会话导出（演示）</title>
+<style>body{margin:0;background:#f6f6f8;color:#1b1b1f;font:14px/1.7 system-ui,sans-serif}main{max-width:820px;margin:0 auto;padding:32px 20px}
+h1{font-size:20px}.msg{background:#fff;border:1px solid #e6e6ec;border-radius:10px;padding:12px 16px;margin:12px 0}
+.role{font-size:12px;color:#8b8b96;margin-bottom:6px}pre{white-space:pre-wrap;word-break:break-word;margin:0;font:inherit}</style></head>
+<body><main><h1>pi 会话导出 · 演示模式</h1>${messages || "<p>暂无消息</p>"}</main></body></html>`;
+}
+
 // ---------------------------------------------------------------- routes
 
 async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -1145,6 +1246,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/events" && req.method === "GET") {
 		res.writeHead(200, {
+			...securityHeaders(),
 			"content-type": "text/event-stream; charset=utf-8",
 			"cache-control": "no-cache, no-transform",
 			connection: "keep-alive",
@@ -1159,7 +1261,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			} catch {
 				clearInterval(heartbeat);
 			}
-		}, 20_000);
+		}, SSE_HEARTBEAT_MS);
 		heartbeat.unref?.();
 		req.on("close", () => {
 			clearInterval(heartbeat);
@@ -1335,10 +1437,15 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		const dir = join(sessionsRoot(), "exports");
 		await mkdir(dir, { recursive: true });
 		const target = join(dir, `pi-session-${new Date().toISOString().replace(/[:.]/g, "-")}.html`);
-		const result = await hub.agent?.command<Json>("export_html", { outputPath: target }, 60_000);
-		const written = typeof result?.path === "string" ? result.path : target;
-		const downloadable = hub.mode === "live" ? basename(written) : null;
-		json(res, 200, { ok: true, path: written, file: downloadable });
+		let written = target;
+		if (hub.mode === "demo") {
+			// DemoAgent has no session file to export; produce a real HTML file so the download works too.
+			await writeFile(target, demoExportHtml(hub.entries), "utf8");
+		} else {
+			const result = await hub.agent?.command<Json>("export_html", { outputPath: target }, 60_000);
+			if (typeof result?.path === "string" && result.path) written = result.path;
+		}
+		json(res, 200, { ok: true, path: written, file: basename(written) });
 		return;
 	}
 
@@ -1357,6 +1464,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			return;
 		}
 		res.writeHead(200, {
+			...securityHeaders(),
 			"content-type": "text/html; charset=utf-8",
 			"content-disposition": `attachment; filename="${safe}"`,
 			"content-length": info.size,
@@ -1536,8 +1644,6 @@ interface TerminalSession {
 }
 
 const terminalSessions = new Map<string, TerminalSession>();
-const TERMINAL_IDLE_MS = 30 * 60_000;
-const TERMINAL_MAX_SESSIONS = 16;
 
 function terminalShellKind(shell: string): ShellKind {
 	const name = basename(shell).toLowerCase().replace(/\.exe$/, "");
@@ -1862,6 +1968,7 @@ function writeShellLine(session: TerminalSession, line: string): void {
 async function streamTerminalCommand(res: ServerResponse, session: TerminalSession, command: string): Promise<void> {
 	const shell = session.shell;
 	res.writeHead(200, {
+		...securityHeaders(),
 		"content-type": "application/x-ndjson; charset=utf-8",
 		"cache-control": "no-store",
 		"x-accel-buffering": "no",
@@ -2032,6 +2139,7 @@ async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL):
 		return;
 	}
 	res.writeHead(200, {
+		...securityHeaders(),
 		"content-type": MIME[extname(target)] ?? "application/octet-stream",
 		"cache-control": "no-cache",
 		"content-length": info.size,
@@ -2054,11 +2162,16 @@ const server = createServer((req, res) => {
 				error(res, 403, "拒绝来自未知来源的请求");
 				return;
 			}
+			// Unauthenticated liveness probe for systemd / load balancers; no session data exposed.
+			if (url.pathname === "/api/health" && (req.method === "GET" || req.method === "HEAD")) {
+				json(res, 200, { ok: true, mode: hub.mode, uptimeMs: Date.now() - hub.startedAt });
+				return;
+			}
 			if (AUTH_ENABLED) {
 				const queryToken = url.searchParams.get("token");
 				if (queryToken !== null) {
 					if (tokenMatches(queryToken)) {
-						authRedirect(res, url);
+						authRedirect(req, res, url);
 						return;
 					}
 					unauthorized(res, url);
@@ -2094,6 +2207,9 @@ async function main(): Promise<void> {
 		note(`refusing to bind ${HOST} with authentication disabled; set PI_WEB_TOKEN or PI_WEB_AUTH=1`, "error");
 		process.exit(1);
 	}
+	if (BIND_ALL && HOST_ALLOWLIST.size === 0) {
+		process.stderr.write("warning: public bind without PI_WEB_ALLOWED_HOSTS; set it to your VPS hostname to block Host-header attacks\n");
+	}
 	await hub.start();
 	server.on("error", (cause) => {
 		note(`server failed to listen on ${HOST}:${PORT}: ${cause.message}`, "error");
@@ -2106,7 +2222,9 @@ async function main(): Promise<void> {
 		const authLabel = AUTH_ENABLED
 			? process.env.PI_WEB_TOKEN
 				? "token (PI_WEB_TOKEN)"
-				: "token (generated, changes each start)"
+				: TOKEN_FILE
+					? `token (file: ${TOKEN_FILE})`
+					: "token (generated, changes each start)"
 			: "disabled (loopback only)";
 		process.stdout.write(
 			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  workspace  ${WORKSPACE}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
@@ -2125,9 +2243,15 @@ async function shutdown(code = 0): Promise<void> {
 			// ignore
 		}
 	}
-	server.close();
+	// Stop accepting new work, then give in-flight responses a short grace period.
+	let closeDone = (): void => {};
+	const closed = new Promise<void>((resolve) => {
+		closeDone = resolve;
+	});
+	server.close(() => closeDone());
 	disposeTerminalSessions();
 	await hub.dispose();
+	await Promise.race([closed, new Promise<void>((resolve) => setTimeout(resolve, 5_000).unref?.())]);
 	process.exit(code);
 }
 

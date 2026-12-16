@@ -8,6 +8,7 @@
 		"start": "node src/server.ts",
 		"dev": "node --watch src/server.ts",
 		"demo": "node src/server.ts --demo",
+		"deploy:vps": "bash deploy/vps-setup.sh",
 		"check": "tsc --noEmit -p tsconfig.json"
 	},
 	"engines": {

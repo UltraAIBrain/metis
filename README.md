@@ -51,7 +51,7 @@ The demo agent emits the same RPC records as a live bridge, so every view stays 
 
 **轨迹 (trajectory)** — the append-only session entry log: lane ruler for input / model / tool / context, per-entry rows with type chips, search (the input keeps focus while the list filters), full-text expansion, live run metrics (duration, turns, assistant messages, tool calls), and a live row that grows while the model streams.
 
-**Composer** — multi-line input with image attachments (paste or drag), `@` workspace file completion (a bare `@` lists the active workspace root), `/` slash commands and skills, a grouped model picker with thinking levels, and a run policy switch (完全权限 / 计划模式 / 只读模式). The send button stays disabled until there is text or an attachment. While a run is active, Enter queues a follow-up and the send button becomes stop. Switching sessions clears the unsent draft.
+**Composer** — multi-line input with image attachments (paste or drag), `@` workspace file completion (a bare `@` lists the active workspace root; typing `/` path segments keeps suggestions alive), `/` slash commands and skills, a grouped model picker with thinking levels, and a run policy switch (完全权限 / 计划模式 / 只读模式). Enter while an IME composition is active never picks a suggestion or sends, so Chinese input behaves normally. The send button stays disabled until there is text or an attachment. While a run is active, Enter queues a follow-up and the send button becomes stop; in demo mode queued prompts still run in order. Switching sessions clears the unsent draft.
 
 **Right rail (tabbed tools)** — opens on the `开始` panel: a centered workspace mark and four launcher cards — 工作区文件 (Ctrl+P), 新建终端, 会话信息 and 更多工具. Opening a tool creates a tab in the rail — **文件浏览**, **终端**, **会话信息** — with an active underline, per-tab close button and a `+` button to add or switch tabs. Tabs keep their own state while you move between them:
 
@@ -59,7 +59,7 @@ The demo agent emits the same RPC records as a live bridge, so every view stays 
 - **终端** — a real-terminal-style pane backed by a persistent shell session per tab. The prompt (`cwd ❯`) sits inline in the scrollback and follows the shell's live working directory; `cd`/`pushd` persist between commands. Streamed output interprets ANSI colors, carriage-return overwrites (progress bars), backspaces and tabs. Keys: ↑/↓ (or `Ctrl+P`/`Ctrl+N`) walk history, Tab completes commands from `PATH` and workspace paths, `Ctrl+C` interrupts the running command (kills the shell process tree, then restarts a shell in the last known directory) or cancels the current line, `Ctrl+L` clears the screen, and `Ctrl+A/E/U/K/W/D` edit the line readline-style. Typing continues while a command runs and Enter queues the next command; the tab shows a running dot and the status shows the queue count. Toolbar buttons clear the screen and restart the session. A terminal that has not run a command yet follows a workspace switch automatically; one with history keeps its shell (use restart to move it).
 - **会话信息** — token/cost/context tiles, message & tool counters, cache reads/writes, environment info, and quick actions (export HTML, compact context, rename, settings).
 
-**Extras** — light/dark themes, interface font size (90–130%, persisted locally), `Ctrl+P` files search, `Ctrl+N` new session, `Ctrl+\`` terminal tab, `Ctrl+/` focus composer, session export to HTML, context compaction, queue clearing, and prompt-template/skill discovery from `get_commands`. Deep links: `?rail=files|terminal|info` opens that tab, `?rail=none` starts collapsed.
+**Extras** — light/dark themes, interface font size (90–130%, persisted locally), keyboard focus rings and reduced-motion support, `Ctrl+P` files search, `Ctrl+N` new session, `Ctrl+\`` terminal tab, `Ctrl+/` focus composer, session export to HTML (demo mode writes a real, downloadable HTML file too), context compaction, queue clearing, and prompt-template/skill discovery from `get_commands`. Deep links: `?rail=files|terminal|info` opens that tab, `?rail=none` starts collapsed.
 
 Extension UI dialogs (`confirm`, `select`, `input`, `editor`) open as modals and their answers are sent back to pi. `notify` becomes a toast, `setTitle` updates the document title, and `set_editor_text` replaces the composer contents. `setStatus` and `setWidget` are accepted but not rendered.
 
@@ -117,17 +117,72 @@ Treat it as a seatbelt, not a sandbox. Use containers or a VM if you need real i
 
 ### Authentication and binding
 
-The server requires an access token by default. Set `PI_WEB_TOKEN` for a stable token; otherwise a random token is generated at startup and printed with the login link. The browser exchanges `?token=` for an HttpOnly, SameSite=Strict cookie and redirects to the URL without the token; non-browser clients can send `Authorization: Bearer <token>`. Set `PI_WEB_AUTH=0` to disable authentication, which is only allowed while `HOST` is a loopback address; binding a non-loopback address without authentication is refused at startup.
+The server requires an access token by default. Set `PI_WEB_TOKEN` for a stable token, or `PI_WEB_TOKEN_FILE` to keep a generated token on disk (created with mode `0600`, reused on restart); otherwise a random token is generated per start and printed with the login link. The browser exchanges `?token=` for an HttpOnly, SameSite=Strict cookie and redirects to the URL without the token; the cookie gains `Secure` automatically when TLS termination is detected via `X-Forwarded-Proto: https` (override with `PI_WEB_COOKIE_SECURE`). Non-browser clients can send `Authorization: Bearer <token>`. `GET /api/health` is an unauthenticated liveness probe that only reports mode and uptime. Set `PI_WEB_AUTH=0` to disable authentication, which is only allowed while `HOST` is a loopback address; binding a non-loopback address without authentication is refused at startup.
 
 ### Request validation
 
 The server is single-user. Token authentication plus the following checks stop a malicious web page from driving it through the browser:
 
-- Requests whose `Host` header is not loopback (`127.0.0.1`, `localhost`, `::1`, or the configured `HOST`) are rejected with `403` (DNS rebinding).
+- Requests whose `Host` header is not loopback (`127.0.0.1`, `localhost`, `::1`, or the configured `HOST`) are rejected with `403` (DNS rebinding). On a public/VPS bind, set `PI_WEB_ALLOWED_HOSTS` to your hostname(s) to enforce the same check there.
+- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a strict Content-Security-Policy; the boot-error helper is a separate script so no inline JavaScript is needed.
 - Browser requests with a cross-site `Origin` (or `Sec-Fetch-Site: cross-site`) are rejected with `403`; `Origin: null` is rejected as well.
 - Request bodies must be sent as `application/json`; any other content type gets `415`. Non-browser clients without an `Origin` header (curl, scripts) still work as long as they send `Content-Type: application/json`.
 - Browser clients without an auth cookie get `401` plus a token entry page; API clients get `401` JSON.
 - Workspace paths, initial terminal working directories and session switches are checked after `realpath` so symlinks cannot escape their root, and static assets are confined to `public/`. Once started, terminal commands behave like a normal shell and may `cd` outside the workspace.
+
+### Running on a cloud VPS
+
+**One command** (Debian/Ubuntu with Node.js >= 22.19):
+
+```bash
+git clone https://github.com/UltraAIBrain/metis.git /opt/pi-web && cd /opt/pi-web && sudo bash deploy/vps-setup.sh --domain pi.example.com
+```
+
+The script clones/updates the repo, creates a `piweb` system user and workspace, writes a persistent token (`/etc/pi-web/token`, mode `0600`), installs a hardened systemd unit and an Nginx proxy stub, enables the service and checks `/api/health`. It is idempotent: re-running only pulls updates and leaves the token intact. Use `--dry-run` to preview, `--no-nginx` to skip Nginx, `--port`, `--workspace`, `--user`, `--token-file` or `--pi-bin` to override defaults; `npm run deploy:vps -- --domain ...` is equivalent once the repo is checked out.
+
+Bind to localhost and let a TLS reverse proxy handle public traffic. A minimal systemd unit (the same shape the script generates):
+
+```ini
+[Unit]
+Description=pi web workspace
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/metis
+Environment=HOST=127.0.0.1
+Environment=PORT=4321
+Environment=PI_WEB_CWD=/home/pi/work
+Environment=PI_WEB_ALLOWED_HOSTS=pi.example.com
+Environment=PI_WEB_TOKEN_FILE=/etc/pi-web/token
+ExecStart=/usr/bin/node src/server.ts
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Create `/etc/pi-web/token` once with restrictive permissions (`install -d -m 700 /etc/pi-web && umask 077 && printf '%s\n' 'your-long-random-token' > /etc/pi-web/token`), then use `https://pi.example.com/?token=...` to sign in. The token is stripped from the URL and stored in a `Secure` HttpOnly cookie because the proxy forwards `X-Forwarded-Proto: https`.
+
+Nginx example:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4321;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 300s;
+    client_max_body_size 40m;
+}
+```
+
+`proxy_buffering off` and the long read timeout keep SSE events and long terminal commands flowing. `GET /api/health` can be used by monitoring without a token. For smaller VPS instances, lower `PI_WEB_FILE_INDEX_MAX`, `PI_WEB_TERMINAL_MAX_SESSIONS` and `PI_WEB_SESSION_DIR` retention as needed; raise `PI_WEB_SSE_HEARTBEAT_MS` only if your proxy requires a longer keepalive interval.
 
 ## Configuration
 
@@ -143,8 +198,15 @@ The server is single-user. Token authentication plus the following checks stop a
 | `PI_WEB_WORKSPACES_FILE` | `~/.pi/agent/pi-web-workspaces.json` | JSON file storing the added workspace folders |
 | `PI_WEB_SHELL` | `cmd.exe` / `bash` | shell used by the terminal tool |
 | `PI_WEB_TOKEN` | generated per start | fixed access token |
+| `PI_WEB_TOKEN_FILE` | unset | file used to persist a generated token (created `0600`) |
 | `PI_WEB_AUTH` | `1` | `0` disables auth (loopback only) |
+| `PI_WEB_ALLOWED_HOSTS` | unset | comma-separated Host allowlist; strongly recommended on a public bind |
+| `PI_WEB_COOKIE_SECURE` | `auto` | `1`/`0` override for the auth cookie Secure flag; `auto` follows `X-Forwarded-Proto` |
 | `PI_WEB_FILE_INDEX_MAX` | `200000` | maximum indexed workspace entries |
+| `PI_WEB_FILE_INDEX_TTL_MS` | `10000` | file-search index cache lifetime |
+| `PI_WEB_TERMINAL_MAX_SESSIONS` | `16` | maximum concurrent terminal sessions |
+| `PI_WEB_TERMINAL_IDLE_MS` | `1800000` | idle terminal session timeout |
+| `PI_WEB_SSE_HEARTBEAT_MS` | `20000` | SSE keepalive interval |
 
 pi resolution order: `PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `pi` on `PATH`.
 
@@ -173,7 +235,7 @@ Frontend modules are native ES modules — no bundler, no npm dependencies. The 
 - The transcript is fully re-rendered on snapshots and patched only for the live message; very long sessions (>1k entries) can still feel heavy. The trajectory view renders the newest 200 matching rows and loads earlier rows on demand, and its lane ruler merges rows into at most about 200 segments.
 - In-progress thinking/tool output is client-side; the server treats `get_entries` as the source of truth.
 - Extension dialogs (`confirm` / `select` / `input` / `editor`) are answered in the browser; `setStatus` / `setWidget` are ignored, and RPC-mode limitations of pi itself still apply (`custom()` etc.).
-- File search keeps a cached workspace index (200,000 entries by default, 10 s TTL); entries beyond the cap are not searchable and the UI shows a truncation warning. Raise `PI_WEB_FILE_INDEX_MAX` for larger workspaces.
+- File search keeps a cached workspace index (200,000 entries by default, 10 s TTL); entries beyond the cap are not searchable and the UI shows a truncation warning. Raise `PI_WEB_FILE_INDEX_MAX` or tune `PI_WEB_FILE_INDEX_TTL_MS` for larger workspaces.
 - The terminal is pipe-based, not a PTY: full-screen TUIs (`vim`, `htop`) and programs that require a console will not work, and interactive line prompts may consume the sentinel line. `Ctrl+C` kills the shell process tree (on Windows via `taskkill /T /F`) and the next command starts a fresh shell in the last known working directory, so environment changes do not survive an interrupt. Normal commands share persistent shell state; closing the tab, restarting the session, or exceeding the limits (16 sessions, 30 minutes idle) kills the shell. Tab completion lists at most 500 candidates and a command's output keeps the newest 4,000 lines.
 - If pi exits, the server falls back to demo mode and does not auto-reconnect; restart the server to connect again.
 - The server executes shell commands with your user privileges. Token auth protects remote access, but it is not a sandbox; use a container or VM for real isolation.

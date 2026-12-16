@@ -47,7 +47,7 @@ export const actions = {
 	scrollToEntry(id) {
 		this.setTab("chat");
 		requestAnimationFrame(() => {
-			const node = document.querySelector(`[data-entry-id="${String(id).replace(/"/g, "")}"]`);
+			const node = [...document.querySelectorAll("[data-entry-id]")].find((item) => item.dataset.entryId === String(id));
 			if (!node) return;
 			node.scrollIntoView({ block: "center", behavior: "smooth" });
 			node.animate(
@@ -92,7 +92,7 @@ export const actions = {
 
 	async newSessionInWorkspace(workspaceCwd) {
 		if (!workspaceCwd) return;
-		store.ui.sessionTree.collapsed.delete(workspaceCwd);
+		store.ui.sessionTree.collapsed.delete(pathKey(workspaceCwd));
 		try {
 			const result = await api.newSession(workspaceCwd);
 			if (!applyServerSnapshot(result)) return;

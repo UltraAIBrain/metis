@@ -13,6 +13,7 @@ let composerRefs = null;
 let attachments = [];
 let suggestState = { open: false, items: [], index: 0, kind: null, start: 0, end: 0 };
 let sending = false;
+let lastTranscriptSession = null;
 
 export function initChat() {
 	ctx.render.header = renderHeader;
@@ -257,7 +258,12 @@ export function buildItems() {
 export function renderTranscript() {
 	const root = $("#transcript");
 	if (!root) return;
-	const nearBottom = isNearBottom(root);
+	// First paint and session switches must land at the latest message even when the
+	// transcript is taller than the viewport (scrollTop still starts at 0).
+	const sessionKey = `${store.state.sessionId ?? ""}@${store.workspace.cwd ?? ""}`;
+	const freshSession = sessionKey !== lastTranscriptSession;
+	lastTranscriptSession = sessionKey;
+	const nearBottom = freshSession || isNearBottom(root);
 	const previousTop = root.scrollTop;
 	const items = buildItems();
 
@@ -393,7 +399,7 @@ function metaHtml(item) {
 	const duration = Math.max(0, (item.endAt || Date.now()) - (item.startAt || Date.now()));
 	const iconName = status.key === "running" ? "" : status.key === "error" ? "alert" : "check-circle";
 	return `${status.key === "running" ? '<span class="status-icon"><span class="spinner"></span></span>' : `<span class="status-icon">${icon(iconName, 13)}</span>`}
-		<button class="meta-text" type="button" data-act="toggle-meta" data-id="${item.id}">
+		<button class="meta-text" type="button" data-act="toggle-meta" data-id="${escapeHtml(String(item.id ?? ""))}">
 			<span>${status.label}${status.key === "running" ? "" : `，用时 ${formatDuration(duration)}`}</span>
 			${icon("chevron-down", 11)}
 		</button>`;
@@ -960,11 +966,16 @@ export function getDraft() {
 
 function triggerAt(value, position) {
 	const before = value.slice(0, position);
-	const match = before.match(/(^|\s)([/@])([^\s/]*)$/);
+	// Commands are flat names; file references may contain `/` or `\` path segments.
+	const match = before.match(/(^|\s)([/@])([^\s]*)$/);
 	if (!match) return null;
-	const token = `${match[2]}${match[3]}`;
-	return { kind: match[2] === "/" ? "command" : "file", query: match[3], start: position - token.length, end: position };
+	if (match[2] === "/" && match[3].includes("/")) return null;
+	const query = match[3];
+	const token = `${match[2]}${query}`;
+	return { kind: match[2] === "/" ? "command" : "file", query, start: position - token.length, end: position };
 }
+
+let suggestSeq = 0;
 
 const updateSuggestions = debounce(async () => {
 	if (!composerRefs) return;
@@ -974,13 +985,15 @@ const updateSuggestions = debounce(async () => {
 		closeSuggest();
 		return;
 	}
+	const seq = ++suggestSeq;
+	const stillValid = () => seq === suggestSeq && composerRefs?.textarea.value === textarea.value && composerRefs?.textarea.selectionStart === textarea.selectionStart;
 	if (trigger.kind === "command") {
 		const query = trigger.query.toLowerCase();
 		const items = store.commands
 			.filter((command) => !query || String(command.name).toLowerCase().includes(query))
 			.slice(0, 9)
 			.map((command) => ({ label: `/${command.name}`, name: `/${command.name}`, desc: command.description ?? command.source ?? "", value: `/${command.name} ` }));
-		showSuggest(items, trigger, composer);
+		if (stillValid()) showSuggest(items, trigger, composer);
 		return;
 	}
 	try {
@@ -990,16 +1003,16 @@ const updateSuggestions = debounce(async () => {
 			const items = (result.entries ?? [])
 				.slice(0, 12)
 				.map((entry) => ({ label: entry.path, name: entry.name ?? entry.path, desc: entry.dir ? "目录" : "文件", value: `@${entry.path} `, icon: entry.dir ? "folder" : "file" }));
-			showSuggest(items, trigger, composer);
+			if (stillValid()) showSuggest(items, trigger, composer);
 			return;
 		}
 		const result = await api.searchFiles(trigger.query);
 		const items = (result.files ?? [])
 			.slice(0, 12)
 			.map((file) => ({ label: file.path, name: file.path, desc: file.dir ? "目录" : "文件", value: `@${file.path} `, icon: file.dir ? "folder" : "file" }));
-		showSuggest(items, trigger, composer);
+		if (stillValid()) showSuggest(items, trigger, composer);
 	} catch {
-		closeSuggest();
+		if (stillValid()) closeSuggest();
 	}
 }, 140);
 
@@ -1042,6 +1055,7 @@ function showSuggest(items, trigger, composer) {
 }
 
 function closeSuggest() {
+	suggestSeq += 1;
 	if (!composerRefs) return;
 	suggestState.open = false;
 	const node = composerRefs.composer.querySelector(".suggest");
@@ -1049,6 +1063,8 @@ function closeSuggest() {
 }
 
 function handleSuggestKey(event) {
+	// Enter confirms an IME candidate in Chinese input; never treat it as a suggestion pick.
+	if (event.isComposing || event.keyCode === 229) return false;
 	if (event.key === "Escape") {
 		event.preventDefault();
 		closeSuggest();
@@ -1140,13 +1156,18 @@ export function openSearch() {
 
 // ------------------------------------------------------------------ raw message viewer
 
+function isoOrEmpty(value) {
+	const time = new Date(value);
+	return Number.isNaN(time.getTime()) ? "" : time.toISOString();
+}
+
 export function openRawMessage(item) {
 	const blocks = item.blocks ?? [];
 	const raw = {
 		role: "assistant",
 		id: item.id,
 		model: item.model || store.state.model?.id,
-		startedAt: new Date(item.startAt).toISOString(),
+		startedAt: isoOrEmpty(item.startAt),
 		status: item.stopReason,
 		usage: item.usage,
 		blocks,

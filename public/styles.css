@@ -4183,6 +4183,23 @@ body.sidebar-resizing {
 	}
 }
 
+/* Keyboard users get a consistent ring even where components clear the native outline. */
+:where(button, a, input, textarea, [role="button"], [role="tab"], [tabindex]):focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
 /* ------------------------------------------------------------------ responsive */
 
 @media (max-width: 1240px) {

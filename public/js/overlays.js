@@ -212,7 +212,7 @@ export function askText({ title, label, value = "", placeholder = "", confirmLab
 			input.select();
 		}, 30);
 		input.addEventListener("keydown", (event) => {
-			if (event.key === "Enter") submit();
+			if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) submit();
 		});
 	});
 }

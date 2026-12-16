@@ -51,7 +51,7 @@ node src/server.ts --demo
 
 **轨迹** — 只追加的会话条目日志：输入 / 模型 / 工具 / 上下文四泳道刻度尺、带类型标签的条目行、搜索（输入时列表实时过滤且输入框保持焦点）、全文展开，以及运行中的实时指标（时长、轮次、助手消息数、工具调用数）和随流式输出增长的实时行。
 
-**输入区** — 多行输入框，支持图片附件（粘贴或拖拽）、`@` 工作区文件补全（单独输入 `@` 会列出当前活动工作区的顶层条目）、`/` 斜杠指令与技能、按 provider 分组的模型选择器与思考等级，以及运行策略切换（完全权限 / 计划模式 / 只读模式）。没有文字或附件时发送按钮保持禁用。运行中按 Enter 会把消息加入队列，发送按钮变为停止按钮；切换会话时会清空未发送的草稿。
+**输入区** — 多行输入框，支持图片附件（粘贴或拖拽）、`@` 工作区文件补全（单独输入 `@` 会列出当前活动工作区的顶层条目，继续输入 `/` 路径层级时候选不会消失）、`/` 斜杠指令与技能、按 provider 分组的模型选择器与思考等级，以及运行策略切换（完全权限 / 计划模式 / 只读模式）。中文输入法组字期间按 Enter 只确认候选词，不会误选补全或发送消息。没有文字或附件时发送按钮保持禁用。运行中按 Enter 会把消息加入队列，发送按钮变为停止按钮；演示模式下的排队消息也会按顺序真正执行；切换会话时会清空未发送的草稿。
 
 **右侧工具面板（多标签）** — 默认打开「开始」面板：居中的工作区标志和四张启动卡片——工作区文件（Ctrl+P）、新建终端、会话信息、更多工具。打开工具会在右栏创建标签——**文件浏览**、**终端**、**会话信息**——带激活下划线、独立关闭按钮和 `+` 添加/切换按钮。切换标签时各自状态保持不变：
 
@@ -59,7 +59,7 @@ node src/server.ts --demo
 - **终端** — 仿真实终端的交互面板，每个标签背后是一个持久 shell 会话。提示符（`cwd ❯`）内联在滚动历史中并实时跟随 shell 工作目录，`cd` / `pushd` 在命令之间保持生效。流式输出会解析 ANSI 颜色、回车覆盖（进度条）、退格与制表符。按键：↑/↓（或 `Ctrl+P`/`Ctrl+N`）翻阅历史，Tab 补全 `PATH` 命令与工作区路径，`Ctrl+C` 中断正在运行的命令（杀掉 shell 进程树，下一条命令会在上次已知目录重新拉起 shell）或取消当前行，`Ctrl+L` 清屏，`Ctrl+A/E/U/K/W/D` 按 readline 习惯编辑当前行。命令运行期间仍可继续输入并 Enter 排队下一条；标签上显示运行中小圆点，工具栏状态显示队列数量。工具栏按钮可清屏和重启会话。尚未执行过命令的终端会在切换工作区时自动跟随到新工作区；已有历史的终端保留原 shell（可点击重启迁移）。
 - **会话信息** — token / 成本 / 上下文磁贴，消息与工具调用计数，缓存读/写统计，模型 / 思考等级 / 工作区 / 连接等环境信息，以及快捷操作（导出 HTML、压缩上下文、重命名、设置）。
 
-**其他** — 明暗主题、界面字号（90–130%，本地持久化）、`Ctrl+P` 文件搜索、`Ctrl+N` 新建会话、`Ctrl+\`` 打开终端标签、`Ctrl+/` 聚焦输入框、会话导出 HTML、上下文压缩、清空队列，以及基于 `get_commands` 的提示词模板/技能发现。深链接：`?rail=files|terminal|info` 直接打开对应标签，`?rail=none` 默认收起右栏。
+**其他** — 明暗主题、界面字号（90–130%，本地持久化）、键盘焦点描边与减少动画偏好支持、`Ctrl+P` 文件搜索、`Ctrl+N` 新建会话、`Ctrl+\`` 打开终端标签、`Ctrl+/` 聚焦输入框、会话导出 HTML（演示模式也会生成可下载的真实 HTML 文件）、上下文压缩、清空队列，以及基于 `get_commands` 的提示词模板/技能发现。深链接：`?rail=files|terminal|info` 直接打开对应标签，`?rail=none` 默认收起右栏。
 
 扩展的 UI 对话框（`confirm`、`select`、`input`、`editor`）会在浏览器中弹出模态框，回答会回传给 pi；`notify` 显示为 toast，`setTitle` 更新页面标题，`set_editor_text` 替换输入框内容。`setStatus` 与 `setWidget` 会被接收但不会渲染。
 
@@ -117,17 +117,72 @@ pi 本身没有内置权限系统。Web 层增加了一套实用策略：
 
 ### 鉴权与绑定地址
 
-服务默认要求访问令牌。设置 `PI_WEB_TOKEN` 可使用固定令牌；否则每次启动都会生成随机令牌并随登录链接一起打印。浏览器访问带 `?token=` 的链接后会把它换成一个 HttpOnly、SameSite=Strict 的 cookie，并跳转到不含 token 的地址；非浏览器客户端可发送 `Authorization: Bearer <token>`。设置 `PI_WEB_AUTH=0` 可关闭鉴权，但只有 `HOST` 为回环地址时才允许；未开启鉴权时绑定非回环地址会在启动时被拒绝。
+服务默认要求访问令牌。设置 `PI_WEB_TOKEN` 可使用固定令牌；设置 `PI_WEB_TOKEN_FILE` 则可把生成的令牌持久化到文件（权限 `0600`，重启后继续复用）；否则每次启动都会生成随机令牌并随登录链接一起打印。浏览器访问带 `?token=` 的链接后会把它换成一个 HttpOnly、SameSite=Strict 的 cookie，并跳转到不含 token 的地址；检测到 `X-Forwarded-Proto: https` 时 cookie 会自动加上 `Secure`（可用 `PI_WEB_COOKIE_SECURE` 覆盖）。非浏览器客户端可发送 `Authorization: Bearer <token>`。`GET /api/health` 是不需要令牌的存活探针，只返回模式与运行时间。设置 `PI_WEB_AUTH=0` 可关闭鉴权，但只有 `HOST` 为回环地址时才允许；未开启鉴权时绑定非回环地址会在启动时被拒绝。
 
 ### 请求校验
 
 服务是单用户的。访问令牌与下列校验共同防止恶意网页通过浏览器驱动它：
 
-- `Host` 头不是回环地址（`127.0.0.1`、`localhost`、`::1` 或配置的 `HOST`）的请求会返回 `403`（防 DNS 重绑定）。
+- `Host` 头不是回环地址（`127.0.0.1`、`localhost`、`::1` 或配置的 `HOST`）的请求会返回 `403`（防 DNS 重绑定）。公网/VPS 部署时请设置 `PI_WEB_ALLOWED_HOSTS` 为你的域名，以便在反向代理后继续执行同样校验。
+- 所有响应都会带上 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` 和严格的 Content-Security-Policy；启动错误提示已拆成独立脚本，页面无需内联 JavaScript。
 - 携带跨站 `Origin`（或 `Sec-Fetch-Site: cross-site`）的浏览器请求会返回 `403`；`Origin: null` 同样拒绝。
 - 请求体必须使用 `application/json`，其他内容类型返回 `415`。不带 `Origin` 头的非浏览器客户端（curl、脚本）只要发送 `Content-Type: application/json` 仍可正常使用。
 - 浏览器没有鉴权 cookie 时会收到 `401` 和令牌输入页；API 客户端收到 `401` JSON。
 - 工作区路径、终端的初始工作目录与会话切换都会在 `realpath` 之后校验，防止符号链接逃逸；静态资源限制在 `public/` 内。终端启动后就像普通 shell 一样，可以 `cd` 到工作区之外。
+
+### 部署在云 VPS 上
+
+**一键命令**（Debian/Ubuntu，已安装 Node.js >= 22.19）：
+
+```bash
+git clone https://github.com/UltraAIBrain/metis.git /opt/pi-web && cd /opt/pi-web && sudo bash deploy/vps-setup.sh --domain pi.example.com
+```
+
+脚本会克隆/更新仓库、创建 `piweb` 系统用户与工作区、生成持久化令牌（`/etc/pi-web/token`，权限 `0600`）、写入加固后的 systemd 单元与 Nginx 反代配置、启用服务并检查 `/api/health`。重复执行只会拉取更新，不会重置令牌。可用 `--dry-run` 预览、`--no-nginx` 跳过 Nginx，或用 `--port`、`--workspace`、`--user`、`--token-file`、`--pi-bin` 覆盖默认值；仓库内也可运行 `npm run deploy:vps -- --domain ...`。
+
+建议只绑定回环地址，由 TLS 反向代理对外服务。systemd 示例（脚本生成的配置与之相同）：
+
+```ini
+[Unit]
+Description=pi web workspace
+After=network.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/metis
+Environment=HOST=127.0.0.1
+Environment=PORT=4321
+Environment=PI_WEB_CWD=/home/pi/work
+Environment=PI_WEB_ALLOWED_HOSTS=pi.example.com
+Environment=PI_WEB_TOKEN_FILE=/etc/pi-web/token
+ExecStart=/usr/bin/node src/server.ts
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+先创建一次令牌文件并收紧权限：`install -d -m 700 /etc/pi-web && umask 077 && printf '%s\n' 'your-long-random-token' > /etc/pi-web/token`，然后用 `https://pi.example.com/?token=...` 登录。代理转发 `X-Forwarded-Proto: https` 后，令牌会从 URL 中移除并写入 `Secure` HttpOnly cookie。
+
+Nginx 示例：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4321;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 300s;
+    client_max_body_size 40m;
+}
+```
+
+`proxy_buffering off` 和较长的读超时能保证 SSE 事件与长时间运行的终端命令不被缓冲截断。监控可直接使用无需令牌的 `GET /api/health`。小规格 VPS 可调低 `PI_WEB_FILE_INDEX_MAX`、`PI_WEB_TERMINAL_MAX_SESSIONS` 等参数；`PI_WEB_SSE_HEARTBEAT_MS` 只在代理要求更长保活间隔时才需要调整。
 
 ## 配置
 
@@ -143,8 +198,15 @@ pi 本身没有内置权限系统。Web 层增加了一套实用策略：
 | `PI_WEB_WORKSPACES_FILE` | `~/.pi/agent/pi-web-workspaces.json` | 保存已添加工作区文件夹的 JSON 文件 |
 | `PI_WEB_SHELL` | `cmd.exe` / `bash` | 终端工具使用的 shell |
 | `PI_WEB_TOKEN` | 每次启动生成 | 固定访问令牌 |
+| `PI_WEB_TOKEN_FILE` | 未设置 | 持久化生成令牌的文件（创建时权限 `0600`） |
 | `PI_WEB_AUTH` | `1` | 设为 `0` 关闭鉴权（仅回环地址） |
+| `PI_WEB_ALLOWED_HOSTS` | 未设置 | 逗号分隔的 Host 白名单，公网部署强烈建议设置 |
+| `PI_WEB_COOKIE_SECURE` | `auto` | 鉴权 cookie 的 Secure 标志；`1`/`0` 强制覆盖，`auto` 跟随 `X-Forwarded-Proto` |
 | `PI_WEB_FILE_INDEX_MAX` | `200000` | 文件索引的最大条目数 |
+| `PI_WEB_FILE_INDEX_TTL_MS` | `10000` | 文件搜索索引缓存时间 |
+| `PI_WEB_TERMINAL_MAX_SESSIONS` | `16` | 终端会话最大并发数 |
+| `PI_WEB_TERMINAL_IDLE_MS` | `1800000` | 空闲终端会话超时 |
+| `PI_WEB_SSE_HEARTBEAT_MS` | `20000` | SSE 保活间隔 |
 
 pi 解析顺序：`PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `PATH` 上的 `pi`。
 
@@ -173,7 +235,7 @@ pi 解析顺序：`PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `PATH` �
 - 对话视图在收到快照时会整篇重渲染，只对运行中的 live 消息做局部更新；超长会话（>1000 条目）仍可能变慢。轨迹视图只渲染最新 200 条匹配条目，更早的按需加载，泳道刻度尺会把条目合并成最多约 200 段。
 - 运行中的思考/工具输出只存在客户端；服务端始终以 `get_entries` 为准。
 - 扩展对话框（`confirm` / `select` / `input` / `editor`）可以在浏览器中应答；`setStatus` / `setWidget` 仍被忽略，pi 自身在 RPC 模式下的限制（`custom()` 等）依然存在。
-- 文件搜索使用缓存索引（默认最多 200,000 项、10 秒 TTL）；超出上限的文件无法搜到，界面会给出截断提示。工作区更大时可调高 `PI_WEB_FILE_INDEX_MAX`。
+- 文件搜索使用缓存索引（默认最多 200,000 项、10 秒 TTL）；超出上限的文件无法搜到，界面会给出截断提示。工作区更大时可调高 `PI_WEB_FILE_INDEX_MAX` 或调整 `PI_WEB_FILE_INDEX_TTL_MS`。
 - 终端基于管道而不是 PTY：`vim`、`htop` 这类全屏交互程序以及需要控制台的程序无法工作，交互式行提示可能会吞掉哨兵行。`Ctrl+C` 会杀掉 shell 进程树（Windows 上通过 `taskkill /T /F`），下一条命令会在上次已知工作目录重新拉起 shell，因此环境变量改动不会在中断后保留。正常命令之间共享持久 shell 状态；关闭标签、重启会话，或超过限制（最多 16 个会话、空闲 30 分钟）都会杀掉 shell。Tab 补全最多返回 500 个候选，单条命令的输出保留最新 4,000 行。
 - pi 进程退出时，服务会回退到演示模式并且不会自动重连；重启服务即可重新连接。
 - 服务以你的用户权限执行 shell 命令。访问令牌能保护远程访问，但它不是沙箱；需要真正隔离时请使用容器或虚拟机。

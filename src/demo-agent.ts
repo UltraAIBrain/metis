@@ -90,6 +90,8 @@ export class DemoAgent {
 	private sessionId = randomUUID();
 	private sessionName = "架构梳理与下一步";
 	private entries: DemoEntry[] = [];
+	/** Follow-up prompts queued while the scripted run is active; drained when it settles. */
+	private followUps: string[] = [];
 	private turns = 1;
 	private toolCalls = 0;
 	private totalTokens = 0;
@@ -361,6 +363,7 @@ export class DemoAgent {
 			case "new_session":
 				this.clearTimers();
 				this.entries = [];
+				this.followUps = [];
 				this.sessionId = randomUUID();
 				this.sessionName = "";
 				this.turns = 0;
@@ -370,9 +373,11 @@ export class DemoAgent {
 				this.emit({ type: "session_info_changed", name: "" });
 				return { cancelled: false } as T;
 			case "switch_session":
+				this.followUps = [];
 				this.sessionName = "架构梳理与下一步";
 				return { cancelled: false } as T;
 			case "clear_queue":
+				this.followUps = [];
 				return { steering: [], followUp: [] } as T;
 			case "compact": {
 				this.emit({ type: "compaction_start", reason: "manual" });
@@ -388,7 +393,9 @@ export class DemoAgent {
 			}
 			case "abort":
 				this.clearTimers();
+				this.followUps = [];
 				this.running = false;
+				this.emit({ type: "queue_update", steering: [], followUp: [] });
 				this.emit({ type: "agent_settled", aborted: true });
 				return {} as T;
 			case "export_html":
@@ -407,9 +414,8 @@ export class DemoAgent {
 		}
 	}
 
-	prompt(text: string, images?: unknown[], behavior?: string): Promise<{ disposition: string }> {
-		const disposition = this.running ? (behavior === "steer" ? "queued" : "queued") : "started";
-		const userEntry: DemoEntry = {
+	private userEntry(text: string, images?: unknown[]): DemoEntry {
+		return {
 			type: "message",
 			id: hex(),
 			parentId: this.entries.at(-1)?.id ?? null,
@@ -426,16 +432,20 @@ export class DemoAgent {
 				timestamp: now(),
 			},
 		};
+	}
 
+	prompt(text: string, images?: unknown[], behavior?: string): Promise<{ disposition: string }> {
+		const userEntry = this.userEntry(text, images);
 		if (this.running) {
 			this.entries.push(userEntry);
-			this.emit({ type: "queue_update", steering: [], followUp: [text] });
-			return Promise.resolve({ disposition });
+			this.followUps.push(text);
+			this.emit({ type: "queue_update", steering: [], followUp: [...this.followUps] });
+			return Promise.resolve({ disposition: "queued" });
 		}
 
 		this.entries.push(userEntry);
 		this.run(text);
-		return Promise.resolve({ disposition });
+		return Promise.resolve({ disposition: "started" });
 	}
 
 	private run(text: string): void {
@@ -579,9 +589,15 @@ export class DemoAgent {
 	private finish(runStart: number): void {
 		this.lastRun.ms = now() - runStart;
 		this.running = false;
-		this.emit({ type: "queue_update", steering: [], followUp: [] });
+		const next = this.followUps.shift();
+		this.emit({ type: "queue_update", steering: [], followUp: [...this.followUps] });
 		this.emit({ type: "agent_end", messages: [], willRetry: false });
 		this.emit({ type: "agent_settled", aborted: false });
+		// In demo mode a follow-up must actually run; otherwise the queue bar clears but the prompt vanishes.
+		if (next !== undefined) {
+			this.entries.push(this.userEntry(next));
+			this.run(next);
+		}
 	}
 
 	private composeReply(text: string): { thinking: string; text: string; tool?: { id: string; command: string; output: string }; afterTool?: string } {
