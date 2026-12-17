@@ -1,16 +1,18 @@
 // Boot: wire the renderers/actions, connect SSE, translate pi events into UI state.
 import { api, connectEvents } from "./api.js";
 import { actions } from "./actions.js";
-import { initChat, renderComposer, renderHeader, renderMetrics, renderTabs, renderTranscript, scheduleLiveRender, updateTabsVisibility } from "./chat.js";
+import { clearDraft, initChat, renderComposer, renderHeader, renderMetrics, renderTabs, renderTranscript, scheduleLiveRender, updateTabsVisibility } from "./chat.js";
 import { ctx } from "./context.js";
 import { handleExtensionResolved, handleExtensionUi, syncExtensionRequests } from "./extensions.js";
 import { icon } from "./icons.js";
-import { initOverlays, openMenu, toast } from "./overlays.js";
+import { floatingRail, floatingSidebar, setSidebarOpen, syncSidebar } from "./panels.js";
+import { hasOverlay, initOverlays, openMenu, toast } from "./overlays.js";
 import { initRail, openRailTab, renderRail } from "./rail.js";
 import { initSidebar, renderSidebar } from "./sidebar.js";
 import {
 	applyAssistantUpdate,
 	applySnapshot,
+	FONT_SCALES,
 	registerTool,
 	resetLive,
 	setFontScale,
@@ -20,6 +22,7 @@ import {
 import { initTrace, refreshTraceBody, renderTrace } from "./trace.js";
 import { $, el } from "./util.js";
 
+let renderedEpoch;
 let connection = "connecting";
 
 setThemeEarly();
@@ -53,19 +56,34 @@ function setThemeEarly() {
 	const rail = params.get("rail");
 	if (rail === "none") {
 		store.ui.railCollapsed = true;
+		store.ui.railOverride = true;
 	} else if (rail === "start") {
 		store.ui.railCollapsed = false;
+		store.ui.railOverride = true;
 	} else if (rail && ["files", "terminal", "info"].includes(rail)) {
 		store.ui.railTabs = [rail];
 		store.ui.railActive = rail;
+		store.ui.railCollapsed = false;
+		store.ui.railOverride = true;
+	} else if (floatingRail.matches) {
+		store.ui.railCollapsed = true;
 	}
 	document.documentElement.dataset.theme = store.ui.theme === "dark" ? "dark" : "light";
 	setFontScale(store.ui.fontScale);
-	if (window.innerWidth < 1100 && !params.has("rail")) store.ui.railCollapsed = true;
-	if (window.innerWidth < 880) document.addEventListener("DOMContentLoaded", () => document.querySelector("#sidebar")?.classList.add("hidden"));
+	syncSidebar();
+	floatingSidebar.addEventListener("change", syncSidebar);
 }
 
 function renderAll() {
+	if (store.ready) {
+		if (renderedEpoch !== undefined && renderedEpoch !== store.epoch) {
+			clearDraft();
+			store.ui.tab = "chat";
+		}
+		renderedEpoch = store.epoch;
+		if (!store.workspace.cwd) store.ui.tab = "chat";
+		document.querySelector(".app").classList.toggle("choosing", !store.workspace.cwd);
+	}
 	renderSidebar();
 	renderHeader();
 	renderTabs();
@@ -76,7 +94,7 @@ function renderAll() {
 	renderMetrics();
 	renderRail();
 	renderTitlebarChrome();
-	setConnection(store.ready ? (store.mode === "demo" ? "demo" : "live") : connection);
+	setConnection(store.ready && connection !== "offline" ? (store.mode === "demo" ? "demo" : "live") : connection);
 }
 
 // ------------------------------------------------------------------ titlebar
@@ -92,12 +110,29 @@ function wireTitlebar() {
 			event.stopPropagation();
 		});
 	}
+	$("#sessionSearch .search-symbol").innerHTML = icon("search", 15);
+	$("#sessionSearch .search-key").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+	$("#sessionSearch").addEventListener("click", () => actions.openSearch());
 	$("#themeToggle")?.addEventListener("click", () => actions.toggleTheme());
-	$("#sidebarToggle")?.addEventListener("click", () => {
-		const sidebar = $("#sidebar");
-		sidebar?.classList.toggle("hidden");
-	});
+	$("#sidebarToggle")?.addEventListener("click", toggleSidebar);
+	$("#panelShade").addEventListener("click", dismissPanel);
 	$("#railToggle")?.addEventListener("click", () => actions.toggleRail());
+}
+
+function dismissPanel() {
+	if (floatingRail.matches && !store.ui.railCollapsed) {
+		actions.toggleRail();
+		$("#railToggle").focus();
+	} else if (floatingSidebar.matches && !$("#sidebar").classList.contains("hidden")) {
+		setSidebarOpen(false);
+		$("#sidebarToggle").focus();
+	}
+}
+
+function toggleSidebar() {
+	const open = $("#sidebar").classList.contains("hidden");
+	if (open && floatingSidebar.matches && !store.ui.railCollapsed) actions.toggleRail();
+	setSidebarOpen(open);
 }
 
 function wireSidebarResize() {
@@ -121,6 +156,7 @@ function wireSidebarResize() {
 	const stop = () => {
 		document.removeEventListener("pointermove", onMove);
 		document.removeEventListener("pointerup", stop);
+		document.removeEventListener("pointercancel", stop);
 		document.body.classList.remove("sidebar-resizing");
 		try {
 			localStorage.setItem("pi-web-sidebar-width", String(Math.round(width)));
@@ -132,12 +168,11 @@ function wireSidebarResize() {
 		width = startWidth;
 		document.addEventListener("pointermove", onMove);
 		document.addEventListener("pointerup", stop);
+		document.addEventListener("pointercancel", stop);
 	});
 }
 
 function renderTitlebarChrome() {
-	const center = $("#tbCenter");
-	if (center) center.replaceChildren();
 	const themeButton = $("#themeToggle");
 	if (themeButton) themeButton.innerHTML = icon(store.ui.theme === "dark" ? "sun" : "moon", 15);
 	const sidebarButton = $("#sidebarToggle");
@@ -161,8 +196,8 @@ function openAppMenu(anchor) {
 	openMenu(
 		anchor,
 		[
-			{ label: "新建会话", icon: "plus", hint: "Ctrl N", onClick: () => void actions.newSession() },
-			{ label: "文件浏览", icon: "folder", hint: "Ctrl P", onClick: () => void actions.openWorkspaceFiles() },
+			{ label: "新建会话", icon: "plus", onClick: () => void actions.newSession() },
+			{ label: "文件浏览", icon: "folder", hint: "Ctrl+Shift+F", onClick: () => void actions.openWorkspaceFiles() },
 			"separator",
 			{ label: "导出会话 HTML", icon: "download", onClick: () => void actions.exportHtml() },
 			{ label: "压缩上下文", icon: "layers", onClick: () => void actions.compact() },
@@ -185,7 +220,7 @@ function openEditMenu(anchor) {
 			{ label: "复制工作区路径", icon: "copy", onClick: () => actions.copy(store.workspace.cwd ?? "") },
 			"separator",
 			{ label: "搜索当前会话", icon: "search", onClick: () => actions.openSearch() },
-			{ label: "聚焦输入框", icon: "corner-down-left", hint: "Ctrl /", onClick: () => document.querySelector(".composer-input")?.focus() },
+			{ label: "聚焦输入框", icon: "corner-down-left", hint: "Ctrl+/", onClick: () => actions.focusComposer() },
 		],
 		{ width: 240 },
 	);
@@ -198,9 +233,18 @@ function openViewMenu(anchor) {
 			{ label: "对话", icon: "message", checked: store.ui.tab === "chat", onClick: () => actions.setTab("chat") },
 			{ label: "轨迹", icon: "chart", checked: store.ui.tab === "trace", onClick: () => actions.setTab("trace") },
 			"separator",
-			{ label: "侧边栏", icon: "panel-left", onClick: () => $("#sidebar")?.classList.toggle("hidden") },
+			{ label: "侧边栏", icon: "panel-left", onClick: toggleSidebar },
 			{ label: "右侧面板", icon: "panel-right", onClick: () => actions.toggleRail() },
 			"separator",
+			{
+				label: "字体大小",
+				icon: "font",
+				submenu: FONT_SCALES.map((size) => ({
+					label: size === 1 ? "100%（默认）" : `${Math.round(size * 100)}%`,
+					checked: store.ui.fontScale === size,
+					onClick: () => actions.setFontScale(size),
+				})),
+			},
 			{ label: store.ui.theme === "dark" ? "切换到浅色" : "切换到深色", icon: store.ui.theme === "dark" ? "sun" : "moon", onClick: () => actions.toggleTheme() },
 		],
 		{ width: 230 },
@@ -211,21 +255,43 @@ function openViewMenu(anchor) {
 
 function wireShortcuts() {
 	document.addEventListener("keydown", (event) => {
+		if (event.defaultPrevented || event.isComposing || hasOverlay()) return;
+		if (event.key === "Escape") return dismissPanel();
 		const meta = event.ctrlKey || event.metaKey;
 		if (!meta) return;
 		const key = event.key.toLowerCase();
-		if (key === "n" && !event.shiftKey) {
+		if (event.altKey && !event.shiftKey) {
+			if (key === "g") {
+				event.preventDefault();
+				void actions.renameSession();
+			} else if (key === "f") {
+				event.preventDefault();
+				void actions.forkSession();
+			} else if (key === "u") {
+				event.preventDefault();
+				actions.toggleUnreadSession();
+			} else if (key === "a") {
+				event.preventDefault();
+				actions.toggleArchiveSession();
+			}
+			return;
+		}
+		if (event.shiftKey && !event.altKey) {
+			if (key === "f") {
+				event.preventDefault();
+				void actions.openWorkspaceFiles();
+			}
+			return;
+		}
+		if (key === "k" && !event.altKey && !event.target.closest("#rail")) {
 			event.preventDefault();
-			void actions.newSession();
-		} else if (key === "p" && !event.shiftKey) {
-			event.preventDefault();
-			void actions.openWorkspaceFiles();
+			actions.openSearch();
 		} else if (key === "`") {
 			event.preventDefault();
 			openRailTab("terminal");
 		} else if (key === "/") {
 			event.preventDefault();
-			document.querySelector(".composer-input")?.focus();
+			actions.focusComposer();
 		}
 	});
 }

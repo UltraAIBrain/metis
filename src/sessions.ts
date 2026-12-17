@@ -1,8 +1,8 @@
 // Session discovery: reads the JSONL session files pi persists under ~/.pi/agent/sessions.
 import { createReadStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, stat, link, unlink, lstat, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 export interface SessionSummary {
@@ -117,7 +117,7 @@ async function summarize(path: string, cwdFallback: string, mtimeMs: number): Pr
 	return summary;
 }
 
-export async function listSessions(cwd: string, options: { all?: boolean; limit?: number } = {}): Promise<SessionSummary[]> {
+export async function listSessions(cwd: string, options: { all?: boolean; limit?: number; trash?: boolean } = {}): Promise<SessionSummary[]> {
 	const root = sessionsRoot();
 	const limit = options.limit ?? 60;
 	const exact = sessionSlug(cwd);
@@ -146,7 +146,7 @@ export async function listSessions(cwd: string, options: { all?: boolean; limit?
 			continue;
 		}
 		for (const name of names) {
-			if (!name.endsWith(".jsonl")) continue;
+			if (options.trash ? !trashSuffix.test(name) : !name.endsWith(".jsonl")) continue;
 			const path = join(dir, name);
 			try {
 				const info = await stat(path);
@@ -159,12 +159,56 @@ export async function listSessions(cwd: string, options: { all?: boolean; limit?
 
 	candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 	const found: SessionSummary[] = [];
-	for (const candidate of candidates.slice(0, limit)) {
+	for (const candidate of candidates) {
+		if (found.length >= limit) break;
 		try {
-			found.push(await summarize(candidate.path, cwd, candidate.mtimeMs));
+			const item = await summarize(candidate.path, cwd, candidate.mtimeMs);
+			if (item.messages > 0) found.push(item);
 		} catch {
 			// unreadable session, skip
 		}
 	}
 	return found;
+}
+
+const trashSuffix = /\.jsonl\.pi-trash-\d+-[a-f0-9]{16}$/;
+
+// Keep files in the same session directory, outside pi's *.jsonl discovery.
+// Creating a hard link first guarantees an existing restore destination is never replaced.
+export async function moveSessions(paths: string[], restore: boolean): Promise<string[]> {
+	const root = await realpath(sessionsRoot());
+	const moves: [string, string][] = [];
+	for (const source of paths) {
+		if (!(restore ? trashSuffix.test(source) : source.endsWith(".jsonl")) ||
+			dirname(dirname(resolve(source))) !== resolve(sessionsRoot()) ||
+			dirname(await realpath(dirname(source))) !== root || !(await lstat(source)).isFile()) {
+			throw new Error("无效的会话文件");
+		}
+		const dest = restore ? source.slice(0, source.lastIndexOf(".pi-trash-")) :
+			source + ".pi-trash-" + Date.now() + "-" + crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+		moves.push([source, dest]);
+	}
+	const linked: string[] = [];
+	try {
+		for (const [source, dest] of moves) {
+			await link(source, dest);
+			linked.push(dest);
+		}
+	} catch (error) {
+		await Promise.allSettled(linked.map(path => unlink(path)));
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Error("同名会话已存在，未覆盖原文件");
+		throw error;
+	}
+	const removed: [string, string][] = [];
+	try {
+		for (const pair of moves) {
+			await unlink(pair[0]);
+			removed.push(pair);
+		}
+	} catch (error) {
+		for (const [src, dest] of removed) await link(dest, src);
+		await Promise.allSettled(linked.map(path => unlink(path)));
+		throw error;
+	}
+	return linked;
 }

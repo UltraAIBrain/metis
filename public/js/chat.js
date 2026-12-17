@@ -1,9 +1,9 @@
 // Center column: header, tabs, transcript (chat), composer and status bar.
 import { api } from "./api.js";
 import { ctx } from "./context.js";
-import { icon } from "./icons.js";
+import { icon, piMark } from "./icons.js";
 import { renderMarkdown } from "./markdown.js";
-import { copyWithToast, openModal, toast } from "./overlays.js";
+import { copyWithToast, openModal, openPopover, toast } from "./overlays.js";
 import { modelLabel, policyLabel, sessionTitle, store, toolState } from "./store.js";
 import { $, copyText, debounce, el, escapeHtml, formatDuration, formatNumber, formatPercent, formatStamp, formatTokens, isNearBottom } from "./util.js";
 
@@ -19,7 +19,6 @@ export function initChat() {
 	ctx.render.header = renderHeader;
 	ctx.render.tabs = renderTabs;
 	ctx.render.transcript = renderTranscript;
-	ctx.render.live = renderLive;
 	ctx.render.composer = renderComposer;
 	ctx.render.metrics = renderMetrics;
 	buildComposer();
@@ -40,14 +39,13 @@ export function renderHeader() {
 	const tasks = (store.running ? 1 : 0) + queue;
 	const policyIcon = store.policy === "full" ? "lock" : store.policy === "readonly" ? "eye" : "list";
 	root.replaceChildren(
-		el("div", { class: "chat-title", title: "双击重命名会话", ondblclick: () => ctx.actions.renameSession() }, [
+		el("button", { class: "chat-title", type: "button", title: "重命名会话", "aria-label": "重命名会话 " + title, onclick: () => ctx.actions.renameSession() }, [
 			document.createTextNode(title),
 			el("span", { class: "title-pencil", html: icon("pencil", 12), style: { marginLeft: "6px", verticalAlign: "-1px", color: "var(--text-4)" } }),
 		]),
-		el("button", { class: "mode-pill", type: "button", title: "切换运行策略", onclick: (event) => ctx.actions.openPolicyMenu(event.currentTarget) }, [
+		el("span", { class: "mode-pill", title: "当前运行策略（可在输入区切换）" }, [
 			el("span", { class: "mode-icon", html: icon(policyIcon, 12) }),
 			el("span", { text: policyLabel() }),
-			el("span", { class: "mode-chevron", html: icon("chevron-down", 11) }),
 		]),
 		el("div", { class: "head-spacer" }),
 		el("div", { class: "head-actions" }, [
@@ -66,7 +64,7 @@ export function renderHeader() {
 						],
 					)
 				: null,
-			el("button", { class: "icon-btn", type: "button", title: "更多", html: icon("dots", 16), onclick: (event) => ctx.actions.openChatMenu(event.currentTarget) }),
+			el("button", { class: "icon-btn", type: "button", title: "更多会话操作", html: icon("dots", 16), onclick: (event) => ctx.actions.openChatMenu(event.currentTarget) }),
 		]),
 	);
 }
@@ -82,15 +80,11 @@ export function renderTabs() {
 		el("span", { text: "轨迹" }),
 		el("span", { class: "tab-count", text: String(traceCount) }),
 	]);
-	const moreTab = el("button", {
-		class: "tab-more",
-		type: "button",
-		title: "更多会话操作",
-		"aria-label": "更多会话操作",
-		html: icon("dots", 15),
-		onclick: (event) => ctx.actions.openChatMenu(event.currentTarget),
-	});
-	root.replaceChildren(chatTab, traceTab, moreTab);
+	const focused = [...root.children].indexOf(document.activeElement);
+	chatTab.setAttribute("aria-pressed", String(store.ui.tab === "chat"));
+	traceTab.setAttribute("aria-pressed", String(store.ui.tab === "trace"));
+	root.replaceChildren(chatTab, traceTab);
+	if (focused >= 0) root.children[focused]?.focus({ preventScroll: true });
 }
 
 export function updateTabsVisibility() {
@@ -302,7 +296,8 @@ function setupJumpButton() {
 	if (!view || !transcript) return;
 	const button = el("button", { class: "jump-latest hidden", type: "button", title: "回到底部", "aria-label": "回到底部", html: icon("arrow-down", 15) });
 	button.addEventListener("click", () => {
-		transcript.scrollTo({ top: transcript.scrollHeight, behavior: "smooth" });
+		const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth";
+		transcript.scrollTo({ top: transcript.scrollHeight, behavior });
 	});
 	view.append(button);
 	transcript.addEventListener("scroll", updateJumpButton, { passive: true });
@@ -317,33 +312,39 @@ function updateJumpButton() {
 }
 
 function renderEmpty() {
-	const wrap = el("div", { class: "empty-state" }, [
-		el("div", { class: "empty-mark", html: icon("sparkles", 22) }),
-		el("h2", { text: "开始一段新的会话" }),
-		el("p", { text: "直接描述你想做的事，pi 会读写文件、运行命令并给出结果。输入 / 调用技能，@ 引用文件。" }),
-	]);
+	if (store.ready && !store.workspace.cwd) {
+		const spaces = store.workspaces.filter(ws => ws.exists);
+		return el("div", { class: "empty-state workspace-picker" }, [
+			el("div", { class: "empty-mark", html: piMark(44) }),
+			el("h2", { text: spaces.length ? "选择工作区" : "添加第一个工作区" }),
+			el("p", { text: "选择本机项目文件夹，发送第一条消息后会话会出现在侧栏。" }),
+			...spaces.map(ws => el("button", {
+				class: "workspace-choice", type: "button", title: ws.cwd,
+				onclick: () => ctx.actions.newSessionInWorkspace(ws.cwd),
+			}, [
+				el("strong", { text: ws.name + (ws.isDefault ? " · 默认" : "") + (ws.cwd === store.lastWorkspace ? " · 上次使用" : "") }),
+				el("small", { text: ws.cwd }),
+			])),
+			el("button", { class: "btn primary", type: "button", text: "添加工作区", onclick: () => ctx.actions.addFolder() }),
+		]);
+	}
 	const suggestions = [
-		"看一下当前仓库的结构，给个完善建议",
-		"帮我把这段报错定位到根因",
-		"给这个模块补一组单元测试",
+		["layers", "了解项目", "梳理目录、入口和数据流", "请梳理当前项目的目录结构、运行入口和主要数据流，标出关键文件。"],
+		["search", "排查问题", "定位原因并给出修复建议", "请帮我定位下面的问题，说明原因并给出修复建议。\n"],
+		["code", "补充测试", "覆盖常见场景和边界条件", "请参考项目现有的测试风格，为以下模块补充单元测试，覆盖常见场景和边界条件。\n"],
 	];
-	wrap.append(
-		el(
-			"div",
-			{ class: "suggestions" },
-			suggestions.map((text) =>
-				el("button", {
-					class: "suggestion",
-					type: "button",
-					text,
-					onclick: () => {
-						ctx.actions.insertText(text);
-					},
-				}),
-			),
-		),
-	);
-	return wrap;
+	return el("div", { class: "empty-state" }, [
+		el("div", { class: "empty-mark", html: piMark(44) }),
+		el("h2", { text: "想从哪里开始？" }),
+		el("p", { text: "输入任务，或选择一个起点再编辑。" }),
+		el("div", { class: "suggestions" }, suggestions.map(([glyph, label, hint, prompt]) =>
+			el("button", { class: "suggestion", type: "button", onclick: () => ctx.actions.insertText(prompt) }, [
+				el("span", { html: icon(glyph, 18) }),
+				el("strong", { text: label }),
+				el("small", { text: hint }),
+			]),
+		)),
+	]);
 }
 
 function renderUser(item) {
@@ -365,7 +366,6 @@ function renderUser(item) {
 			actionButton("corner-down-left", "放到输入框", () => ctx.actions.insertText(item.text)),
 		]),
 		bubble,
-		el("div", { class: "user-side" }, [el("div", { class: "avatar", text: "你" })]),
 	]);
 }
 
@@ -387,8 +387,24 @@ function assistantStatus(item) {
 
 function renderAssistant(item) {
 	const node = el("div", { class: "msg-assistant", "data-entry-id": item.id, "data-live": item.live ? "1" : undefined });
-	const meta = el("div", { class: `assistant-meta${item.live ? " running" : ""}` });
+	const status = assistantStatus(item);
+	const meta = el("div", { class: `assistant-meta ${status.key}` });
 	node.append(meta, el("div", { class: "assistant-body", html: renderAssistantBody(item) }));
+	if (status.key === "error" && item.errorMessage) {
+		const raw = String(item.errorMessage);
+		let text = raw;
+		const match = raw.match(/^(\d{3}):\s*(\{.*\})$/s);
+		if (match) {
+			try {
+				const payload = JSON.parse(match[2]);
+				const reason = payload.error?.message ?? payload.message;
+				if (typeof reason === "string") text = `HTTP ${match[1]} · ${reason}`;
+			} catch {
+				// Plain-text provider errors can also contain braces.
+			}
+		}
+		node.append(el("div", { class: "notice-card error", role: "alert", text }));
+	}
 	node.append(renderAssistantActions(item));
 	meta.innerHTML = metaHtml(item);
 	return node;
@@ -447,7 +463,7 @@ function renderBlock(block, item) {
 		const open = expandedThinking.has(key);
 		return `<div class="thinking${item.live ? " running" : ""}">
 			<button class="thinking-toggle" type="button" data-act="toggle-thinking" data-key="${key}">
-				${icon("sparkles", 12)}<span>${item.live ? "思考中" : "思考过程"}</span>${icon(open ? "chevron-up" : "chevron-down", 11)}
+				${icon("cpu", 12)}<span>${item.live ? "思考中" : "思考过程"}</span>${icon(open ? "chevron-up" : "chevron-down", 11)}
 			</button>
 			<div class="thinking-body"${open ? "" : ' style="display:none"'}>${escapeHtml(block.thinking)}</div>
 		</div>`;
@@ -625,7 +641,8 @@ function buildComposer() {
 		id: "composerInput",
 		class: "composer-input",
 		rows: "1",
-		placeholder: "发消息或创建任务，/ 调用指令，@ 文件或对话",
+		"aria-label": "消息内容",
+		placeholder: "描述任务，/ 调用指令，@ 引用文件",
 		spellcheck: "false",
 	});
 
@@ -649,7 +666,6 @@ function buildComposer() {
 		attachInput.value = "";
 	});
 
-	const tokenBadge = el("span", { class: "token-badge", title: "当前上下文用量（tokens）", text: "0" });
 	const attachmentRow = el("div", { class: "attachment-row hidden" });
 	const queueBar = el("div", { class: "queue-bar hidden" });
 
@@ -661,22 +677,35 @@ function buildComposer() {
 				policyButton,
 				el("div", { class: "hidden" }, [attachInput]),
 			]),
-			el("div", { class: "composer-right" }, [tokenBadge, modelButton, sendButton, stopButton]),
+			el("div", { class: "composer-right" }, [modelButton, sendButton, stopButton]),
 		]),
 	]);
 
-	const statusGroup = (iconName, id, text) =>
-		el("span", { class: "group" }, [
-			el("span", { class: "stat-icon", html: icon(iconName, 11) }),
-			el("span", { id, text }),
-		]);
+	// Related metrics share one trigger; "·" separates values inside a group.
+	const statusDot = () => el("span", { class: "status-dot", text: "·" });
+	const statusButton = (iconName, title, open, parts) =>
+		el(
+			"button",
+			{
+				class: "group status-trigger",
+				type: "button",
+				title,
+				onclick: (event) => open(event.currentTarget),
+			},
+			[iconName ? el("span", { class: "stat-icon", html: icon(iconName, 12) }) : null, ...parts],
+		);
 	const statusbar = el("div", { class: "statusbar" }, [
-		statusGroup("list", "statTurns", "0 轮 0 步"),
-		statusGroup("zap", "statRate", "0 tok/s"),
-		statusGroup("cpu", "statTokens", "0 tok"),
-		statusGroup("sparkles", "statCache", "缓存命中 0%"),
-		el("span", { class: "group" }, [
-			el("span", { class: "stat-icon", html: icon("circle-dot", 11) }),
+		statusButton("list", "点击查看会话统计", (anchor) => showSessionStatsPopover(anchor), [
+			el("span", { id: "statTurns", text: "0 轮 0 步" }),
+			statusDot(),
+			el("span", { id: "statRate", text: "0 tok/s" }),
+		]),
+		statusButton("cpu", "点击查看 Token 用量", (anchor) => showTokenUsagePopover(anchor), [
+			el("span", { id: "statTokens", text: "0 tok" }),
+			statusDot(),
+			el("span", { id: "statCache", text: "缓存命中 0%" }),
+		]),
+		statusButton(null, "点击查看上下文用量", (anchor) => showContextUsagePopover(anchor), [
 			el("span", { class: "context-meter" }, [el("i", { id: "contextBar", style: { width: "0%" } })]),
 			el("span", { id: "statContext", text: "0%" }),
 		]),
@@ -685,7 +714,7 @@ function buildComposer() {
 	const wrap = el("div", { class: "composer-wrap" }, [queueBar, composer]);
 	dock.replaceChildren(wrap, statusbar);
 
-	composerRefs = { textarea, sendButton, stopButton, modelButton, policyButton, tokenBadge, queueBar, attachmentRow, attachInput, composer, statusbar };
+	composerRefs = { textarea, sendButton, stopButton, modelButton, policyButton, queueBar, attachmentRow, attachInput, composer, statusbar };
 
 	textarea.addEventListener("input", () => {
 		autosize();
@@ -693,6 +722,8 @@ function buildComposer() {
 		updateSuggestions();
 	});
 	textarea.addEventListener("keydown", onComposerKeydown);
+	textarea.addEventListener("blur", closeSuggest);
+	textarea.addEventListener("click", updateSuggestions);
 	textarea.addEventListener("paste", (event) => {
 		const items = Array.from(event.clipboardData?.items ?? []);
 		for (const item of items) {
@@ -732,17 +763,24 @@ function autosize() {
 /** Send is only meaningful with text or an attachment; keep the button state in sync with the draft. */
 function syncSendState() {
 	if (!composerRefs) return;
-	const { textarea, sendButton } = composerRefs;
+	const { textarea, sendButton, stopButton } = composerRefs;
 	const ready = textarea.value.trim().length > 0 || attachments.length > 0;
-	sendButton.disabled = !ready;
-	sendButton.title = ready ? "发送 (Enter)" : "输入内容后发送";
+	sendButton.disabled = !ready || sending;
+	sendButton.classList.toggle("hidden", sending || (store.running && !ready));
+	stopButton.classList.toggle("hidden", !store.running && !sending);
+	sendButton.title = store.running ? "排队发送 (Enter)" : ready ? "发送 (Enter)" : "输入内容后发送";
+	sendButton.setAttribute("aria-label", store.running ? "排队发送" : "发送");
+	if (sendButton.classList.contains("queued") !== Boolean(store.running)) {
+		sendButton.classList.toggle("queued", store.running);
+		sendButton.innerHTML = icon(store.running ? "clock" : "arrow-up", 16);
+	}
 }
 
 export function renderComposer() {
 	if (!composerRefs) return;
 	const model = store.state.model;
 	const level = store.state.thinkingLevel;
-	const { modelButton, policyButton, sendButton, stopButton, tokenBadge, queueBar } = composerRefs;
+	const { modelButton, policyButton, queueBar } = composerRefs;
 
 	policyButton.replaceChildren(
 		el("span", { html: icon(store.policy === "full" ? "lock" : store.policy === "readonly" ? "eye" : "list", 13) }),
@@ -750,21 +788,12 @@ export function renderComposer() {
 		el("span", { html: icon("chevron-down", 11) }),
 	);
 
+	modelButton.title = [modelLabel(model), level && levelLabel(level)].filter(Boolean).join(" · ");
 	modelButton.replaceChildren(
 		el("span", { class: "name", text: modelLabel(model) }),
-		level ? el("span", { class: "level", text: levelLabel(level) }) : null,
+		...(level ? [el("span", { class: "level", text: levelLabel(level) })] : []),
 		el("span", { html: icon("chevron-down", 11) }),
 	);
-
-	const busy = store.running || sending;
-	sendButton.classList.toggle("hidden", busy);
-	stopButton.classList.toggle("hidden", !busy);
-
-	const contextTokens = Number(store.stats?.contextUsage?.tokens ?? store.metrics?.tokens ?? 0);
-	tokenBadge.textContent = formatNumber(contextTokens);
-	tokenBadge.title = `上下文约 ${formatNumber(contextTokens)} tokens · 窗口 ${formatNumber(
-		store.stats?.contextUsage?.contextWindow ?? model?.contextWindow ?? 0,
-	)}`;
 
 	const queue = (store.queue.steering?.length ?? 0) + (store.queue.followUp?.length ?? 0);
 	queueBar.classList.toggle("hidden", queue === 0);
@@ -809,13 +838,139 @@ export function renderMetrics() {
 	set("statContext", formatPercent(contextPercent));
 	const bar = document.getElementById("contextBar");
 	if (bar) bar.style.width = `${Math.min(100, Math.max(0, contextPercent))}%`;
-	const badge = composerRefs?.tokenBadge;
-	if (badge) badge.textContent = formatNumber(store.stats?.contextUsage?.tokens ?? tokens);
+}
+
+// ------------------------------------------------------------------ statusbar popovers
+
+function popoverHeader(iconName, title, value) {
+	return el("div", { class: "popover-head" }, [
+		el("span", { class: "popover-head-icon", html: icon(iconName, 15) }),
+		el("span", { class: "popover-title", text: title }),
+		el("span", { class: "popover-spacer" }),
+		value ? el("span", { class: "popover-total", text: value }) : null,
+	]);
+}
+
+function popoverRow(label, value, title = "") {
+	return el("div", { class: "popover-row", title }, [
+		el("span", { class: "popover-label", text: label }),
+		el("span", { class: "popover-value", text: value }),
+	]);
+}
+
+function formatSpan(ms) {
+	const value = Math.max(0, Number(ms) || 0);
+	return value > 0 ? formatDuration(value) : "0 秒";
+}
+
+function formatCount(value) {
+	return Math.round(Number(value) || 0).toLocaleString("en-US");
+}
+
+function sessionTimingStats() {
+	let modelMs = 0;
+	let toolMs = 0;
+	for (const entry of store.entries ?? []) {
+		if (entry?.type !== "message") continue;
+		const message = entry.message ?? {};
+		const duration = Number(message.durationMs);
+		if (!Number.isFinite(duration) || duration <= 0) continue;
+		if (message.role === "assistant") modelMs += duration;
+		else if (message.role === "toolResult") toolMs += duration;
+	}
+	const output = Number(store.stats?.tokens?.output ?? 0);
+	const tps = modelMs > 0 ? Math.round(output / (modelMs / 1000)) : Math.round(Number(store.metrics?.tokPerSec ?? 0));
+	return { modelMs, toolMs, tps };
+}
+
+function showSessionStatsPopover(anchor) {
+	const turns = store.metrics?.turns ?? Number(store.stats?.userMessages ?? 0);
+	const steps = store.metrics?.steps ?? Number(store.stats?.toolCalls ?? 0);
+	const timing = sessionTimingStats();
+	openPopover(
+		anchor,
+		el("div", { class: "popover-stack" }, [
+			popoverHeader("circle-dot", "会话统计", `${turns} 轮 ${steps} 步`),
+			el("div", { class: "popover-rows" }, [
+				popoverRow("模型用时", formatSpan(timing.modelMs)),
+				popoverRow("工具调用用时", formatSpan(timing.toolMs)),
+				popoverRow("首 token 平均 (TTFT)", "—", "pi RPC 未提供该指标"),
+				popoverRow("输出速度 (TPS)", `${timing.tps} tok/s`),
+			]),
+		]),
+		{ align: "center", width: 330 },
+	);
+}
+
+function showTokenUsagePopover(anchor) {
+	const tokens = store.stats?.tokens ?? {};
+	const total = Number(tokens.total ?? 0);
+	const input = Number(tokens.input ?? 0);
+	const output = Number(tokens.output ?? 0);
+	const cacheRead = Number(tokens.cacheRead ?? 0);
+	const cacheWrite = Number(tokens.cacheWrite ?? 0);
+	const base = input + cacheRead;
+	const cachePercent = base > 0 ? Math.round((cacheRead / base) * 100) : 0;
+	const rows = [
+		popoverRow("缓存命中", `${cachePercent}%`),
+		popoverRow("未缓存输入", `${formatCount(input)} tok`),
+		popoverRow("缓存读取", `${formatCount(cacheRead)} tok`),
+		popoverRow("输出", `${formatCount(output)} tok`),
+	];
+	if (cacheWrite > 0) rows.push(popoverRow("缓存写入", `${formatCount(cacheWrite)} tok`));
+	openPopover(
+		anchor,
+		el("div", { class: "popover-stack" }, [
+			popoverHeader("cpu", "Token 用量", `${formatCount(total)} tok`),
+			el("div", { class: "popover-rows" }, rows),
+		]),
+		{ align: "center", width: 340 },
+	);
+}
+
+function showContextUsagePopover(anchor) {
+	const context = store.stats?.contextUsage ?? {};
+	const used = Number(context.tokens ?? 0);
+	const windowSize = Number(context.contextWindow ?? 0);
+	const percent = Number(context.percent ?? store.metrics?.contextPercent ?? 0);
+	const remaining = Math.max(0, windowSize - used);
+	const compact = (value) => formatNumber(value).replace(/\.0([KMB])$/, "$1");
+	const headerValue = windowSize > 0 ? `~${compact(used)} / ${compact(windowSize)}` : `~${compact(used)}`;
+	const legendRow = (color, label, value) =>
+		el("div", { class: "popover-legend-row" }, [
+			el("i", { class: "popover-swatch", style: { background: color } }),
+			el("span", { class: "popover-label", text: label }),
+			el("span", { class: "popover-value", text: value }),
+		]);
+	openPopover(
+		anchor,
+		el("div", { class: "popover-stack" }, [
+			popoverHeader("circle-dot", `上下文已用 ${formatPercent(percent)}`, headerValue),
+			el("span", { class: "popover-bar" }, [el("i", { style: { width: `${Math.min(100, Math.max(0, percent))}%` } })]),
+			el("div", { class: "popover-rows" }, [
+				legendRow("var(--accent)", "已使用上下文", `${formatCount(used)} tok`),
+				legendRow("var(--green)", "剩余可用", `${formatCount(remaining)} tok`),
+				legendRow("var(--text-4)", "上下文窗口", windowSize > 0 ? `${formatCount(windowSize)} tok` : "—"),
+			]),
+		]),
+		{ align: "right", width: 340 },
+	);
 }
 
 function onComposerKeydown(event) {
+	if (event.isComposing || event.keyCode === 229) return;
+	if (event.key === "Enter" && event.repeat) {
+		event.preventDefault();
+		return;
+	}
+	if (event.key === "Escape" && suggestPending) {
+		event.preventDefault();
+		closeSuggest();
+		return;
+	}
 	if (suggestState.open && handleSuggestKey(event)) return;
-	if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+	if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) closeSuggest();
+	if (event.key === "Enter" && !event.shiftKey) {
 		event.preventDefault();
 		void send();
 		return;
@@ -834,11 +989,15 @@ async function addAttachment(file) {
 		toast("图片超过 8MB，已跳过", "warn");
 		return;
 	}
+	const origin = draftGeneration;
 	const dataUrl = await new Promise((resolve) => {
 		const reader = new FileReader();
+		reader.onerror = () => resolve(null);
 		reader.onload = () => resolve(String(reader.result));
 		reader.readAsDataURL(file);
 	});
+	if (origin !== draftGeneration) return;
+	if (!dataUrl) return toast("无法读取图片，请重新选择", "error");
 	const base64 = String(dataUrl).split(",")[1] ?? "";
 	attachments.push({ name: file.name || "图片", dataUrl, data: base64, mimeType: file.type });
 	renderAttachments();
@@ -856,6 +1015,7 @@ function renderAttachments() {
 				el("button", {
 					type: "button",
 					html: icon("x", 11),
+					title: "移除 " + item.name,
 					onclick: () => {
 						attachments.splice(index, 1);
 						renderAttachments();
@@ -874,7 +1034,8 @@ export async function send() {
 	const text = composerRefs.textarea.value.trim();
 	if (!text && attachments.length === 0) return;
 	const images = attachments.map((item) => ({ type: "image", data: item.data, mimeType: item.mimeType }));
-	const previous = text;
+	const previous = composerRefs.textarea.value;
+	const origin = draftGeneration;
 	const previousAttachments = attachments;
 	sending = true;
 	composerRefs.textarea.value = "";
@@ -888,8 +1049,11 @@ export async function send() {
 		await waitForRunStart(600);
 	} catch (error) {
 		toast(`发送失败：${error.message}`, "error");
-		composerRefs.textarea.value = previous;
-		attachments = previousAttachments;
+		if (origin !== draftGeneration) return;
+		const current = composerRefs.textarea.value;
+		composerRefs.textarea.value = current && previous ? previous + "\n" + current : previous || current;
+		attachments = [...previousAttachments, ...attachments];
+		closeSuggest();
 		renderAttachments();
 		autosize();
 	} finally {
@@ -924,6 +1088,7 @@ export async function abort() {
 export function insertText(text) {
 	if (!composerRefs) return;
 	const { textarea } = composerRefs;
+	closeSuggest();
 	const current = textarea.value;
 	textarea.value = current ? `${current}${current.endsWith("\n") ? "" : "\n"}${text}` : text;
 	textarea.focus();
@@ -933,7 +1098,11 @@ export function insertText(text) {
 	syncSendState();
 }
 
+let draftGeneration = 0;
+
 export function clearDraft() {
+	draftGeneration++;
+	closeSuggest();
 	if (!composerRefs) return;
 	composerRefs.textarea.value = "";
 	attachments = [];
@@ -946,6 +1115,7 @@ export function clearDraft() {
 export function setComposerText(text) {
 	if (!composerRefs) return;
 	const { textarea } = composerRefs;
+	closeSuggest();
 	textarea.value = String(text ?? "");
 	textarea.focus();
 	textarea.selectionStart = textarea.value.length;
@@ -977,25 +1147,30 @@ function triggerAt(value, position) {
 
 let suggestSeq = 0;
 
-const updateSuggestions = debounce(async () => {
-	if (!composerRefs) return;
+let suggestPending = false;
+
+function updateSuggestions() {
+	closeSuggest();
 	const { textarea, composer } = composerRefs;
 	const trigger = triggerAt(textarea.value, textarea.selectionStart);
-	if (!trigger) {
-		closeSuggest();
-		return;
-	}
-	const seq = ++suggestSeq;
-	const stillValid = () => seq === suggestSeq && composerRefs?.textarea.value === textarea.value && composerRefs?.textarea.selectionStart === textarea.selectionStart;
+	if (!trigger || textarea.selectionStart !== textarea.selectionEnd) return;
 	if (trigger.kind === "command") {
 		const query = trigger.query.toLowerCase();
 		const items = store.commands
 			.filter((command) => !query || String(command.name).toLowerCase().includes(query))
 			.slice(0, 9)
 			.map((command) => ({ label: `/${command.name}`, name: `/${command.name}`, desc: command.description ?? command.source ?? "", value: `/${command.name} ` }));
-		if (stillValid()) showSuggest(items, trigger, composer);
+		showSuggest(items, trigger, composer);
 		return;
 	}
+	suggestPending = true;
+	loadFileSuggestions(trigger, suggestSeq, textarea.value);
+}
+
+const loadFileSuggestions = debounce(async (trigger, seq, value) => {
+	const { textarea, composer } = composerRefs;
+	const stillValid = () => seq === suggestSeq && textarea.value === value &&
+		textarea.selectionStart === trigger.end && textarea.selectionEnd === trigger.end;
 	try {
 		if (!trigger.query) {
 			// Bare `@`: offer the top-level entries of the active workspace instead of an empty list.
@@ -1013,6 +1188,8 @@ const updateSuggestions = debounce(async () => {
 		if (stillValid()) showSuggest(items, trigger, composer);
 	} catch {
 		if (stillValid()) closeSuggest();
+	} finally {
+		if (seq === suggestSeq) suggestPending = false;
 	}
 }, 140);
 
@@ -1037,10 +1214,9 @@ function showSuggest(items, trigger, composer) {
 						{
 							class: `suggest-item${index === suggestState.index ? " active" : ""}`,
 							type: "button",
-							onmousedown: (event) => {
-								event.preventDefault();
-								applySuggest(index);
-							},
+							tabindex: "-1",
+							onmousedown: (event) => event.preventDefault(),
+							onclick: () => applySuggest(index),
 						},
 						[
 							el("span", { html: icon(item.icon ?? "zap", 13), style: { color: "var(--text-3)" } }),
@@ -1055,6 +1231,8 @@ function showSuggest(items, trigger, composer) {
 }
 
 function closeSuggest() {
+	loadFileSuggestions.cancel();
+	suggestPending = false;
 	suggestSeq += 1;
 	if (!composerRefs) return;
 	suggestState.open = false;
@@ -1063,8 +1241,6 @@ function closeSuggest() {
 }
 
 function handleSuggestKey(event) {
-	// Enter confirms an IME candidate in Chinese input; never treat it as a suggestion pick.
-	if (event.isComposing || event.keyCode === 229) return false;
 	if (event.key === "Escape") {
 		event.preventDefault();
 		closeSuggest();
@@ -1081,7 +1257,7 @@ function handleSuggestKey(event) {
 		buttons[suggestState.index]?.scrollIntoView({ block: "nearest" });
 		return true;
 	}
-	if (event.key === "Enter" || event.key === "Tab") {
+	if (!event.shiftKey && (event.key === "Enter" || event.key === "Tab")) {
 		event.preventDefault();
 		applySuggest(suggestState.index);
 		return true;
@@ -1102,56 +1278,90 @@ function applySuggest(index) {
 	closeSuggest();
 	autosize();
 	syncSendState();
-	if (suggestState.kind === "command") {
-		textarea.focus();
-	}
+	textarea.focus();
 }
 
 // ------------------------------------------------------------------ session search
 
 export function openSearch() {
-	const items = buildItems().filter((item) => item.kind === "user" || item.kind === "assistant");
-	const content = el("div", {});
-	const input = el("input", { type: "text", placeholder: "搜索当前会话…" });
+	const items = buildItems()
+		.filter((item) => item.kind === "user" || item.kind === "assistant")
+		.map((item) => {
+			const user = item.kind === "user";
+			const text = user ? item.text : item.blocks.filter((block) => block.type === "text").map((block) => block.text).join(" ");
+			return { id: item.id, label: user ? "你" : "pi", text: text.replace(/\s+/g, " ").trim() };
+		})
+		.filter((row) => row.text)
+		.reverse();
+	const content = el("div", { class: "session-search" });
+	const input = el("input", { type: "text", placeholder: "搜索当前会话…", "aria-label": "搜索当前会话" });
 	const list = el("div", { class: "palette-list" });
+	const count = el("span", { class: "search-count", "aria-live": "polite" });
 	const renderList = (query) => {
-		const needle = query.trim().toLowerCase();
-		const rows = [];
-		for (const item of items) {
-			if (item.kind === "user") {
-				if (!needle || item.text.toLowerCase().includes(needle)) rows.push({ id: item.id, label: "你", text: item.text });
-			} else {
-				const text = item.blocks.filter((block) => block.type === "text").map((block) => block.text).join("\n");
-				if (text && (!needle || text.toLowerCase().includes(needle))) rows.push({ id: item.id, label: "pi", text });
-			}
+		const needle = query.trim().replace(/\s+/g, " ").toLowerCase();
+		const rows = items.filter((row) => row.text.toLowerCase().includes(needle));
+		count.textContent = `${rows.length} 条`;
+		list.replaceChildren();
+		if (!rows.length) {
+			list.append(el("div", { class: "palette-empty", text: "没有匹配内容" }));
+			return;
 		}
-		list.replaceChildren(
-			...(rows.length
-				? rows.slice(0, 60).map((row) =>
-						el(
-							"button",
-							{
-								class: "palette-item",
-								type: "button",
-								onclick: () => {
-									modal.close();
-									ctx.actions.scrollToEntry(row.id);
-								},
-							},
-							[
-								el("span", { class: "hint", text: row.label }),
-								el("span", { class: "path", text: row.text.replace(/\s+/g, " ").slice(0, 120), style: { direction: "ltr" } }),
-							],
-						),
-					)
-				: [el("div", { class: "palette-empty", text: "没有匹配内容" })]),
-		);
+		const appendPage = (offset) => {
+			const page = rows.slice(offset, offset + 60).map((row) =>
+				el("button", {
+					class: "palette-item",
+					type: "button",
+					onclick: () => {
+						modal.close();
+						ctx.actions.scrollToEntry(row.id);
+					},
+				}, [el("span", { class: "hint", text: row.label }), searchSnippet(row.text, needle)]),
+			);
+			list.append(...page);
+			const next = offset + page.length;
+			if (next < rows.length) {
+				list.append(el("button", {
+					class: "palette-item", type: "button", text: "加载更早的消息",
+					onclick: (event) => {
+						event.currentTarget.remove();
+						appendPage(next);
+					},
+				}));
+			}
+			if (offset) page[0].focus();
+		};
+		appendPage(0);
 	};
 	input.addEventListener("input", () => renderList(input.value));
+	content.addEventListener("keydown", (event) => {
+		if (event.isComposing) return;
+		if (event.key === "Enter" && event.target === input) {
+			list.querySelector("button")?.click();
+			return;
+		}
+		if (!["ArrowDown", "ArrowUp"].includes(event.key)) return;
+		event.preventDefault();
+		const controls = [input, ...list.querySelectorAll("button")];
+		const step = event.key === "ArrowDown" ? 1 : -1;
+		controls[(controls.indexOf(event.target) + step + controls.length) % controls.length].focus();
+	});
 	renderList("");
-	content.append(el("div", { class: "palette-input" }, [el("span", { html: icon("search", 15) }), input]), list);
-	const modal = openModal({ title: "搜索会话", width: 640, content });
-	setTimeout(() => input.focus(), 30);
+	content.append(el("div", { class: "palette-input" }, [el("span", { html: icon("search", 15) }), input, count]), list);
+	const trigger = document.activeElement;
+	const modal = openModal({ title: "搜索会话", width: 640, content, onClose: () => trigger?.focus({ preventScroll: true }) });
+	input.focus();
+}
+
+function searchSnippet(text, needle) {
+	const index = text.toLowerCase().indexOf(needle);
+	const start = Math.max(0, index - 10);
+	const end = index + needle.length;
+	return el("span", { class: "search-snippet" }, [
+		start ? "…" : "",
+		text.slice(start, index),
+		needle && el("mark", { text: text.slice(index, end) }),
+		text.slice(end, end + 120),
+	]);
 }
 
 // ------------------------------------------------------------------ raw message viewer

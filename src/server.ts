@@ -1,6 +1,7 @@
 // pi web workspace server: local HTTP + SSE in front of `pi --mode rpc`.
 // Zero runtime dependencies, runs on Node >= 22.19 via built-in type stripping.
-import { accessSync, constants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, renameSync, writeFileSync } from "node:fs";
+import type { Dirent } from "node:fs";
 import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes, timingSafeEqual } from "node:crypto";
@@ -11,16 +12,17 @@ import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
 import { DemoAgent } from "./demo-agent.ts";
 import { type LaunchSpec, type PiRecord, PiBridge, resolvePiLaunch } from "./pi-bridge.ts";
-import { listSessions, sessionsRoot, type SessionSummary } from "./sessions.ts";
+import { listSessions, moveSessions, sessionsRoot, type SessionSummary } from "./sessions.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const APP_DIR = resolve(HERE, "..");
 const PUBLIC_DIR = join(APP_DIR, "public");
 const WORKSPACE = resolve(process.env.PI_WEB_CWD ?? process.cwd());
-const WORKSPACE_CONFIG = process.env.PI_WEB_WORKSPACES_FILE ?? join(homedir(), ".pi", "agent", "pi-web-workspaces.json");
+
 const PORT = Number(process.env.PORT ?? 4321);
 const HOST = process.env.HOST ?? "127.0.0.1";
 const FORCE_DEMO = process.argv.includes("--demo") || process.env.PI_WEB_DEMO === "1";
+const WORKSPACE_CONFIG = process.env.PI_WEB_WORKSPACES_FILE ?? join(homedir(), ".pi", "agent", FORCE_DEMO ? "pi-web-demo-workspaces.json" : "pi-web-workspaces.json");
 const MAX_BODY = 32 * 1024 * 1024;
 const BIND_ALL = HOST === "0.0.0.0" || HOST === "::";
 const ALLOWED_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]", HOST.toLowerCase()]);
@@ -35,7 +37,7 @@ const AUTH_DISABLED = ["0", "false", "off", "no"].includes(String(process.env.PI
 const AUTH_ENABLED = !AUTH_DISABLED;
 const TOKEN_FILE = String(process.env.PI_WEB_TOKEN_FILE ?? "").trim();
 const AUTH_TOKEN = initialAuthToken();
-const AUTH_COOKIE = "pi_web_auth";
+const AUTH_COOKIE = FORCE_DEMO ? "pi_web_demo_" + PORT : "pi_web_auth";
 const COOKIE_SECURE_MODE = String(process.env.PI_WEB_COOKIE_SECURE ?? "auto").trim().toLowerCase();
 const FILE_INDEX_TTL_MS = envNumber("PI_WEB_FILE_INDEX_TTL_MS", 10_000, 1_000, 600_000);
 const TERMINAL_MAX_SESSIONS = envNumber("PI_WEB_TERMINAL_MAX_SESSIONS", 16, 1, 256);
@@ -122,11 +124,31 @@ function workspaceKey(value: string): string {
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+const workspaceNames = new Map<string, string>();
+
+let preferred = WORKSPACE;
+let lastWorkspace = "";
+let lastSession = "";
+let startup = process.env.PI_WEB_RESUME === "1" ? "resume" : "blank";
+
 function readAddedWorkspaces(): string[] {
 	try {
 		const raw = JSON.parse(readFileSync(WORKSPACE_CONFIG, "utf8")) as unknown;
 		const list = Array.isArray(raw) ? raw : Array.isArray((raw as Json)?.workspaces) ? ((raw as Json).workspaces as unknown[]) : [];
-		const seen = new Set([workspaceKey(WORKSPACE)]);
+		const names = (raw as Json)?.names;
+		if (names && typeof names === "object" && !Array.isArray(names)) {
+			for (const [cwd, name] of Object.entries(names as Record<string, unknown>)) {
+				if (typeof name === "string" && name.trim()) workspaceNames.set(workspaceKey(cwd), name.trim());
+			}
+		}
+		const config = raw as Json;
+		if (config.version === 2) {
+			if (typeof config.preferred === "string") preferred = config.preferred;
+			if (typeof config.lastSession === "string") lastSession = config.lastSession;
+			if (typeof config.lastWorkspace === "string") lastWorkspace = config.lastWorkspace;
+			if (config.startup === "resume" || config.startup === "choose" || config.startup === "blank") startup = config.startup;
+		} else list.unshift(WORKSPACE);
+		const seen = new Set<string>();
 		const out: string[] = [];
 		for (const item of list) {
 			if (typeof item !== "string" || !item.trim()) continue;
@@ -137,8 +159,9 @@ function readAddedWorkspaces(): string[] {
 			out.push(resolved);
 		}
 		return out;
-	} catch {
-		return [];
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return [WORKSPACE];
 	}
 }
 
@@ -146,11 +169,20 @@ let addedWorkspaces = readAddedWorkspaces();
 
 function writeAddedWorkspaces(): void {
 	mkdirSync(dirname(WORKSPACE_CONFIG), { recursive: true });
-	writeFileSync(WORKSPACE_CONFIG, `${JSON.stringify({ workspaces: addedWorkspaces }, null, 2)}\n`, "utf8");
+	const names: Record<string, string> = {};
+	for (const [key, value] of workspaceNames) names[key] = value;
+	const temp = WORKSPACE_CONFIG + "." + process.pid + ".tmp";
+	const config = { version: 2, workspaces: addedWorkspaces, names, preferred, lastWorkspace, lastSession, startup };
+	writeFileSync(temp, JSON.stringify(config, null, 2) + "\n", "utf8");
+	renameSync(temp, WORKSPACE_CONFIG);
+}
+
+function workspaceNameFor(cwd: string, fallback: string): string {
+	return workspaceNames.get(workspaceKey(cwd)) ?? fallback;
 }
 
 function listWorkspaces(): WorkspaceInfo[] {
-	const items: WorkspaceInfo[] = [{ cwd: WORKSPACE, name: basename(WORKSPACE) || WORKSPACE, isDefault: true, exists: existsSync(WORKSPACE) }];
+	const items: WorkspaceInfo[] = [];
 	for (const cwd of addedWorkspaces) {
 		let exists = false;
 		try {
@@ -158,19 +190,36 @@ function listWorkspaces(): WorkspaceInfo[] {
 		} catch {
 			// directory was removed or is unreadable
 		}
-		items.push({ cwd, name: basename(cwd) || cwd, isDefault: false, exists });
+		items.push({ cwd, name: workspaceNameFor(cwd, basename(cwd) || cwd), isDefault: cwd === preferred, exists });
 	}
 	return items;
 }
 
 function workspaceDisplayName(cwd: string): string {
-	return listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(cwd))?.name ?? (basename(cwd) || cwd);
+	return workspaceNameFor(cwd, basename(cwd) || cwd);
 }
 
 function expandHomePath(value: string): string {
 	if (value === "~") return homedir();
 	if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
 	return value;
+}
+
+/** Open a folder (or select a file) in the operating system's file manager. */
+function revealInFileManager(target: string): void {
+	try {
+		const isDir = statSync(target).isDirectory();
+		if (process.platform === "win32") {
+			const args = isDir ? [target] : ["/select,", target];
+			spawn("explorer.exe", args, { detached: true, stdio: "ignore", windowsHide: true }).unref();
+		} else if (process.platform === "darwin") {
+			spawn("open", isDir ? [target] : ["-R", target], { detached: true, stdio: "ignore" }).unref();
+		} else {
+			spawn("xdg-open", [isDir ? target : dirname(target)], { detached: true, stdio: "ignore" }).unref();
+		}
+	} catch (error) {
+		note(`reveal failed: ${(error as Error).message}`, "warn");
+	}
 }
 
 function note(message: string, level: "info" | "warn" | "error" = "info"): void {
@@ -192,11 +241,12 @@ function sendSse(event: string, data: unknown): void {
 }
 
 class WorkspaceHub {
-	mode: "live" | "demo" = "demo";
+	readonly mode: "live" | "demo" = FORCE_DEMO ? "demo" : "live";
 	binary = "";
 	agent: PiBridge | DemoAgent | null = null;
 	/** Workspace of the active session; also the root for files, search and new terminals. */
-	workspaceCwd = WORKSPACE;
+	workspaceCwd = "";
+	private demo: DemoAgent | null = null;
 	private launch: LaunchSpec | null = null;
 	state: Json = {};
 	models: unknown[] = [];
@@ -222,28 +272,39 @@ class WorkspaceHub {
 	readonly startedAt = Date.now();
 
 	async start(): Promise<void> {
-		if (!FORCE_DEMO) {
-			const launch = resolvePiLaunch();
-			if (launch) {
-				// Resume the most recent session for this workspace by default, like `pi -c`.
-				const resume = process.env.PI_WEB_RESUME !== "0";
-				const connected = await this.startBridge(launch, resume ? ["--continue"] : []);
-				if (!connected && resume) {
-					note("could not resume the previous session, starting a fresh one", "warn");
-					await this.startBridge(launch, []);
-				}
-			} else {
-				note("no pi binary found, using demo agent", "warn");
-			}
+		const available = listWorkspaces().filter(ws => ws.exists);
+		const last = available.find(ws => ws.cwd === lastWorkspace);
+		const resume = process.env.PI_WEB_RESUME === "1" || (process.env.PI_WEB_RESUME !== "0" && startup === "resume");
+		const chosen = (resume && last) || available.find(ws => ws.isDefault) || last || available[0];
+		if (startup === "choose" || !chosen) {
+			await this.refreshSessions();
+			return;
 		}
+		await this.connectWorkspace(chosen.cwd, resume);
+		this.rememberWorkspace();
+	}
 
-		if (!this.agent) {
-			this.mode = "demo";
+	private async connectWorkspace(cwd: string, resume = false): Promise<void> {
+		if (FORCE_DEMO) {
 			this.binary = "scripted demo";
-			const demo = new DemoAgent({ cwd: WORKSPACE, onEvent: (record) => this.onAgentEvent(record) });
-			this.agent = demo;
+			this.demo ??= new DemoAgent({ cwd, onEvent: (record) => this.onAgentEvent(record) });
+			this.agent = this.demo;
+		} else {
+			const launch = resolvePiLaunch();
+			if (!launch) throw new Error("找不到 pi，请安装 pi 或配置 PI_WEB_PI。");
+
+			const previous = resume && lastSession && lastWorkspace === cwd &&
+				(await listSessions(cwd, { limit: Infinity })).find(item => item.id === lastSession && workspaceKey(item.cwd) === workspaceKey(cwd));
+			const args = previous ? ["--session", previous.path] : resume ? ["--continue"] : [];
+			const connected = await this.startBridge(launch, args, cwd);
+			if (!connected && resume) {
+				note("could not resume the previous session, starting a fresh one", "warn");
+				await this.startBridge(launch, [], cwd);
+			}
+			if (!this.agent) throw new Error("无法连接 pi RPC，请检查上方启动日志。");
 		}
 
+		this.workspaceCwd = cwd;
 		await this.refreshBootstrap();
 	}
 
@@ -255,9 +316,10 @@ class WorkspaceHub {
 				extraArgs,
 				onEvent: (record) => this.onAgentEvent(record),
 				onExit: ({ code }) => {
-					note(`pi exited with code ${code ?? "null"}`, "warn");
-					sendSse("notice", { level: "warn", text: "pi 进程已退出，界面转为演示模式。" });
-					void this.fallbackToDemo("pi 进程已退出");
+					if (this.agent !== bridge) return;
+					note(`pi exited with code ${code ?? "null"}`, "error");
+					sendSse("notice", { level: "error", text: "pi 进程已退出，请重新启动工作台。" });
+					void shutdown(1);
 				},
 				onLog: (line) => note(`pi: ${line}`),
 			},
@@ -265,13 +327,12 @@ class WorkspaceHub {
 		);
 		try {
 			await bridge.start();
+			const state = await bridge.command("get_state", {}, 12_000);
+			if (!state) throw new Error("pi did not answer get_state");
 			this.agent = bridge;
-			this.mode = "live";
 			this.binary = launch.label;
 			this.launch = launch;
 			note(`connected to pi (${launch.label}) in ${cwd}`);
-			const state = await bridge.command("get_state", {}, 12_000);
-			if (!state) throw new Error("pi did not answer get_state");
 			return true;
 		} catch (error) {
 			note(`failed to start pi: ${(error as Error).message}`, "warn");
@@ -288,7 +349,7 @@ class WorkspaceHub {
 		this.cancelPendingExtensionUi("demo-reset");
 		const previous = this.agent;
 		await previous?.dispose();
-		this.agent = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
+		this.agent = this.demo = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
 		this.running = false;
 		this.stopMetricsLoop();
 		if (this.snapshotTimer) {
@@ -299,30 +360,6 @@ class WorkspaceHub {
 		this.state = {};
 		this.stats = {};
 		this.entries = [];
-	}
-
-	private async fallbackToDemo(reason: string): Promise<void> {
-		if (this.mode === "demo") return;
-		this.sessionEpoch += 1;
-		this.cancelPendingExtensionUi("pi-exited");
-		const previous = this.agent;
-		this.mode = "demo";
-		this.binary = "scripted demo";
-		this.agent = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
-		this.running = false;
-		this.stopMetricsLoop();
-		if (this.snapshotTimer) {
-			clearTimeout(this.snapshotTimer);
-			this.snapshotTimer = null;
-		}
-		this.snapshotDueAt = 0;
-		note(`fallback to demo: ${reason}`, "warn");
-		try {
-			await previous?.command("abort", {}, 5_000);
-		} catch {
-			// ignore
-		}
-		await this.refreshBootstrap();
 	}
 
 	async tryCommand<T = Json>(type: string, payload: Json = {}, timeout = 30_000): Promise<T | null> {
@@ -354,32 +391,28 @@ class WorkspaceHub {
 
 	async refreshSessions(): Promise<void> {
 		const epoch = this.sessionEpoch;
-		if (this.agent instanceof DemoAgent) {
-			this.sessions = this.agent.sessions();
-			return;
-		}
 		const sessions = await this.collectSessions();
 		if (epoch !== this.sessionEpoch) return;
 		this.sessions = sessions;
 	}
 
 	/** Sessions of every configured workspace, newest first. */
-	async collectSessions(): Promise<SessionSummary[]> {
+	async collectSessions(full = false, trash = false): Promise<SessionSummary[]> {
+		if (FORCE_DEMO) return (this.demo?.sessions(trash) ?? []).filter(item =>
+			addedWorkspaces.some(cwd => workspaceKey(cwd) === workspaceKey(item.cwd)));
 		const roots = new Map<string, string>();
 		for (const ws of listWorkspaces()) {
-			if (ws.exists) roots.set(workspaceKey(ws.cwd), ws.cwd);
+			if (ws.exists || trash) roots.set(workspaceKey(ws.cwd), ws.cwd);
 		}
-		const active = workspaceKey(this.workspaceCwd);
-		if (!roots.has(active)) roots.set(active, this.workspaceCwd);
-		const batches = await Promise.all(
+				const batches = await Promise.all(
 			[...roots.values()].map((cwd) =>
-				listSessions(cwd, { all: false, limit: 80 }).catch(() => [] as SessionSummary[]),
+				listSessions(cwd, { trash, limit: full ? Infinity : 80 }).catch(() => [] as SessionSummary[]),
 			),
 		);
 		return batches
 			.flat()
 			.sort((a, b) => b.updatedAt - a.updatedAt)
-			.slice(0, 300);
+			.slice(0, full ? Infinity : 300);
 	}
 
 	async refreshSnapshot(expectedEpoch = this.sessionEpoch): Promise<void> {
@@ -392,6 +425,7 @@ class WorkspaceHub {
 		if (entries) this.entries = entries.entries ?? [];
 		await this.refreshSessions();
 		if (expectedEpoch !== this.sessionEpoch) return;
+		this.rememberWorkspace();
 		sendSse("snapshot", this.snapshot());
 	}
 
@@ -399,7 +433,8 @@ class WorkspaceHub {
 		return {
 			mode: this.mode,
 			binary: this.binary,
-			workspace: { cwd: this.workspaceCwd, name: workspaceDisplayName(this.workspaceCwd) },
+			workspace: { cwd: this.workspaceCwd, name: this.workspaceCwd ? workspaceDisplayName(this.workspaceCwd) : "" },
+			startup, lastWorkspace,
 			workspaces: listWorkspaces(),
 			state: this.state,
 			stats: this.stats,
@@ -666,7 +701,8 @@ class WorkspaceHub {
 
 	/** Resolve a requested workspace to a configured, existing workspace directory. */
 	private resolveTargetWorkspace(workspace?: string): string {
-		if (!workspace) return this.workspaceCwd;
+		if (!workspace && this.workspaceCwd) return this.workspaceCwd;
+		if (!workspace) throw new HttpError(400, "请先选择工作区");
 		const found = listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(workspace));
 		if (!found) throw new HttpError(400, "未知的工作区，请先添加该工作区");
 		if (!found.exists || !existsSync(found.cwd)) throw new HttpError(400, `工作区目录不存在：${found.cwd}`);
@@ -685,6 +721,7 @@ class WorkspaceHub {
 		if (!ok) {
 			const restored = await this.startBridge(launch, [], previousCwd);
 			if (restored) await this.restoreSelection(prevState);
+			else void shutdown(1);
 			throw new HttpError(500, `无法在工作区「${workspaceDisplayName(target)}」启动 pi`);
 		}
 		this.workspaceCwd = target;
@@ -708,37 +745,57 @@ class WorkspaceHub {
 	}
 
 	async newSession(name?: string, workspace?: string): Promise<Json> {
-		const target = this.resolveTargetWorkspace(workspace);
-		return this.enqueueSessionOp(async () => {
-			const prevState = this.state;
-			const epoch = this.beginSessionChange();
-			let failure: unknown = null;
-			try {
-				const changingWorkspace = workspaceKey(target) !== workspaceKey(this.workspaceCwd);
-				if (this.agent instanceof DemoAgent) {
-					// Demo mode keeps one scripted agent; only the active workspace marker moves.
-					if (changingWorkspace) {
-						this.agent.setCwd(target);
-						this.workspaceCwd = target;
-					}
-					await this.agent.command("new_session", name ? { name } : {}, 30_000);
-				} else if (changingWorkspace) {
-					await this.restartInWorkspace(target, prevState);
-					if (name) await this.agent?.command("set_session_name", { name }, 15_000);
-				} else {
-					await this.agent?.command("new_session", name ? { name } : {}, 30_000);
+		return this.enqueueSessionOp(() => this.openBlank(this.resolveTargetWorkspace(workspace), name));
+	}
+
+	private rememberWorkspace(): void {
+		if (!this.workspaceCwd) return;
+		const current = typeof this.state.sessionId === "string" ? this.state.sessionId : "";
+		const hasHistory = this.entries.some(entry => (entry as Json)?.type === "message");
+		const nextSession = hasHistory || this.sessions.some(item => item.id === current)
+			? current : this.workspaceCwd === lastWorkspace ? lastSession : "";
+		if (lastWorkspace === this.workspaceCwd && lastSession === nextSession) return;
+		lastWorkspace = this.workspaceCwd;
+		lastSession = nextSession;
+		try { writeAddedWorkspaces(); }
+		catch (error) { note("无法保存上次使用的工作区：" + (error as Error).message, "warn"); }
+	}
+
+	private async openBlank(target: string, name?: string): Promise<Json> {
+		if (this.running) throw new HttpError(409, "请先停止正在运行的任务");
+		const prevState = this.state;
+		const epoch = this.beginSessionChange();
+		let failure: unknown = null;
+		try {
+			if (!this.agent) {
+				await this.connectWorkspace(target);
+				this.demo?.setCwd(target);
+			}
+			const changingWorkspace = workspaceKey(target) !== workspaceKey(this.workspaceCwd);
+			if (this.agent instanceof DemoAgent) {
+				await this.agent.command("new_session", { name });
+				if (changingWorkspace) {
+					this.agent.setCwd(target);
+					this.workspaceCwd = target;
 				}
-			} catch (error) {
-				failure = error;
+			} else if (changingWorkspace) {
+				await this.restartInWorkspace(target, prevState);
+				if (name) await this.agent?.command("set_session_name", { name }, 15_000);
+			} else {
+				const result = await this.agent?.command<Json>("new_session", name ? { name } : {}, 30_000);
+				if (!result || result.cancelled) throw new HttpError(409, "新建会话已取消");
 			}
-			try {
-				if (epoch === this.sessionEpoch) await this.refreshSnapshot(epoch);
-			} finally {
-				this.endSessionChange();
-			}
-			if (failure !== null) throw failure;
-			return this.snapshot();
-		});
+		} catch (error) {
+			failure = error;
+		}
+		try {
+			if (epoch === this.sessionEpoch) await this.refreshSnapshot(epoch);
+		} finally {
+			this.endSessionChange();
+		}
+		if (failure !== null) throw failure;
+		this.rememberWorkspace();
+		return this.snapshot();
 	}
 
 	/** Add a workspace folder on disk; it appears as a top-level workspace that can host sessions. */
@@ -764,6 +821,7 @@ class WorkspaceHub {
 			throw new HttpError(409, "该工作区已在列表中");
 		}
 		addedWorkspaces.push(resolve(real));
+		if (addedWorkspaces.length === 1) preferred = resolve(real);
 		try {
 			writeAddedWorkspaces();
 		} catch (error) {
@@ -777,20 +835,39 @@ class WorkspaceHub {
 	}
 
 	/** Remove an added workspace from the list; its folder and session files stay on disk. */
-	async removeWorkspace(input: unknown): Promise<Json> {
+	removeWorkspace(input: unknown): Promise<Json> {
+		return this.enqueueSessionOp(() => this.removeConfiguredWorkspace(input));
+	}
+
+	private async removeConfiguredWorkspace(input: unknown): Promise<Json> {
 		const raw = typeof input === "string" ? input.trim() : "";
 		if (!raw) throw new HttpError(400, "缺少工作区路径");
 		const found = listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(expandHomePath(raw)));
 		if (!found) throw new HttpError(404, "工作区不存在");
-		if (found.isDefault) throw new HttpError(400, "默认工作区不能移除");
-		if (workspaceKey(found.cwd) === workspaceKey(this.workspaceCwd)) {
-			throw new HttpError(409, "当前活动工作区不能移除，请先切换到其他工作区");
+		const remaining = listWorkspaces().filter(ws => ws.cwd !== found.cwd);
+		const next = remaining.find(ws => ws.exists && ws.isDefault) ?? remaining.find(ws => ws.exists);
+		if (found.cwd === this.workspaceCwd) {
+			if (this.running) throw new HttpError(409, "请先停止正在运行的任务");
+			if (next) await this.openBlank(next.cwd);
+			else {
+				this.beginSessionChange();
+				const previous = this.agent;
+				if (previous instanceof DemoAgent) await previous.command("new_session");
+				this.agent = null;
+				this.workspaceCwd = "";
+				this.models = [];
+				this.commands = [];
+				try { await previous?.dispose(); } finally { this.endSessionChange(); }
+			}
 		}
-		addedWorkspaces = addedWorkspaces.filter((item) => workspaceKey(item) !== workspaceKey(found.cwd));
-		try {
-			writeAddedWorkspaces();
-		} catch (error) {
-			throw new HttpError(500, `保存工作区失败：${(error as Error).message}`);
+		const old = { addedWorkspaces, preferred, lastWorkspace };
+		addedWorkspaces = remaining.map(ws => ws.cwd);
+		if (found.isDefault) preferred = next?.cwd ?? remaining[0]?.cwd ?? "";
+		if (lastWorkspace === found.cwd) lastWorkspace = this.workspaceCwd;
+		try { writeAddedWorkspaces(); }
+		catch (error) {
+			({ addedWorkspaces, preferred, lastWorkspace } = old);
+			throw error;
 		}
 		note(`workspace removed: ${found.cwd}`);
 		await this.refreshSessions();
@@ -798,15 +875,66 @@ class WorkspaceHub {
 		return this.snapshot();
 	}
 
+	/** Rename a workspace in the sidebar only; the folder on disk is untouched. */
+	async renameWorkspace(input: unknown, nameInput: unknown): Promise<Json> {
+		const raw = typeof input === "string" ? input.trim() : "";
+		const name = typeof nameInput === "string" ? nameInput.trim() : "";
+		if (!raw) throw new HttpError(400, "缺少工作区路径");
+		if (!name) throw new HttpError(400, "名称不能为空");
+		if (name.length > 60) throw new HttpError(400, "名称不能超过 60 个字符");
+		const found = listWorkspaces().find((ws) => workspaceKey(ws.cwd) === workspaceKey(expandHomePath(raw)));
+		if (!found) throw new HttpError(404, "工作区不存在");
+		const key = workspaceKey(found.cwd);
+		const previous = workspaceNames.get(key);
+		const fallback = basename(found.cwd) || found.cwd;
+		if (name === fallback) workspaceNames.delete(key);
+		else workspaceNames.set(key, name);
+		try {
+			writeAddedWorkspaces();
+		} catch (error) {
+			if (previous === undefined) workspaceNames.delete(key);
+			else workspaceNames.set(key, previous);
+			throw new HttpError(500, `保存工作区失败：${(error as Error).message}`);
+		}
+		note(`workspace renamed: ${found.cwd} -> ${name}`);
+		sendSse("snapshot", this.snapshot());
+		return this.snapshot();
+	}
+
+	/** Branch the active session at its current leaf into a new session. */
+	async forkSession(): Promise<Json> {
+		if (this.agent instanceof DemoAgent) throw new HttpError(400, "演示模式不支持分叉会话");
+		return this.enqueueSessionOp(async () => {
+			const epoch = this.beginSessionChange();
+			let failure: unknown = null;
+			try {
+				await this.agent?.command("clone", {}, 30_000);
+			} catch (error) {
+				failure = error;
+			}
+			try {
+				if (epoch === this.sessionEpoch) await this.refreshSnapshot(epoch);
+			} finally {
+				this.endSessionChange();
+			}
+			if (failure !== null) throw failure;
+			return this.snapshot();
+		});
+	}
+
 	async switchSession(sessionPath: string): Promise<{ result: Json; snapshot: Json }> {
 		return this.enqueueSessionOp(async () => {
-			const target = this.sessions.find((session) => workspaceKey(session.path) === workspaceKey(sessionPath));
+			const matches = (session: SessionSummary) => workspaceKey(session.path) === workspaceKey(sessionPath);
+			const target = this.sessions.find(matches) ?? (!FORCE_DEMO && (await this.collectSessions(true)).find(matches));
+			if (this.running) throw new HttpError(409, "请先停止正在运行的任务");
+			if (!target) throw new HttpError(404, "请先添加对应工作区");
+			if (!this.agent || target.cwd !== this.workspaceCwd) await this.openBlank(this.resolveTargetWorkspace(target.cwd));
 			const epoch = this.beginSessionChange();
 			let result: Json = {};
 			let failure: unknown = null;
 			try {
 				result = (await this.agent?.command<Json>("switch_session", { sessionPath }, 60_000)) ?? {};
-				if (target?.cwd) {
+				if (!result.cancelled && target?.cwd) {
 					if (this.agent instanceof DemoAgent) this.agent.setCwd(target.cwd);
 					this.workspaceCwd = target.cwd;
 				}
@@ -823,12 +951,39 @@ class WorkspaceHub {
 		});
 	}
 
+	async changeHistory(input: unknown, restore: boolean): Promise<Json> {
+		return this.enqueueSessionOp(async () => {
+			if (FORCE_DEMO && !this.demo) throw new HttpError(400, "请先选择工作区");
+			if (!Array.isArray(input) || !input.length || input.some(p => typeof p !== "string")) throw new HttpError(400, "请选择会话");
+			const paths = [...new Set<string>(input)];
+			const history = await this.collectSessions(true, restore);
+			const known = new Map(history.map(item => [item.path, item]));
+			if (paths.some(p => !known.has(p))) throw new HttpError(404, "会话列表已变化，请刷新");
+			const active = !restore && paths.some(p => known.get(p)?.id === this.state.sessionId ||
+				(typeof this.state.sessionFile === "string" && workspaceKey(p) === workspaceKey(this.state.sessionFile)));
+			if (active) {
+				await this.openBlank(this.workspaceCwd);
+				if (!this.state.sessionId || paths.some(p => known.get(p)?.id === this.state.sessionId ||
+					(typeof this.state.sessionFile === "string" && workspaceKey(p) === workspaceKey(this.state.sessionFile)))) {
+					throw new HttpError(409, "当前会话尚未关闭");
+				}
+			}
+			let moved: string[];
+			try { moved = FORCE_DEMO ? this.demo!.moveHistory(paths, restore) : await moveSessions(paths, restore); }
+			catch (error) { throw new HttpError(409, (error as Error).message); }
+			await this.refreshSessions();
+			sendSse("snapshot", this.snapshot());
+			return { ...this.snapshot(), moved, active };
+		});
+	}
+
 	async abort(): Promise<void> {
 		this.cancelPendingExtensionUi("aborted");
 		await this.agent?.command("abort", {}, 180_000);
 	}
 
 	async prompt(text: string, images: unknown[] | undefined, behavior: "steer" | "followUp" | undefined, policy: string): Promise<Json> {
+		if (!this.workspaceCwd || !this.agent) throw new HttpError(409, "请先选择工作区");
 		if (this.sessionOpsInFlight > 0) throw new HttpError(409, "会话正在切换，请稍后重试");
 		if (!text.trim() && !(images && images.length)) throw new HttpError(400, "消息为空");
 		this.policy = policy === "readonly" || policy === "plan" ? policy : "full";
@@ -862,6 +1017,7 @@ const hub = new WorkspaceHub();
 
 /** Files, search and new terminals follow the active session's workspace. */
 function activeWorkspaceRoot(): string {
+	if (!hub.workspaceCwd) throw new HttpError(409, "请先选择工作区");
 	return hub.workspaceCwd;
 }
 
@@ -1132,7 +1288,7 @@ async function getFileIndex(): Promise<{ entries: FileIndexEntry[]; truncated: b
 			truncated = true;
 			return;
 		}
-		let list: Awaited<ReturnType<typeof readdir>>;
+		let list: Dirent[];
 		try {
 			list = await readdir(dir, { withFileTypes: true });
 		} catch {
@@ -1192,6 +1348,90 @@ async function readTextFile(target: string): Promise<Json> {
 		size: info.size,
 		mtime: info.mtimeMs,
 		text: buffer.toString("utf8"),
+	};
+}
+
+// ---------------------------------------------------------------- folder browser (add workspace)
+
+const FOLDER_BROWSE_MAX = 2000;
+
+/** Map filesystem errno values from stat/readdir to actionable HTTP errors. */
+function browseError(error: unknown): never {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code === "ENOENT" || code === "ENOTDIR") throw new HttpError(404, "文件夹不存在");
+	if (code === "EACCES" || code === "EPERM") throw new HttpError(403, "没有权限访问该文件夹");
+	throw error instanceof Error ? error : new Error(String(error));
+}
+
+function systemRoots(): Array<{ path: string; label: string }> {
+	if (process.platform !== "win32") return [{ path: "/", label: "/" }];
+	const roots: Array<{ path: string; label: string }> = [];
+	for (let code = 65; code <= 90; code++) {
+		const label = `${String.fromCharCode(code)}:`;
+		try {
+			if (existsSync(`${label}\\`)) roots.push({ path: `${label}\\`, label });
+		} catch {
+			// unusable drive letter
+		}
+	}
+	return roots;
+}
+
+/** Directory-only listing for the add-workspace picker; never reads file contents. */
+async function browseFolders(input: unknown): Promise<Json> {
+	const home = homedir();
+	let requested = typeof input === "string" ? input.trim() : "";
+	if (!requested) requested = home;
+	else requested = expandHomePath(requested);
+	if (!isAbsolute(requested)) requested = resolve(home, requested);
+	let real: string;
+	try {
+		real = await realpath(requested);
+	} catch (error) {
+		browseError(error);
+	}
+	let info: Awaited<ReturnType<typeof stat>>;
+	try {
+		info = await stat(real);
+	} catch (error) {
+		browseError(error);
+	}
+	if (!info.isDirectory()) throw new HttpError(400, "该路径不是文件夹");
+	let list: Dirent[];
+	try {
+		list = await readdir(real, { withFileTypes: true });
+	} catch (error) {
+		browseError(error);
+	}
+	const entries: Array<{ name: string; path: string }> = [];
+	let truncated = false;
+	for (const entry of list) {
+		if (entry.name.startsWith(".")) continue;
+		const full = join(real, entry.name);
+		let isDir = entry.isDirectory();
+		if (!isDir && entry.isSymbolicLink()) {
+			try {
+				isDir = (await stat(full)).isDirectory();
+			} catch {
+				isDir = false;
+			}
+		}
+		if (!isDir) continue;
+		if (entries.length >= FOLDER_BROWSE_MAX) {
+			truncated = true;
+			break;
+		}
+		entries.push({ name: entry.name, path: full });
+	}
+	entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+	const parentDir = dirname(real);
+	return {
+		path: real,
+		parent: parentDir !== real ? parentDir : null,
+		home,
+		roots: systemRoots(),
+		entries,
+		truncated,
 	};
 }
 
@@ -1268,6 +1508,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			sseClients.delete(res);
 		});
 		return;
+	}
+
+	if (!hub.workspaceCwd && /^\/api\/(?:terminal|model|thinking|session\/(?:rename|fork)|compact|export|demo)(?:\/|$)/.test(path)) {
+		throw new HttpError(409, "请先选择工作区");
 	}
 
 	if (path === "/api/prompt" && req.method === "POST") {
@@ -1347,11 +1591,72 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		return;
 	}
 
+	if (path === "/api/workspaces/rename" && req.method === "POST") {
+		const body = await readBody(req);
+		const snapshot = await hub.renameWorkspace(body.path, body.name);
+		json(res, 200, { ok: true, ...snapshot });
+		return;
+	}
+
+	if (path === "/api/workspaces/reveal" && req.method === "POST") {
+		const body = await readBody(req);
+		const raw = typeof body.path === "string" ? body.path.trim() : "";
+		if (!raw) {
+			error(res, 400, "缺少路径");
+			return;
+		}
+		const targetReal = await realpath(resolve(expandHomePath(raw))).catch(() => null);
+		if (!targetReal) {
+			error(res, 404, "路径不存在");
+			return;
+		}
+		const isWorkspace = listWorkspaces().some((ws) => workspaceKey(ws.cwd) === workspaceKey(targetReal));
+		const sessionsReal = await realpath(sessionsRoot()).catch(() => resolve(sessionsRoot()));
+		if (!isWorkspace && !insideDir(sessionsReal, targetReal)) {
+			error(res, 403, "只能打开工作区或会话目录内的路径");
+			return;
+		}
+		revealInFileManager(targetReal);
+		json(res, 200, { ok: true, path: targetReal });
+		return;
+	}
+
+	if (path === "/api/session/fork" && req.method === "POST") {
+		const snapshot = await hub.forkSession();
+		json(res, 200, { ok: true, ...snapshot });
+		return;
+	}
+
+	if (path === "/api/history" && req.method === "GET") {
+		const sessions = await hub.collectSessions(true, url.searchParams.get("trash") === "1");
+		json(res, 200, { ok: true, sessions });
+		return;
+	}
+
+	if ((path === "/api/session/delete" || path === "/api/session/restore") && req.method === "POST") {
+		const body = await readBody(req);
+		const result = await hub.changeHistory(body.paths ?? [body.path], path.endsWith("/restore"));
+		json(res, 200, { ok: true, ...result });
+		return;
+	}
+
+	if (path === "/api/preferences" && req.method === "POST") {
+		const body = await readBody(req);
+		const old = { startup, preferred };
+		if (body.startup === "blank" || body.startup === "resume" || body.startup === "choose") startup = body.startup;
+		else if (typeof body.preferred === "string" && listWorkspaces().some(ws => ws.cwd === body.preferred && ws.exists)) preferred = body.preferred;
+		else throw new HttpError(400, "无效的启动选项");
+		try { writeAddedWorkspaces(); } catch (error) { ({ startup, preferred } = old); throw error; }
+		sendSse("snapshot", hub.snapshot());
+		json(res, 200, { ok: true, ...hub.snapshot() });
+		return;
+	}
+
 	if (path === "/api/session/switch" && req.method === "POST") {
 		const body = await readBody(req);
 		const target = typeof body.path === "string" ? body.path : "";
 		if (hub.mode === "demo") {
-			if (!/^\(demo(?:-\d+)?\)$/.test(target)) {
+			if (!hub.sessions.some(item => item.path === target)) {
 				error(res, 400, "演示模式只能切换到演示会话");
 				return;
 			}
@@ -1411,9 +1716,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	}
 
 	if (path === "/api/sessions" && req.method === "GET") {
+		if (!hub.workspaceCwd) { json(res, 200, { ok: true, sessions: hub.sessions }); return; }
 		const all = url.searchParams.get("all") === "1";
 		if (hub.agent instanceof DemoAgent) {
-			const sessions = hub.agent.sessions();
+			const sessions = await hub.collectSessions();
 			json(res, 200, { ok: true, sessions: all ? sessions : sessions.filter((s) => workspaceKey(s.cwd) === workspaceKey(hub.workspaceCwd)) });
 			return;
 		}
@@ -1500,6 +1806,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		const target = resolveWorkspacePath(url.searchParams.get("path"));
 		await assertRealInside(activeWorkspaceRoot(), target);
 		json(res, 200, { ok: true, ...(await readTextFile(target)) });
+		return;
+	}
+
+	if (path === "/api/fs/browse" && req.method === "GET") {
+		json(res, 200, { ok: true, ...(await browseFolders(url.searchParams.get("path"))) });
 		return;
 	}
 
@@ -2227,7 +2538,7 @@ async function main(): Promise<void> {
 					: "token (generated, changes each start)"
 			: "disabled (loopback only)";
 		process.stdout.write(
-			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  workspace  ${WORKSPACE}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
+			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  workspace  ${hub.workspaceCwd || "未选择"}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
 		);
 	});
 }

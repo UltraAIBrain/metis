@@ -1,7 +1,9 @@
 // Right rail: tabbed tool dock (文件 / 终端 / 会话信息) with a "开始" panel when no tabs are open.
 import { api } from "./api.js";
 import { ctx } from "./context.js";
-import { icon, piMark } from "./icons.js";
+import { docPreviewMode, renderDocPreview, resetDocPreviewModes, supportsDocRender, toggleDocPreviewMode } from "./doc-preview.js";
+import { icon } from "./icons.js";
+import { closeFloatingSidebar, floatingRail, syncFloatingPanels } from "./panels.js";
 import { copyWithToast, openMenu, toast } from "./overlays.js";
 import { store } from "./store.js";
 import { disposeTerminal, isTerminalBusy, mountTerminal, terminalHasHistory, terminalLabel } from "./terminal.js";
@@ -28,6 +30,91 @@ const previewState = new Map();
 const treeNodes = new Map();
 let railWorkspaceKey = "";
 let workspaceEpoch = 0;
+let railScrollObserver = null;
+let lastRailTabsSig = "";
+let lastRailActive = null;
+let lastRailScrollLeft = 0;
+
+// Per-session rail state: which tool tabs are open, which is active and whether the rail is collapsed.
+const RAIL_STATE_KEY = "pi-web-rail-sessions-v2";
+let railSessionKey = "";
+
+function readRailStates() {
+	try {
+		const raw = JSON.parse(localStorage.getItem(RAIL_STATE_KEY) ?? "{}");
+		return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+	} catch {
+		return {};
+	}
+}
+
+const railStates = readRailStates();
+let desktopCollapsed = false;
+
+function writeRailStates() {
+	try {
+		const keys = Object.keys(railStates);
+		if (keys.length > 200) for (const key of keys.slice(0, keys.length - 200)) delete railStates[key];
+		localStorage.setItem(RAIL_STATE_KEY, JSON.stringify(railStates));
+	} catch {
+		// storage unavailable; keep in-memory state only
+	}
+}
+
+function railSessionKeyOf() {
+	const id = store.state?.sessionId;
+	return typeof id === "string" && id ? id : "";
+}
+
+function normalizedRailState(raw) {
+	if (!raw || typeof raw !== "object") return null;
+	const tabs = [...new Set((Array.isArray(raw.tabs) ? raw.tabs : []).filter((id) => isKnownTab(id)))];
+	const active = typeof raw.active === "string" && tabs.includes(raw.active) ? raw.active : (tabs[0] ?? null);
+	return { tabs, active, collapsed: Boolean(raw.collapsed) };
+}
+
+function captureRailState() {
+	return { tabs: [...(store.ui.railTabs ?? [])], active: store.ui.railActive ?? null, collapsed: desktopCollapsed };
+}
+
+function persistRailState(key = railSessionKey) {
+	if (!key) return;
+	if (!floatingRail.matches) desktopCollapsed = store.ui.railCollapsed;
+	railStates[key] = captureRailState();
+	writeRailStates();
+}
+
+function applyRailState(state) {
+	store.ui.railTabs = [...state.tabs];
+	store.ui.railActive = state.active;
+	desktopCollapsed = state.collapsed;
+	store.ui.railCollapsed = floatingRail.matches || desktopCollapsed;
+}
+
+/** Save the outgoing session's rail layout and restore the incoming session's own one. */
+function syncSessionRail() {
+	const key = railSessionKeyOf();
+	if (!key || key === railSessionKey) return;
+	const previousKey = railSessionKey;
+	if (previousKey) persistRailState(previousKey);
+	railSessionKey = key;
+
+	const fromUrl = Boolean(store.ui.railOverride);
+	if (fromUrl) store.ui.railOverride = false;
+	const saved = fromUrl ? null : normalizedRailState(railStates[key]);
+	if (saved) {
+		applyRailState(saved);
+		return;
+	}
+	if (fromUrl) {
+		desktopCollapsed = Boolean(railStates[key]?.collapsed);
+		persistRailState(key);
+		return;
+	}
+	// A session that has never had its rail touched starts with the empty "开始" panel.
+	applyRailState({ tabs: [], active: null, collapsed: false });
+	persistRailState(key);
+}
 
 /** Files, previews and search belong to one workspace; drop them when the active workspace changes. */
 function maybeResetWorkspace() {
@@ -46,21 +133,18 @@ function maybeResetWorkspace() {
 	searchIndex = 0;
 	searchSeq += 1;
 	previewState.clear();
+	resetDocPreviewModes();
 	treeNodes.clear();
-	const tabs = store.ui.railTabs;
-	if (Array.isArray(tabs)) {
-		const filtered = tabs.filter((id) => !isPreviewTab(id));
-		if (filtered.length !== tabs.length) {
-			store.ui.railTabs = filtered;
-			if (isPreviewTab(store.ui.railActive)) store.ui.railActive = filtered[0] ?? null;
-		}
-		// A terminal that never ran a command should start in the new workspace; one with history keeps its shell.
-		if (!initial && store.ui.railTabs.includes("terminal") && !isTerminalBusy() && !terminalHasHistory()) disposeTerminal();
-	}
+	// A terminal that never ran a command should start in the new workspace; one with history keeps its shell.
+	if (!initial && !terminalHasHistory()) disposeTerminal();
 }
 
 export function initRail() {
 	ctx.render.rail = renderRail;
+	floatingRail.addEventListener("change", () => {
+		store.ui.railCollapsed = floatingRail.matches || desktopCollapsed;
+		renderRail();
+	});
 	renderRail();
 }
 
@@ -86,14 +170,10 @@ function baseName(path) {
 	return String(path).split("/").filter(Boolean).pop() ?? path;
 }
 
-function fileIconFor(name) {
-	return ["ts", "tsx", "js", "mjs", "json"].includes(extension(name)) ? "file-code" : "file";
-}
-
 function tabMeta(id) {
 	if (isPreviewTab(id)) {
 		const path = previewPathOf(id);
-		return { label: baseName(path), icon: fileIconFor(path), title: path };
+		return { label: baseName(path), title: path };
 	}
 	const meta = TOOLS[id];
 	if (!meta) return { label: id, icon: "file", title: id };
@@ -103,11 +183,13 @@ function tabMeta(id) {
 
 /** Open (or focus) a tool tab in the right rail. */
 export function openRailTab(id) {
+	if (!store.workspace.cwd) return toast("请先选择工作区", "info");
 	if (!isKnownTab(id)) return;
 	if (!Array.isArray(store.ui.railTabs)) store.ui.railTabs = [];
 	if (!store.ui.railTabs.includes(id)) store.ui.railTabs.push(id);
 	store.ui.railActive = id;
 	store.ui.railCollapsed = false;
+	persistRailState();
 	renderRail();
 	if (id === "files" && !dirData && !dirLoading) void loadDir(dirPath);
 	if (id === "terminal") setTimeout(() => $("#termInput")?.focus(), 30);
@@ -133,6 +215,7 @@ export function closeRailTab(id) {
 	if (store.ui.railActive === id) {
 		store.ui.railActive = tabs[index] ?? tabs[index - 1] ?? null;
 	}
+	persistRailState();
 	renderRail();
 	afterActivate(store.ui.railActive);
 }
@@ -140,12 +223,14 @@ export function closeRailTab(id) {
 function activateTab(id) {
 	if (!isKnownTab(id) || store.ui.railActive === id) return;
 	store.ui.railActive = id;
+	persistRailState();
 	renderRail();
 	afterActivate(id);
 }
 
 export function toggleRail() {
 	store.ui.railCollapsed = !store.ui.railCollapsed;
+	persistRailState();
 	renderRail();
 }
 
@@ -154,13 +239,13 @@ function openAddMenu(anchor) {
 	openMenu(
 		anchor,
 		[
-			{ label: "文件浏览", icon: "folder", hint: "Ctrl P", checked: tabs.includes("files"), onClick: () => void openWorkspaceFiles() },
-			{ label: "终端", icon: "terminal", hint: "Ctrl `", onClick: () => openRailTab("terminal") },
+			{ label: "文件浏览", icon: "folder", hint: "Ctrl+Shift+F", checked: tabs.includes("files"), onClick: () => void openWorkspaceFiles() },
+			{ label: "终端", icon: "terminal", hint: "Ctrl+`", onClick: () => openRailTab("terminal") },
 			{ label: "会话信息", icon: "chart", checked: tabs.includes("info"), onClick: () => openRailTab("info") },
 			"separator",
 			{ label: "更多工具…", icon: "grid", onClick: () => ctx.actions.openMoreTools() },
 		],
-		{ up: true, align: "left", width: 230 },
+		{ align: "right", width: 230 },
 	);
 }
 
@@ -169,9 +254,26 @@ function openAddMenu(anchor) {
 export function renderRail() {
 	const root = $("#rail");
 	if (!root) return;
+	if (store.ready && !store.workspace.cwd) {
+		maybeResetWorkspace();
+		store.ui.railCollapsed = true;
+		$("#railToggle").setAttribute("aria-expanded", "false");
+		root.replaceChildren();
+		syncFloatingPanels();
+		return;
+	}
+	syncSessionRail();
 	maybeResetWorkspace();
 	root.classList.toggle("collapsed", store.ui.railCollapsed);
+	$("#railToggle").setAttribute("aria-expanded", String(!store.ui.railCollapsed));
+	if (!store.ui.railCollapsed) closeFloatingSidebar();
+	syncFloatingPanels();
 	if (store.ui.railCollapsed) {
+		railScrollObserver?.disconnect();
+		railScrollObserver = null;
+		lastRailTabsSig = "";
+		lastRailActive = null;
+		lastRailScrollLeft = 0;
 		root.replaceChildren();
 		return;
 	}
@@ -180,7 +282,7 @@ export function renderRail() {
 	if (!active) {
 		root.replaceChildren(
 			el("div", { class: "rail-head rail-head-start" }, [
-				el("div", { class: "rail-title" }, [el("span", { class: "rail-title-icon", html: icon("sparkles", 13) }), el("span", { text: "开始" })]),
+				el("div", { class: "rail-title" }, [el("span", { class: "rail-title-icon", html: icon("grid", 16) }), el("span", { text: "工作区工具" })]),
 				el("button", { class: "icon-btn", type: "button", title: "收起面板", html: icon("panel-right", 15), onclick: () => toggleRail() }),
 			]),
 			renderStart(),
@@ -213,7 +315,9 @@ export function renderRail() {
 					},
 				},
 				[
-					el("span", { class: "rail-tab-icon", html: icon(meta.icon, 13) }),
+					isPreviewTab(id)
+						? el("span", { class: "rail-tab-icon rail-tab-file" }, [fileTypeIcon(previewPathOf(id), 15)])
+						: el("span", { class: "rail-tab-icon", html: icon(meta.icon, 13) }),
 					el("span", { class: "rail-tab-label", text: label }),
 					el("button", {
 						class: "rail-tab-close",
@@ -221,6 +325,8 @@ export function renderRail() {
 						title: `关闭${label}`,
 						"aria-label": `关闭${label}`,
 						html: icon("x", 11),
+						// Keep Enter / Space on the close button from also triggering the tab's own handler.
+						onkeydown: (event) => event.stopPropagation(),
 						onclick: (event) => {
 							event.stopPropagation();
 							closeRailTab(id);
@@ -232,8 +338,35 @@ export function renderRail() {
 		}),
 	);
 
+	const tabsSig = tabs.join("\u0000");
+	const shouldRevealActive = tabsSig !== lastRailTabsSig || active !== lastRailActive;
+	lastRailTabsSig = tabsSig;
+	lastRailActive = active;
+	const prevButton = el("button", {
+		class: "rail-scroll-btn prev hidden",
+		type: "button",
+		title: "向左滚动标签",
+		"aria-label": "向左滚动标签",
+		html: icon("chevron-left", 13),
+	});
+	const nextButton = el("button", {
+		class: "rail-scroll-btn next hidden",
+		type: "button",
+		title: "向右滚动标签",
+		"aria-label": "向右滚动标签",
+		html: icon("chevron-right", 13),
+	});
+	const tabsWrap = el("div", { class: "rail-tabs-wrap" }, [prevButton, tabBar, nextButton]);
+	const scrollTabs = (direction) => {
+		const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+		tabBar.scrollBy({ left: direction * Math.max(140, Math.round(tabBar.clientWidth * 0.7)), behavior: reduce ? "auto" : "smooth" });
+	};
+	prevButton.addEventListener("click", () => scrollTabs(-1));
+	nextButton.addEventListener("click", () => scrollTabs(1));
+	const updateScrollButtons = () => updateRailScrollButtons(tabBar, tabsWrap, prevButton, nextButton);
+
 	const header = el("div", { class: "rail-head rail-head-tabs" }, [
-		tabBar,
+		tabsWrap,
 		el("button", { class: "rail-tab-add", type: "button", title: "打开工具", "aria-label": "打开工具", html: icon("plus", 13), onclick: (event) => openAddMenu(event.currentTarget) }),
 		el("button", { class: "icon-btn", type: "button", title: "收起面板", html: icon("panel-right", 15), onclick: () => toggleRail() }),
 	]);
@@ -255,7 +388,31 @@ export function renderRail() {
 	const activeNode = document.activeElement;
 	const termFocus = active === "terminal" && activeNode?.id === "termInput" ? { start: activeNode.selectionStart, end: activeNode.selectionEnd } : null;
 	const termScroll = active === "terminal" ? body?.querySelector?.(".term")?.scrollTop ?? null : null;
+	const previousScrollLeft = root.querySelector(".rail-tabs")?.scrollLeft ?? lastRailScrollLeft;
 	root.replaceChildren(header, body);
+	tabBar.addEventListener("scroll", updateScrollButtons, { passive: true });
+	railScrollObserver?.disconnect();
+	railScrollObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(updateScrollButtons);
+	if (railScrollObserver) {
+		railScrollObserver.observe(tabBar);
+		for (const tab of tabBar.children) railScrollObserver.observe(tab);
+	}
+	updateScrollButtons();
+	if (shouldRevealActive) {
+		revealActiveRailTab(tabBar);
+		updateScrollButtons();
+		// Padding for the arrow buttons lands one frame later; align once layout settles.
+		requestAnimationFrame(() => {
+			if (!tabBar.isConnected) return;
+			revealActiveRailTab(tabBar);
+			updateScrollButtons();
+		});
+	} else {
+		// Restore after the overflow class is set, otherwise the browser clamps to the unpadded range.
+		tabBar.scrollLeft = previousScrollLeft;
+		updateScrollButtons();
+	}
+	requestAnimationFrame(updateScrollButtons);
 	if (focus) restoreSearchFocus(focus);
 	if (termFocus) {
 		const input = $("#termInput");
@@ -272,6 +429,37 @@ export function renderRail() {
 		const termEl = body?.querySelector?.(".term");
 		if (termEl) termEl.scrollTop = termScroll;
 	}
+}
+
+/** Show both arrow buttons once the tab strip overflows, disabling one at each end. */
+function updateRailScrollButtons(bar, wrap, prev, next) {
+	const overflow = bar.scrollWidth - bar.clientWidth > 1;
+	prev.classList.toggle("hidden", !overflow);
+	next.classList.toggle("hidden", !overflow);
+	wrap.classList.toggle("is-scrollable", overflow);
+	const max = Math.max(0, bar.scrollWidth - bar.clientWidth);
+	const canLeft = overflow && bar.scrollLeft > 1;
+	const canRight = overflow && max - bar.scrollLeft > 1;
+	prev.disabled = !canLeft;
+	next.disabled = !canRight;
+	wrap.classList.toggle("can-left", canLeft);
+	wrap.classList.toggle("can-right", canRight);
+	lastRailScrollLeft = bar.scrollLeft;
+}
+
+/** Bring the active tab into the visible strip, leaving room for the arrow overlay. */
+function revealActiveRailTab(bar) {
+	const tab = bar.querySelector(".rail-tab.active");
+	if (!tab || bar.scrollWidth - bar.clientWidth <= 1) return;
+	if (tab === bar.lastElementChild) {
+		bar.scrollLeft = bar.scrollWidth - bar.clientWidth;
+		return;
+	}
+	const tabRect = tab.getBoundingClientRect();
+	const barRect = bar.getBoundingClientRect();
+	const pad = 24;
+	if (tabRect.left < barRect.left + pad) bar.scrollLeft -= barRect.left + pad - tabRect.left;
+	else if (tabRect.right > barRect.right - pad) bar.scrollLeft += tabRect.right - (barRect.right - pad);
 }
 
 function captureSearchFocus() {
@@ -294,21 +482,29 @@ function restoreSearchFocus(state) {
 // ------------------------------------------------------------------ start panel
 
 function renderStart() {
+	const { cwd, name } = store.workspace;
 	const cards = [
-		{ icon: "folder-open", cls: "browse", title: "工作区文件", desc: "浏览目录、搜索并引用工作区文件", kbd: "Ctrl P", act: () => void openWorkspaceFiles() },
-		{ icon: "terminal", cls: "terminal", title: "新建终端", desc: "在持久终端中运行命令", kbd: "Ctrl `", act: () => openRailTab("terminal") },
+		{ icon: "folder-open", cls: "browse", title: "工作区文件", desc: "浏览、搜索和引用文件", kbd: "Ctrl+Shift+F", act: () => void openWorkspaceFiles() },
+		{ icon: "terminal", cls: "terminal", title: "新建终端", desc: "在持久终端中运行命令", kbd: "Ctrl+`", act: () => openRailTab("terminal") },
 		{ icon: "chart", cls: "info", title: "会话信息", desc: "统计、导出、压缩与重命名", kbd: "", act: () => openRailTab("info") },
 		{ icon: "grid", cls: "tools", title: "更多工具", desc: "技能指令、插件与设置", kbd: "", act: () => ctx.actions.openMoreTools() },
 	];
 
 	return el("div", { class: "rail-body rail-body-start" }, [
-		el("div", { class: "quick-mark", html: piMark(52) }),
+		cwd ? el("div", { class: "quick-workspace" }, [
+			el("strong", { text: name, title: name }),
+			el("span", { title: cwd }, cwd.split(/(?<=[\\/])/).flatMap((part) => [part, el("wbr")])),
+			el("button", {
+				class: "icon-btn", type: "button", title: "复制工作区路径", html: icon("copy", 15),
+				onclick: () => copyWithToast(cwd, "工作区路径已复制"),
+			}),
+		]) : null,
 		el(
 			"div",
 			{ class: "quick-list" },
 			cards.map((card) =>
 				el("button", { class: "quick-card", type: "button", onclick: card.act }, [
-					el("span", { class: `quick-tile ${card.cls}`, html: icon(card.icon, 16) }),
+					el("span", { class: `quick-tile ${card.cls}`, html: icon(card.icon, 19) }),
 					el("span", { class: "quick-text" }, [el("b", { text: card.title }), el("small", { text: card.desc })]),
 					card.kbd ? el("span", { class: "quick-kbd", text: card.kbd }) : null,
 				]),
@@ -625,7 +821,7 @@ function fileTypeInfo(name) {
 		case "md":
 		case "mdx":
 		case "markdown":
-			return { icon: "info", tone: "md" };
+			return { label: "MD", tone: "md" };
 		case "css":
 		case "scss":
 		case "sass":
@@ -664,10 +860,10 @@ function fileTypeInfo(name) {
 	}
 }
 
-function fileTypeIcon(name) {
+function fileTypeIcon(name, size = 15) {
 	const info = fileTypeInfo(name);
 	if (info.label) return el("span", { class: `file-ft file-ft-text ft-${info.tone}`, text: info.label, "aria-hidden": "true" });
-	return el("span", { class: `file-ft ft-${info.tone}`, html: icon(info.icon, 15), "aria-hidden": "true" });
+	return el("span", { class: `file-ft ft-${info.tone}`, html: icon(info.icon, size), "aria-hidden": "true" });
 }
 
 function quoteButton(entry) {
@@ -851,6 +1047,7 @@ function renderPreview(path) {
 
 	body.append(
 		el("div", { class: "path-bar" }, [
+			el("span", { class: "preview-path-icon" }, [fileTypeIcon(path, 17)]),
 			el("button", {
 				class: "path-text",
 				type: "button",
@@ -869,23 +1066,59 @@ function renderPreview(path) {
 	);
 
 	if (!state || state.status === "loading") {
-		body.append(el("div", { class: "rail-empty", text: "加载中…" }));
+		body.append(
+			el("div", { class: "rail-empty" }, [
+				el("span", { class: "preview-state-icon" }, [fileTypeIcon(path, 18)]),
+				el("span", { text: "正在读取文件…" }),
+			]),
+		);
 		return body;
 	}
 	if (state.status === "error") {
-		body.append(el("div", { class: "rail-empty preview-error", text: state.error }));
+		body.append(
+			el("div", { class: "rail-empty preview-error" }, [
+				el("span", { class: "preview-state-icon error", html: icon("alert", 18), "aria-hidden": "true" }),
+				el("span", { text: state.error }),
+			]),
+		);
 		return body;
 	}
 
-	body.append(
-		el("div", { class: "preview-toolbar" }, [
-			el("span", { class: "preview-meta", text: `${bytes(state.size)} · ${state.lines} 行` }),
-			el("span", { class: "spacer" }),
-			el("button", { class: "preview-btn", type: "button", text: "复制路径", onclick: () => copyWithToast(absolute, "路径已复制") }),
-			el("button", { class: "preview-btn primary", type: "button", text: "插入输入框", onclick: () => ctx.actions.insertText(`@${path} `) }),
+	const renderable = supportsDocRender(path);
+	const mode = docPreviewMode(path);
+	const actions = el("div", { class: "preview-actions" }, [
+		renderable
+			? el(
+					"button",
+					{
+						class: "preview-btn",
+						type: "button",
+						title: mode === "rendered" ? "查看源码" : "查看渲染效果",
+						onclick: () => {
+							toggleDocPreviewMode(path);
+							renderRail();
+						},
+					},
+					[
+						el("span", { class: "preview-btn-icon", html: icon(mode === "rendered" ? "code" : "eye", 12), "aria-hidden": "true" }),
+						el("span", { text: mode === "rendered" ? "源码" : "预览" }),
+					],
+				)
+			: null,
+		el("button", { class: "preview-btn", type: "button", onclick: () => copyWithToast(absolute, "路径已复制") }, [
+			el("span", { class: "preview-btn-icon", html: icon("copy", 12), "aria-hidden": "true" }),
+			el("span", { text: "复制路径" }),
 		]),
-		el("pre", { class: "file-preview file-preview-tab", text: state.text }),
-	);
+		el("button", { class: "preview-btn primary", type: "button", title: "将文件引用插入输入框", onclick: () => ctx.actions.insertText(`@${path} `) }, [
+			el("span", { class: "preview-btn-icon", html: icon("corner-down-left", 12), "aria-hidden": "true" }),
+			el("span", { text: "插入引用" }),
+		]),
+	]);
+	const toolbar = el("div", { class: "preview-toolbar" }, [
+		el("span", { class: "preview-meta", text: `${bytes(state.size)} · ${state.lines} 行` }),
+		actions,
+	]);
+	body.append(toolbar, renderDocPreview(path, state.text, renderable ? mode : "source"));
 	return body;
 }
 
@@ -941,9 +1174,9 @@ function actionRow(iconName, label, onClick) {
 	]);
 }
 
-// ------------------------------------------------------------------ workspace files entry (Ctrl+P)
+// ------------------------------------------------------------------ workspace files entry (Ctrl+Shift+F)
 
-/** Open the files tab and focus its search box (Ctrl+P / 工作区文件 entry). */
+/** Open the files tab and focus its search box (Ctrl+Shift+F / 工作区文件 entry). */
 export async function openWorkspaceFiles() {
 	openRailTab("files");
 	if (dirPromise) await dirPromise;

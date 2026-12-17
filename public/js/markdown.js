@@ -117,6 +117,12 @@ function isListLine(line) {
 	return /^\s*(?:[-*+]|\d+[.)])\s+/.test(line);
 }
 
+/** A line that opens a block of its own (heading, quote, rule, table, code) and cannot continue a list item. */
+function startsBlock(line) {
+	const trimmed = line.trim();
+	return /^(?:#{1,6}\s|>)/.test(trimmed) || /^(-{3,}|\*{3,}|_{3,})$/.test(trimmed) || isTableRow(trimmed) || trimmed.startsWith(CODE_TOKEN);
+}
+
 function renderList(lines, start) {
 	const baseIndent = lines[start].search(/\S/);
 	const ordered = /^\s*\d+[.)]\s+/.test(lines[start]);
@@ -148,8 +154,8 @@ function renderList(lines, start) {
 		}
 		items.push({ content, task, nested: "" });
 		index += 1;
-		// continuation lines
-		while (index < lines.length && lines[index].trim() && !/^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[index])) {
+		// Lazy continuation lines: stop at anything that opens a block of its own.
+		while (index < lines.length && lines[index].trim() && !isListLine(lines[index]) && !startsBlock(lines[index])) {
 			items[items.length - 1].content += ` ${lines[index].trim()}`;
 			index += 1;
 		}

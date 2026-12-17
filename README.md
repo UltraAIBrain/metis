@@ -30,7 +30,7 @@ npm start
 
 Open the link printed in the terminal. It contains the access token (for example `http://127.0.0.1:4321/?token=...`); the first visit stores it in an HttpOnly cookie and redirects to the clean URL. The server keeps working in your terminal; `Ctrl+C` shuts pi down cleanly.
 
-The workspace defaults to the directory you start the server from; set `PI_WEB_CWD` to work on another project without changing directories. By default the server resumes the most recent session for that workspace (`pi --continue`) and starts a fresh one when there is nothing to resume. Sessions, models, skills and credentials are the ones pi already knows about — run `pi` and `/login` first if you have never used pi on this machine.
+First launch uses the current directory or `PI_WEB_CWD` and opens a blank chat. Later launches use the saved workspaces and startup setting. Sessions, models, skills and credentials are the ones pi already knows about — run `pi` and `/login` first if you have never used pi on this machine.
 
 No pi binary, no credentials, or just want to look around? Run the scripted demo:
 
@@ -43,23 +43,25 @@ The demo agent emits the same RPC records as a live bridge, so every view stays 
 
 ## What is in the UI
 
-**Sessions (left)** — brand header, the primary `新会话` action, a compact nav (文件浏览 / 技能指令 / 插件 / 更多), and a top-level list of workspaces with their sessions nested underneath (relative timestamps, current session highlighted). Each workspace row has a two-tone folder icon — closed is muted, open is an amber lifted flap — and clicking it collapses or expands the workspace. Hovering a row reveals `+` to start a session in that workspace; right-click opens the workspace menu (新建会话 / 复制路径 / 添加工作区 / 移除工作区). **`新会话` (or `Ctrl+N`) always opens a workspace picker first**, listing every workspace with its full path, `当前` / `默认` hints and `添加工作区…` at the bottom. The `工作区` header carries search (inline session filter), session-type filter (Default / Tools / User / All), add workspace and refresh; the `添加工作区` row below the list opens the folder-path dialog, and added folders persist in `~/.pi/agent/pi-web-workspaces.json` (`PI_WEB_WORKSPACES_FILE` overrides it). Removing a workspace never deletes its folder or session files, and the active workspace cannot be removed until you switch away. The footer holds `更多` and the connection pill with settings.
+**Workspaces** Use + for a blank chat. It appears in history after the first message. Rename, set a default or remove a workspace from its menu. Removal preserves project and session files and selects another available folder or shows the picker. Startup choices are blank chat, resume last session and workspace picker. Settings live in `~/.pi/agent/pi-web-workspaces.json` or `pi-web-demo-workspaces.json` in demo mode. Override with `PI_WEB_WORKSPACES_FILE`.
 
-**Active workspace** — creating a session in another workspace, or opening one of its sessions, makes that workspace active. In live mode pi restarts in the new folder with the same model and thinking level; the sidebar marks the active workspace with a blue dot, and the file browser, workspace search and new terminal sessions follow the active workspace root.
+**History** Archive or move selected sessions to trash. Clear history covers all available configured workspaces including archives. Stop active tasks first. Undo lasts eight seconds. Trash remains restorable thereafter. Files stay in place with a `.jsonl.pi-trash-…` suffix. Restore never overwrites existing files. Re-add a removed folder to see its history. Archive, pin and unread flags live in this browser. Demo history lives in memory.
+
+**Active workspace** — creating a session in another workspace, or opening one of its sessions, makes that workspace active. In live mode pi restarts in the new folder with the same model and thinking level when a session is created there, and rebinds to the session's directory when an existing session is opened; the sidebar marks the active workspace with a blue dot, and the file browser, workspace search and new terminal sessions follow the active workspace root.
 
 **对话 (transcript)** — streamed assistant output with thinking blocks, Markdown (headings, lists, tables, code with copy buttons), and one collapsible card per tool call that streams arguments and output. Each turn footer carries duration, steps, token usage and timestamp; the meta row expands into model/steps/tokens details. Every message can be copied, quoted back into the composer, cross-linked into the trajectory, or opened as raw JSON. Snapshots keep your reading position when you are scrolled up; a floating ↓ button returns to the latest message.
 
-**轨迹 (trajectory)** — the append-only session entry log: lane ruler for input / model / tool / context, per-entry rows with type chips, search (the input keeps focus while the list filters), full-text expansion, live run metrics (duration, turns, assistant messages, tool calls), and a live row that grows while the model streams.
+**轨迹 (trajectory)** — the append-only session entry log: lane ruler for input / model / tool / context, per-entry rows with type chips, search (the input keeps focus while the list filters; a selected row the filter hides is deselected), a detail inspector for the selected row with 概述 / 参数 / 结果 / Schema / 计时 tabs, live run metrics (duration, turns, assistant messages, tool calls), and a live row that grows while the model streams.
 
 **Composer** — multi-line input with image attachments (paste or drag), `@` workspace file completion (a bare `@` lists the active workspace root; typing `/` path segments keeps suggestions alive), `/` slash commands and skills, a grouped model picker with thinking levels, and a run policy switch (完全权限 / 计划模式 / 只读模式). Enter while an IME composition is active never picks a suggestion or sends, so Chinese input behaves normally. The send button stays disabled until there is text or an attachment. While a run is active, Enter queues a follow-up and the send button becomes stop; in demo mode queued prompts still run in order. Switching sessions clears the unsent draft.
 
-**Right rail (tabbed tools)** — opens on the `开始` panel: a centered workspace mark and four launcher cards — 工作区文件 (Ctrl+P), 新建终端, 会话信息 and 更多工具. Opening a tool creates a tab in the rail — **文件浏览**, **终端**, **会话信息** — with an active underline, per-tab close button and a `+` button to add or switch tabs. Tabs keep their own state while you move between them:
+**Right rail (tabbed tools)** — opens on the `开始` panel: a centered workspace mark and four launcher cards — 工作区文件 (Ctrl+Shift+F), 新建终端, 会话信息 and 更多工具. Opening a tool creates a tab in the rail — **文件浏览**, **终端**, **会话信息** — with an active underline, per-tab close button and a `+` button to add or switch tabs. When the tabs overflow the strip, circular left/right scroll buttons appear at both ends (disabled at each edge) and newly opened or selected tabs scroll into view automatically. Tabs keep their own state while you move between them:
 
-- **文件浏览** — a folder tree combined with workspace search. Absolute path bar (click to copy), refresh (keeps expanded folders), up-one-level. Folders show a chevron and expand/collapse inline on click, loading children lazily with a connector line for nested levels; double-click opens a folder as the root. Files use colored type icons (JS/TS, JSON, HTML, Markdown, CSS, scripts, configs, images…). The `@` button on row hover or keyboard focus inserts an `@path` reference. File previews: clicking a file opens it in its own rail tab (tab title = file name, one tab per file, re-clicking focuses the existing tab) with relative path bar, size/line count, refresh, copy path / insert to composer, and scrollable content; binary and oversized files report a clear error in the tab. The search box searches the whole workspace from a cached index and handles keyboard navigation: ↑/↓ pick a result, Enter inserts `@path` into the composer, Esc (or the clear button) returns to the directory listing. `Ctrl+P` opens this tab and focuses the search box. Directory state, search results and file preview tabs belong to the active workspace and are reset automatically when you switch workspaces.
-- **终端** — a real-terminal-style pane backed by a persistent shell session per tab. The prompt (`cwd ❯`) sits inline in the scrollback and follows the shell's live working directory; `cd`/`pushd` persist between commands. Streamed output interprets ANSI colors, carriage-return overwrites (progress bars), backspaces and tabs. Keys: ↑/↓ (or `Ctrl+P`/`Ctrl+N`) walk history, Tab completes commands from `PATH` and workspace paths, `Ctrl+C` interrupts the running command (kills the shell process tree, then restarts a shell in the last known directory) or cancels the current line, `Ctrl+L` clears the screen, and `Ctrl+A/E/U/K/W/D` edit the line readline-style. Typing continues while a command runs and Enter queues the next command; the tab shows a running dot and the status shows the queue count. Toolbar buttons clear the screen and restart the session. A terminal that has not run a command yet follows a workspace switch automatically; one with history keeps its shell (use restart to move it).
+- **文件浏览** — a folder tree combined with workspace search. Absolute path bar (click to copy), refresh (keeps expanded folders), up-one-level. Folders show a chevron and expand/collapse inline on click, loading children lazily with a connector line for nested levels; double-click opens a folder as the root. Files use colored type icons (JS/TS, JSON, HTML, Markdown, CSS, scripts, configs, images…). The `@` button on row hover or keyboard focus inserts an `@path` reference. File previews: clicking a file opens it in its own rail tab (tab title = file name, with the same colored type icon as the tree, one tab per file, re-clicking focuses the existing tab) with a type-icon path bar, size/line count, refresh, icon-labeled copy path / insert to composer actions, and scrollable content. Common document formats render automatically: Markdown (headings, tables, code, links), JSON/JSONC (pretty-printed with syntax colors), CSV/TSV tables (capped at 300 rows × 40 columns), HTML in a script-disabled sandboxed frame, and SVG images; rendered formats have a 渲染/源码 toggle, while plain text and code open in a code panel with copy. Loading and error states show a status icon, and binary or oversized files report a clear error in the tab. The search box searches the whole workspace from a cached index and handles keyboard navigation: ↑/↓ pick a result, Enter inserts `@path` into the composer, Esc (or the clear button) returns to the directory listing. `Ctrl+Shift+F` opens this tab and focuses the search box. Directory state, search results and file preview tabs belong to the active workspace and are reset automatically when you switch workspaces.
+- **终端** — a real-terminal-style pane backed by a persistent shell session per tab. The prompt (`cwd ❯`) sits inline in the scrollback and follows the shell's live working directory; `cd`/`pushd` persist between commands. Streamed output interprets ANSI colors, carriage-return overwrites (progress bars), backspaces and tabs. Keys: ↑/↓ walk history, Tab completes commands from `PATH` and workspace paths, `Ctrl+C` interrupts the running command (kills the shell process tree, then restarts a shell in the last known directory) or cancels the current line, `Ctrl+L` clears the screen, and `Ctrl+A/E/U/K/W/D` edit the line readline-style. Typing continues while a command runs and Enter queues the next command; the tab shows a running dot and the status shows the queue count. Toolbar buttons clear the screen and restart the session. A terminal that has not run a command yet follows a workspace switch automatically; one with history keeps its shell (use restart to move it).
 - **会话信息** — token/cost/context tiles, message & tool counters, cache reads/writes, environment info, and quick actions (export HTML, compact context, rename, settings).
 
-**Extras** — light/dark themes, interface font size (90–130%, persisted locally), keyboard focus rings and reduced-motion support, `Ctrl+P` files search, `Ctrl+N` new session, `Ctrl+\`` terminal tab, `Ctrl+/` focus composer, session export to HTML (demo mode writes a real, downloadable HTML file too), context compaction, queue clearing, and prompt-template/skill discovery from `get_commands`. Deep links: `?rail=files|terminal|info` opens that tab, `?rail=none` starts collapsed.
+**Extras** — light/dark themes (the saved theme, font size and sidebar width are applied before first paint), interface font size (80–150%, persisted locally), keyboard focus rings and reduced-motion support, `Ctrl+Shift+F` files search, `Ctrl+\`` terminal tab, `Ctrl+/` focus composer, `Ctrl+Alt+G` rename session, `Ctrl+Alt+F` fork session, `Ctrl+Alt+U` toggle unread, `Ctrl+Alt+A` toggle archive, session export to HTML (demo mode writes a real, downloadable HTML file too), context compaction, queue clearing, and prompt-template/skill discovery from `get_commands`. Deep links: `?rail=files|terminal|info` opens that tab, `?rail=none` starts collapsed.
 
 Extension UI dialogs (`confirm`, `select`, `input`, `editor`) open as modals and their answers are sent back to pi. `notify` becomes a toast, `setTitle` updates the document title, and `set_editor_text` replaces the composer contents. `setStatus` and `setWidget` are accepted but not rendered.
 
@@ -86,7 +88,14 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | POST | `/api/policy` | `{policy: full\|plan\|readonly}` |
 | POST | `/api/session/new` | `{workspace?, name?}` — start a fresh session in that workspace (defaults to the active one) |
 | POST | `/api/workspaces` | `{path}` — add an existing folder as a top-level workspace |
-| POST | `/api/workspaces/remove` | `{path}` — remove an added workspace from the list (keeps folder and sessions) |
+| POST | `/api/workspaces/remove` | `{path}` — remove a workspace from the list (keeps folder and sessions) |
+| POST | `/api/workspaces/rename` | `{path, name}` — rename a workspace in the sidebar only (the folder is untouched) |
+| POST | `/api/workspaces/reveal` | `{path}` — open a workspace or session folder (or select a session file) in the OS file manager |
+| POST | `/api/session/fork` | branch the active session at its current leaf into a new session |
+| POST | `/api/preferences` | `{preferred}` / `{startup}` (blank / resume / choose) |
+| GET | `/api/history` | History or `?trash=1` for trash |
+| POST | `/api/session/delete` | `{path}` / `{paths}` move to trash |
+| POST | `/api/session/restore` | `{paths}` restore sessions |
 | POST | `/api/session/switch` | `{path}` — must live under the session dir |
 | POST | `/api/session/rename` | `{name}` |
 | GET | `/api/sessions?all=1` | session list |
@@ -97,6 +106,7 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | GET | `/api/files?path=` | list a workspace directory |
 | GET | `/api/files/search?q=` | path search over a cached workspace index; returns `{files, truncated}` |
 | GET | `/api/files/content?path=` | text preview (<= 600 KB) |
+| GET | `/api/fs/browse?path=` | folder-only listing for the add-workspace picker: `{path, parent, home, roots, entries, truncated}` (defaults to the home directory) |
 | POST | `/api/extension/respond` | `{id, value?}` / `{id, confirmed?}` / `{id, cancelled: true}` |
 | POST | `/api/terminal/session` | `{cwd?}` create a persistent terminal session → `{id, cwd, shell}` |
 | POST | `/api/terminal` | `{sessionId?, command, cwd?}` run a command in the session's persistent shell (NDJSON: start / out / exit) |
@@ -104,6 +114,7 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | POST | `/api/terminal/close` | `{sessionId}` close the session and kill its shell |
 | GET | `/api/terminal/complete?sessionId=&line=&cursor=` | Tab completion candidates `{start, end, items}` |
 | GET | `/api/log` | server diagnostics |
+| GET | `/api/health` | unauthenticated liveness probe: `{ok, mode, uptimeMs}` |
 
 ### Run policy
 
@@ -124,7 +135,7 @@ The server requires an access token by default. Set `PI_WEB_TOKEN` for a stable 
 The server is single-user. Token authentication plus the following checks stop a malicious web page from driving it through the browser:
 
 - Requests whose `Host` header is not loopback (`127.0.0.1`, `localhost`, `::1`, or the configured `HOST`) are rejected with `403` (DNS rebinding). On a public/VPS bind, set `PI_WEB_ALLOWED_HOSTS` to your hostname(s) to enforce the same check there.
-- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a strict Content-Security-Policy; the boot-error helper is a separate script so no inline JavaScript is needed.
+- Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a strict Content-Security-Policy; the boot-error and theme-init helpers are separate scripts so no inline JavaScript is needed.
 - Browser requests with a cross-site `Origin` (or `Sec-Fetch-Site: cross-site`) are rejected with `403`; `Origin: null` is rejected as well.
 - Request bodies must be sent as `application/json`; any other content type gets `415`. Non-browser clients without an `Origin` header (curl, scripts) still work as long as they send `Content-Type: application/json`.
 - Browser clients without an auth cookie get `401` plus a token entry page; API clients get `401` JSON.
@@ -192,7 +203,7 @@ location / {
 | `HOST` | `127.0.0.1` | bind address; non-loopback requires authentication |
 | `PI_WEB_CWD` | launch directory | workspace pi operates in |
 | `PI_WEB_PI` | auto-detected | path to a pi binary or `cli.js` |
-| `PI_WEB_RESUME` | `1` | `0` disables `--continue` on startup |
+| `PI_WEB_RESUME` | unset | Outside picker mode, 1 forces resume and 0 forces blank |
 | `PI_WEB_DEMO` | `0` | `1` forces the scripted demo agent |
 | `PI_WEB_SESSION_DIR` | `~/.pi/agent/sessions` | session storage root |
 | `PI_WEB_WORKSPACES_FILE` | `~/.pi/agent/pi-web-workspaces.json` | JSON file storing the added workspace folders |
@@ -222,20 +233,20 @@ pi resolution order: `PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `pi` o
 ├── public/
 │   ├── index.html
 │   ├── styles.css     design tokens, layout, light/dark themes
-│   └── js/            app, actions, api, chat, trace, rail, terminal, sidebar, overlays, extensions, markdown, icons, store, util
+│   └── js/            app, actions, api, chat, trace, rail, terminal, sidebar, overlays, extensions, markdown, doc-preview, icons, store, util, context, boot-error, theme-init
 ├── package.json
 └── tsconfig.json
 ```
 
-Frontend modules are native ES modules — no bundler, no npm dependencies. The server reads TypeScript directly through Node's type stripping, so `node --check` (or `npm run check` with TypeScript installed) is the whole build.
+The frontend uses native ES modules. Node runs the server directly with type stripping. Running the app requires no build or npm install. For type checking, run `npm ci` once to install the development dependencies, then `npm run check`.
 
 ## Limitations
 
-- One pi process per server instance; switching sessions uses `switch_session` rather than a pool. In live mode, starting a session in another workspace (or switching to a session owned by one) restarts pi in that folder, restoring the previous model and thinking level; the previous in-memory session is closed first.
+- One pi process per server instance; switching sessions uses `switch_session` rather than a pool. In live mode, starting a session in another workspace restarts pi in that folder, restoring the previous model and thinking level (the previous in-memory session is closed first); switching to a session owned by another workspace stays in the same pi process, which rebinds to that session's directory.
 - The transcript is fully re-rendered on snapshots and patched only for the live message; very long sessions (>1k entries) can still feel heavy. The trajectory view renders the newest 200 matching rows and loads earlier rows on demand, and its lane ruler merges rows into at most about 200 segments.
 - In-progress thinking/tool output is client-side; the server treats `get_entries` as the source of truth.
 - Extension dialogs (`confirm` / `select` / `input` / `editor`) are answered in the browser; `setStatus` / `setWidget` are ignored, and RPC-mode limitations of pi itself still apply (`custom()` etc.).
 - File search keeps a cached workspace index (200,000 entries by default, 10 s TTL); entries beyond the cap are not searchable and the UI shows a truncation warning. Raise `PI_WEB_FILE_INDEX_MAX` or tune `PI_WEB_FILE_INDEX_TTL_MS` for larger workspaces.
 - The terminal is pipe-based, not a PTY: full-screen TUIs (`vim`, `htop`) and programs that require a console will not work, and interactive line prompts may consume the sentinel line. `Ctrl+C` kills the shell process tree (on Windows via `taskkill /T /F`) and the next command starts a fresh shell in the last known working directory, so environment changes do not survive an interrupt. Normal commands share persistent shell state; closing the tab, restarting the session, or exceeding the limits (16 sessions, 30 minutes idle) kills the shell. Tab completion lists at most 500 candidates and a command's output keeps the newest 4,000 lines.
-- If pi exits, the server falls back to demo mode and does not auto-reconnect; restart the server to connect again.
+- Normal startup requires a working pi RPC connection. If pi exits unexpectedly, restart the server. Demo mode requires an explicit `--demo` or `PI_WEB_DEMO=1`.
 - The server executes shell commands with your user privileges. Token auth protects remote access, but it is not a sandbox; use a container or VM for real isolation.

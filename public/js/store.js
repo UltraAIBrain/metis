@@ -1,5 +1,9 @@
 // Central client state. Rendering modules read from here; mutations go through apply* helpers.
 
+const FONT_SCALE_KEY = "pi-web-font-scale-v4";
+export const FONT_SCALES = [0.8, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5];
+const DEFAULT_FONT_SCALE = 1;
+
 export const store = {
 	ready: false,
 	mode: "demo",
@@ -28,29 +32,74 @@ export const store = {
 		railTabs: [],
 		railActive: null,
 		railCollapsed: false,
+		railOverride: false,
 		theme: localStorage.getItem("pi-web-theme") || "light",
-		fontScale: normalizeFontScale(localStorage.getItem("pi-web-font-scale")),
+		fontScale: normalizeFontScale(localStorage.getItem(FONT_SCALE_KEY) ?? document.documentElement.style.getPropertyValue("--ui-scale")),
 		sidebarScope: localStorage.getItem("pi-web-scope") || "workspace",
 		sessionTree: {
 			query: "",
 			filter: "default",
+			showArchived: false,
 			collapsed: new Set(),
 		},
-		traceQuery: "",
-		traceLane: "all",
-		scrollToEntry: null,
 	},
 };
 
 function normalizeFontScale(value) {
 	const scale = Number(value);
-	return Number.isFinite(scale) && scale >= 0.85 && scale <= 1.45 ? scale : 1;
+	return FONT_SCALES.includes(scale) ? scale : DEFAULT_FONT_SCALE;
 }
+
+const FLAG_KEYS = {
+	pinned: "pi-web-pinned-sessions",
+	unread: "pi-web-unread-sessions",
+	archived: "pi-web-archived-sessions",
+};
+
+function readFlagList(key) {
+	try {
+		const value = JSON.parse(localStorage.getItem(key) ?? "[]");
+		return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+	} catch {
+		return [];
+	}
+}
+
+/** Per-session UI flags persisted in localStorage (pinned / unread / archived). */
+export const sessionFlags = {
+	pinned: new Set(readFlagList(FLAG_KEYS.pinned)),
+	unread: new Set(readFlagList(FLAG_KEYS.unread)),
+	archived: new Set(readFlagList(FLAG_KEYS.archived)),
+	has(kind, id) {
+		return Boolean(id) && Boolean(this[kind]?.has(id));
+	},
+	set(kind, id, on) {
+		const bucket = this[kind];
+		if (!id || !bucket || !FLAG_KEYS[kind]) return;
+		if (on) bucket.add(id);
+		else bucket.delete(id);
+		try {
+			localStorage.setItem(FLAG_KEYS[kind], JSON.stringify([...bucket]));
+		} catch {
+			// storage unavailable; keep in-memory state only
+		}
+	},
+	toggle(kind, id) {
+		const next = !this.has(kind, id);
+		this.set(kind, id, next);
+		return next;
+	},
+};
 
 export function applySnapshot(payload) {
 	if (!payload) return false;
 	if (Number.isFinite(payload.epoch) && payload.epoch < store.epoch) return false;
-	if (Number.isFinite(payload.epoch)) store.epoch = payload.epoch;
+	if (Number.isFinite(payload.epoch) && payload.epoch !== store.epoch) {
+		store.epoch = payload.epoch;
+		store.queue = { steering: [], followUp: [] };
+	}
+	store.startup = payload.startup ?? "blank";
+	store.lastWorkspace = payload.lastWorkspace ?? "";
 	store.mode = payload.mode ?? store.mode;
 	store.binary = payload.binary ?? store.binary;
 	store.workspace = payload.workspace ?? store.workspace;
@@ -190,8 +239,8 @@ export function setTheme(theme) {
 
 export function setFontScale(scale) {
 	store.ui.fontScale = normalizeFontScale(scale);
-	localStorage.setItem("pi-web-font-scale", String(store.ui.fontScale));
-	document.documentElement.style.setProperty("--font-scale", String(store.ui.fontScale));
+	localStorage.setItem(FONT_SCALE_KEY, String(store.ui.fontScale));
+	document.documentElement.style.setProperty("--ui-scale", String(store.ui.fontScale));
 }
 
 export function setPolicy(policy) {

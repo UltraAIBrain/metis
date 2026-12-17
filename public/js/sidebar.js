@@ -1,8 +1,9 @@
 // Left sidebar: brand, quick actions, nav, workspaces + sessions, footer.
+import { api } from "./api.js";
 import { ctx } from "./context.js";
 import { folderGlyph, icon, piMark } from "./icons.js";
 import { openMenu, openModal, toast } from "./overlays.js";
-import { sessionTitle, store } from "./store.js";
+import { sessionFlags, sessionTitle, store } from "./store.js";
 import { $, el, formatStamp, formatTokens, pathKey, relativeTime } from "./util.js";
 
 let searchOpen = false;
@@ -38,22 +39,9 @@ function sessionMatches(session) {
 
 function visibleSessions() {
 	const query = store.ui.sessionTree.query.trim().toLowerCase();
-	const fallback =
-		store.sessions.length === 0 && store.state.sessionId
-			? [
-					{
-						id: store.state.sessionId,
-						path: store.state.sessionFile ?? "",
-						cwd: store.workspace.cwd,
-						title: sessionTitle(),
-						updatedAt: Date.now(),
-						turns: 0,
-						tokens: 0,
-					},
-				]
-			: [];
-	const sessions = store.sessions.length ? store.sessions : fallback;
+	const sessions = store.sessions;
 	return sessions.filter((session) => {
+		if (!store.ui.sessionTree.showArchived && sessionFlags.has("archived", session.id)) return false;
 		if (!sessionMatches(session)) return false;
 		return !query || searchableText(session).includes(query);
 	});
@@ -89,13 +77,26 @@ function renderWorkspaceList() {
 		const key = pathKey(ws.cwd);
 		const members = visible
 			.filter((session) => pathKey(session.cwd) === key)
-			.sort((a, b) => b.updatedAt - a.updatedAt);
+			.sort((a, b) => {
+				const pinDelta = Number(sessionFlags.has("pinned", b.id)) - Number(sessionFlags.has("pinned", a.id));
+				return pinDelta || b.updatedAt - a.updatedAt;
+			});
 		if (query && members.length === 0) continue;
 		const open = isWorkspaceOpen(ws) && Boolean(ws.exists);
-		const total = store.sessions.filter((session) => pathKey(session.cwd) === key && sessionMatches(session)).length;
 		const active = pathKey(store.workspace.cwd) === key;
 
 		const group = el("div", { class: `ws-group${open ? " open" : " closed"}${active ? " active" : ""}` });
+		const moreButton = el("button", {
+			class: "ws-more",
+			type: "button",
+			title: "工作区操作",
+			"aria-label": `工作区「${ws.name}」操作`,
+			html: icon("dots", 16),
+			onclick: (event) => {
+				event.stopPropagation();
+				openWorkspaceMenu(event.currentTarget, ws);
+			},
+		});
 		group.append(
 			el(
 				"div",
@@ -103,7 +104,7 @@ function renderWorkspaceList() {
 					class: "ws-row",
 					oncontextmenu: (event) => {
 						event.preventDefault();
-						openWorkspaceMenu(event.currentTarget, ws);
+						openWorkspaceMenu(event.currentTarget, ws, { x: event.clientX, y: event.clientY });
 					},
 				},
 				[
@@ -125,18 +126,18 @@ function renderWorkspaceList() {
 						[
 							el("span", { class: "ws-folder", html: folderGlyph(open, 19) }),
 							el("span", { class: "ws-name", text: ws.name }),
-							active ? el("span", { class: "ws-current", title: "当前活动工作区" }) : null,
+							ws.isDefault ? el("small", { class: "ws-default", text: "默认" }) : null,
 						],
 					),
 					el("span", { class: "ws-meta" }, [
-						el("span", { class: "ws-count", text: String(total), title: `${total} 个会话` }),
+						moreButton,
 						el("button", {
 							class: "ws-add",
 							type: "button",
 							title: ws.exists ? `在「${ws.name}」新建会话` : "工作区目录不存在",
 							"aria-label": `在「${ws.name}」新建会话`,
 							disabled: !ws.exists,
-							html: icon("plus", 14),
+							html: icon("plus-circle", 17),
 							onclick: (event) => {
 								event.stopPropagation();
 								if (!ws.exists) return;
@@ -175,6 +176,7 @@ function renderWorkspaceList() {
 		groups.push(group);
 	}
 
+	if (!groups.length && !query) groups.push(el("button", { type: "button", class: "ws-new-link", text: "添加工作区", onclick: openAddWorkspaceDialog }));
 	if (!groups.length && query) {
 		groups.push(el("div", { class: "tree-status", text: "没有匹配的会话" }));
 	}
@@ -189,20 +191,26 @@ function openFilterMenu(anchor) {
 		["user", "仅用户消息", "message", "只看普通消息"],
 		["all", "全部", "layers", "显示全部记录"],
 	];
-	openMenu(
-		anchor,
-		options.map(([value, label, iconName, hint]) => ({
-			label,
-			icon: iconName,
-			hint: value === current ? "已启用" : hint,
-			checked: current === value,
-			onClick: () => {
-				store.ui.sessionTree.filter = value;
-				renderSidebar();
-			},
-		})),
-		{ align: "right", width: 230 },
-	);
+	const items = options.map(([value, label, iconName, hint]) => ({
+		label,
+		icon: iconName,
+		hint: value === current ? "已启用" : hint,
+		checked: current === value,
+		onClick: () => {
+			store.ui.sessionTree.filter = value;
+			renderSidebar();
+		},
+	}));
+	items.push("separator", {
+		label: "显示已归档会话",
+		icon: "archive",
+		checked: Boolean(store.ui.sessionTree.showArchived),
+		onClick: () => {
+			store.ui.sessionTree.showArchived = !store.ui.sessionTree.showArchived;
+			renderSidebar();
+		},
+	});
+	openMenu(anchor, items, { align: "right", width: 240 });
 }
 
 function toggleSearch(force) {
@@ -234,28 +242,21 @@ export function renderSidebar() {
 				title: "选择工作区并新建会话",
 				onclick: (event) => ctx.actions.newSession(event.currentTarget),
 			},
-			[el("span", { html: icon("plus", 15) }), el("span", { text: "新会话" }), el("span", { class: "kbd", text: "Ctrl N" })],
+			[el("span", { html: icon("plus", 15) }), el("span", { text: "新会话" })],
 		),
 		el("nav", { class: "nav", "aria-label": "快捷功能" }, [
 			navItem("folder-open", "文件浏览", () => void ctx.actions.openWorkspaceFiles()),
 			navItem("book", "技能指令", () => ctx.actions.openCommands()),
 			navItem("puzzle", "插件", () => ctx.actions.openPlugins()),
-			navItem("dots", "更多", (event) => ctx.actions.openMoreMenu(event.currentTarget)),
 		]),
 		el("div", { class: "side-section" }, [
 			el("span", { class: "label", text: "工作区" }),
 			sideAction("search", "搜索会话", () => toggleSearch(), showSearch),
-			sideAction("filter", `筛选会话（${filter}）`, (event) => openFilterMenu(event.currentTarget), filter !== "default"),
-			sideAction("plus", "添加工作区", () => openAddWorkspaceDialog()),
-			sideAction("refresh", "刷新会话列表", () => ctx.actions.refreshSessions()),
+			sideAction("sliders", `筛选会话（${filter}）`, (event) => openFilterMenu(event.currentTarget), filter !== "default"),
+			sideAction("folder-plus", "添加工作区", () => openAddWorkspaceDialog()),
 		]),
 		showSearch ? renderSearch(query) : null,
 		el("div", { class: "session-list tree-container", id: "sidebarTree" }, renderWorkspaceList()),
-		el(
-			"button",
-			{ class: "ws-add-row", type: "button", title: "添加本机文件夹作为工作区", onclick: () => openAddWorkspaceDialog() },
-			[el("span", { class: "ws-add-row-icon", html: icon("plus", 13) }), el("span", { text: "添加工作区" })],
-		),
 		el("div", { class: "side-foot" }, [
 			el(
 				"button",
@@ -330,7 +331,10 @@ function renderSearch(query) {
 				if (container) container.replaceChildren(...renderWorkspaceList());
 			},
 			onkeydown: (event) => {
-				if (event.key === "Escape") toggleSearch(false);
+				if (event.key === "Escape" && !event.isComposing) {
+					event.preventDefault();
+					toggleSearch(false);
+				}
 			},
 		}),
 		el("button", {
@@ -344,57 +348,137 @@ function renderSearch(query) {
 	]);
 }
 
+function sessionAction(iconName, title, onClick, active = false) {
+	return el("button", {
+		class: `session-act${active ? " active" : ""}`,
+		type: "button",
+		title,
+		"aria-label": title,
+		html: icon(iconName, 15),
+		// Keep Enter / Space on these buttons from also triggering the row's own handler.
+		onkeydown: (event) => event.stopPropagation(),
+		onclick: onClick,
+	});
+}
+
 function renderSession(session) {
 	const active = session.id === store.state.sessionId;
-	const disabled = store.mode === "demo" && !active;
-	return el(
-		"button",
+
+	const pinned = sessionFlags.has("pinned", session.id);
+	const unread = sessionFlags.has("unread", session.id);
+	const archived = sessionFlags.has("archived", session.id);
+
+	let row;
+	const openSession = () => {
+		if (active) {
+			if (unread) {
+				sessionFlags.set("unread", session.id, false);
+				renderSidebar();
+			}
+			ctx.actions.focusComposer();
+			return;
+		}
+		void ctx.actions.switchSession(session.path);
+	};
+
+	row = el(
+		"div",
 		{
-			class: `session-item${active ? " active" : ""}`,
-			type: "button",
+			class: `session-item${active ? " active" : ""}${archived ? " archived" : ""}${pinned ? " pinned" : ""}`,
+			role: "button",
+			tabindex: "0",
 			title: `${session.title}\n${session.cwd || ""}\n${formatStamp(session.updatedAt)} · ${formatTokens(session.tokens)}`,
-			style: disabled ? { opacity: "0.6" } : {},
-			onclick: () => {
-				if (disabled) {
-					toast("演示模式只有当前会话可切换；连接真实 pi 后可打开历史会话。", "info");
-					return;
+
+			onclick: openSession,
+			onkeydown: (event) => {
+				if (event.target !== event.currentTarget) return;
+				if (event.key === "Enter" || event.key === " ") {
+					event.preventDefault();
+					openSession();
 				}
-				if (!active) void ctx.actions.switchSession(session.path);
 			},
 			oncontextmenu: (event) => {
 				event.preventDefault();
-				if (active) ctx.actions.openSessionMenu(event.currentTarget);
+				openSessionMenu(row, session, { x: event.clientX, y: event.clientY });
 			},
 		},
-		[el("span", { class: "tree-name", text: session.title || "新会话" }), el("span", { class: "tree-time", text: relativeTime(session.updatedAt) })],
+		[
+			unread ? el("span", { class: "session-unread-dot", title: "未读" }) : null,
+			pinned ? el("span", { class: "session-pin-mark", title: "已置顶", html: icon("pin", 12) }) : null,
+			el("span", { class: "tree-name", text: session.title || "新会话" }),
+			archived ? el("span", { class: "session-flag", text: "已归档" }) : null,
+			el("span", { class: "tree-time", text: relativeTime(session.updatedAt) }),
+			el("span", { class: "session-actions" }, [
+				sessionAction("dots", "会话菜单", (event) => {
+					event.stopPropagation();
+					openSessionMenu(event.currentTarget, session);
+				}),
+				sessionAction("archive", archived ? "取消归档" : "归档会话", (event) => {
+					event.stopPropagation();
+					ctx.actions.toggleArchiveSession(session);
+				}),
+				sessionAction(
+					"pin",
+					pinned ? "取消置顶" : "置顶会话",
+					(event) => {
+						event.stopPropagation();
+						ctx.actions.togglePinSession(session);
+					},
+					pinned,
+				),
+			]),
+		],
 	);
+	return row;
 }
 
-export function openWorkspaceMenu(anchor, ws) {
+function activeSession() {
+	const found = store.sessions.find((item) => item.id === store.state.sessionId);
+	if (found) return found;
+	return {
+		id: String(store.state.sessionId ?? ""),
+		path: String(store.state.sessionFile ?? ""),
+		cwd: store.workspace.cwd,
+		title: sessionTitle(),
+		updatedAt: Date.now(),
+	};
+}
+
+export function openWorkspaceMenu(anchor, ws, point) {
 	const active = pathKey(ws.cwd) === pathKey(store.workspace.cwd);
-	const items = [
-		{
-			label: "新建会话",
-			icon: "plus",
-			description: `在「${ws.name}」中开启新会话`,
-			disabled: !ws.exists,
-			onClick: () => void ctx.actions.newSessionInWorkspace(ws.cwd),
-		},
-		{ label: "复制路径", icon: "copy", onClick: () => ctx.actions.copy(ws.cwd) },
-		"separator",
-		{ label: "添加工作区…", icon: "folder", onClick: () => openAddWorkspaceDialog() },
-	];
-	if (!ws.isDefault) {
-		items.push("separator", {
-			label: "移除工作区",
-			icon: "trash",
-			danger: true,
-			disabled: active,
-			description: active ? "当前活动工作区不能移除，请先切换到其他工作区" : "不会删除文件夹和会话文件",
-			onClick: () => void ctx.actions.removeWorkspace(ws),
-		});
-	}
-	openMenu(anchor, items, { align: "right", width: 280 });
+	const removeBlocked = active && store.running;
+	openMenu(
+		anchor,
+		[
+			{
+				label: ws.isDefault ? "默认工作区" : "设为默认工作区",
+				icon: "home",
+				disabled: ws.isDefault || !ws.exists,
+				onClick: () => ctx.actions.preferences({ preferred: ws.cwd }),
+			},
+			{
+				label: "重命名",
+				icon: "pencil",
+				onClick: () => void ctx.actions.renameWorkspace(ws),
+			},
+			{
+				label: "在文件夹显示",
+				icon: "folder-open",
+				disabled: !ws.exists,
+				onClick: () => void ctx.actions.revealPath(ws.cwd),
+			},
+			"separator",
+			{
+				label: "移除工作区",
+				icon: "trash",
+				danger: true,
+				disabled: removeBlocked,
+				title: removeBlocked ? "请先停止任务" : "保留文件夹与会话文件",
+				onClick: () => void ctx.actions.removeWorkspace(ws),
+			},
+		],
+		{ width: 216, ...(point ? { point } : {}) },
+	);
 }
 
 /** Dialog for adding an existing folder on disk as a top-level workspace. */
@@ -410,6 +494,162 @@ export function openAddWorkspaceDialog() {
 	let busy = false;
 	let modal;
 	const submitButton = el("button", { class: "btn primary", type: "button", text: "添加", onclick: () => void submit() });
+
+	// ---- folder browser state ----
+	let browseOpen = false;
+	let browseSeq = 0;
+	let browsePath = "";
+	let browseHome = "";
+	let browseParent = null;
+	let entries = [];
+	let roots = [];
+
+	const pathLabel = el("div", { class: "ws-browser-path" });
+	const upButton = el("button", {
+		class: "ws-browser-icon",
+		type: "button",
+		title: "上一级",
+		"aria-label": "上一级",
+		html: icon("arrow-up", 15),
+		onclick: () => {
+			if (browseParent) void loadFolder(browseParent);
+		},
+	});
+	const homeButton = el("button", {
+		class: "ws-browser-icon",
+		type: "button",
+		title: "主目录",
+		"aria-label": "主目录",
+		html: icon("home", 15),
+		onclick: () => {
+			if (browseHome) void loadFolder(browseHome);
+		},
+	});
+	const rootsBar = el("div", { class: "ws-browser-roots" });
+	const list = el("div", { class: "ws-browser-list", tabindex: "0", "aria-label": "子文件夹" });
+	const status = el("div", { class: "ws-browser-status" });
+	const browser = el("section", { class: "ws-browser hidden", "aria-label": "文件夹浏览" }, [
+		el("div", { class: "ws-browser-bar" }, [upButton, pathLabel, homeButton]),
+		rootsBar,
+		list,
+		status,
+	]);
+	const browseButton = el("button", {
+		class: "btn ws-browse-btn",
+		type: "button",
+		"aria-expanded": "false",
+		html: `${icon("folder-open", 15)}<span>浏览…</span>`,
+		onclick: () => void toggleBrowser(),
+	});
+
+	const renderRoots = () => {
+		rootsBar.replaceChildren();
+		const chips = [];
+		if (browseHome) chips.push({ path: browseHome, label: "主目录" });
+		for (const root of roots) {
+			if (chips.some((chip) => pathKey(chip.path) === pathKey(root.path))) continue;
+			chips.push(root);
+		}
+		for (const chip of chips) {
+			const active = browsePath && pathKey(chip.path) === pathKey(browsePath);
+			rootsBar.append(
+				el("button", {
+					class: `ws-root-chip${active ? " active" : ""}`,
+					type: "button",
+					text: chip.label,
+					title: chip.path,
+					onclick: () => void loadFolder(chip.path),
+				}),
+			);
+		}
+		rootsBar.classList.toggle("hidden", chips.length === 0);
+	};
+
+	const renderEntries = (truncated) => {
+		list.replaceChildren();
+		status.classList.remove("error", "hidden");
+		if (!entries.length) {
+			status.textContent = "此文件夹下没有子文件夹，点击「添加」即可选择当前文件夹。";
+			return;
+		}
+		for (const entry of entries) {
+			list.append(
+				el(
+					"button",
+					{
+						class: "ws-browser-row",
+						type: "button",
+						title: entry.path,
+						onclick: () => void loadFolder(entry.path),
+					},
+					[el("span", { class: "ws-browser-row-icon", html: icon("folder", 16) }), el("span", { class: "ws-browser-row-name", text: entry.name })],
+				),
+			);
+		}
+		status.textContent = truncated ? "子文件夹过多，仅显示前 2000 个，可在上方直接输入路径。" : "";
+		if (!status.textContent) status.classList.add("hidden");
+	};
+
+	const loadFolder = async (target) => {
+		const seq = ++browseSeq;
+		error.textContent = "";
+		status.textContent = "加载中…";
+		status.classList.remove("error", "hidden");
+		try {
+			const data = await api.browseFolders(target ?? "");
+			if (seq !== browseSeq) return;
+			browsePath = String(data.path ?? "");
+			browseHome = String(data.home ?? "");
+			browseParent = typeof data.parent === "string" ? data.parent : null;
+			entries = Array.isArray(data.entries) ? data.entries : [];
+			roots = Array.isArray(data.roots) ? data.roots : [];
+			input.value = browsePath;
+			pathLabel.textContent = browsePath;
+			pathLabel.title = browsePath;
+			upButton.disabled = !browseParent;
+			renderRoots();
+			renderEntries(Boolean(data.truncated));
+		} catch (cause) {
+			if (seq !== browseSeq) return;
+			status.textContent = cause?.message ?? String(cause);
+			status.classList.add("error");
+		}
+	};
+
+	const toggleBrowser = async () => {
+		browseOpen = !browseOpen;
+		browser.classList.toggle("hidden", !browseOpen);
+		browseButton.setAttribute("aria-expanded", String(browseOpen));
+		if (!browseOpen) return;
+		await loadFolder(input.value.trim() || browsePath);
+		if (browseOpen) list.focus();
+	};
+
+	list.addEventListener("keydown", (event) => {
+		const rows = [...list.querySelectorAll(".ws-browser-row")];
+		if (!rows.length) return;
+		const active = rows.indexOf(document.activeElement);
+		if (event.key === "ArrowDown") {
+			event.preventDefault();
+			rows[active < 0 ? 0 : Math.min(rows.length - 1, active + 1)].focus();
+		} else if (event.key === "ArrowUp") {
+			event.preventDefault();
+			if (active > 0) rows[active - 1].focus();
+			else list.focus();
+		} else if (event.key === "Home") {
+			event.preventDefault();
+			rows[0].focus();
+		} else if (event.key === "End") {
+			event.preventDefault();
+			rows[rows.length - 1].focus();
+		}
+	});
+	browser.addEventListener("keydown", (event) => {
+		if (event.key === "Backspace" && !event.target.closest?.("input, textarea")) {
+			event.preventDefault();
+			if (browseParent) void loadFolder(browseParent);
+		}
+	});
 
 	const submit = async () => {
 		if (busy) return;
@@ -440,8 +680,9 @@ export function openAddWorkspaceDialog() {
 		subtitle: "把本机已有的文件夹加入左侧工作区列表，然后即可在其中新建会话。",
 		width: 520,
 		content: el("div", { class: "ws-add-form" }, [
-			el("label", { class: "field" }, [el("span", { text: "文件夹路径" }), input]),
-			el("p", { class: "ws-add-hint", text: "支持绝对路径或 ~ 开头的路径。添加后，文件浏览与新建终端会跟随当前活动工作区。" }),
+			el("div", { class: "field" }, [el("span", { text: "文件夹路径" }), el("div", { class: "ws-path-row" }, [input, browseButton])]),
+			browser,
+			el("p", { class: "ws-add-hint", text: "支持绝对路径或 ~ 开头的路径；点击「浏览…」可逐级选择文件夹。添加后，文件浏览与新建终端会跟随当前活动工作区。" }),
 			error,
 		]),
 		footer: [
@@ -461,17 +702,38 @@ export function openAddWorkspaceDialog() {
 	});
 }
 
-export function openSessionMenu(anchor) {
+export function openSessionMenu(anchor, session, point) {
+	const target = session ?? activeSession();
+	const pinned = sessionFlags.has("pinned", target.id);
+	const active = target.id === store.state.sessionId;
+	const canSwitch = store.mode !== "demo" || active;
+	const deleteBlocked = !target.path || (active && store.running);
 	openMenu(
 		anchor,
 		[
-			{ label: "重命名会话", icon: "pencil", onClick: () => ctx.actions.renameSession() },
-			{ label: "导出为 HTML", icon: "download", onClick: () => ctx.actions.exportHtml() },
-			{ label: "压缩上下文", icon: "layers", onClick: () => ctx.actions.compact() },
+			{
+				label: pinned ? "取消置顶" : "置顶会话",
+				icon: "pin",
+				onClick: () => ctx.actions.togglePinSession(target),
+			},
+			{
+				label: "重命名",
+				icon: "pencil",
+				hint: "Ctrl+Alt+G",
+				disabled: !canSwitch,
+				onClick: () => void ctx.actions.renameSession(target),
+			},
 			"separator",
-			{ label: "会话详情", icon: "info", onClick: () => ctx.actions.openConnectionInfo() },
+			{
+				label: "删除会话",
+				icon: "trash",
+				danger: true,
+				disabled: deleteBlocked,
+				title: active && store.running ? "请先停止任务" : "移入回收站，可恢复",
+				onClick: () => void ctx.actions.deleteSession(target),
+			},
 		],
-		{ align: "right" },
+		{ width: 236, ...(point ? { point } : {}) },
 	);
 }
 

@@ -1,5 +1,6 @@
 // Scripted stand-in used when pi cannot be started (no binary / no credentials).
 // It emits the same RPC records as a live bridge so the whole UI stays explorable.
+import type { SessionSummary } from "./sessions.ts";
 import { randomUUID } from "node:crypto";
 
 export type Record0 = { type: string } & Record<string, unknown>;
@@ -87,11 +88,12 @@ export class DemoAgent {
 	private running = false;
 	private model = MODELS[0];
 	private thinkingLevel = "high";
-	private sessionId = randomUUID();
+	private sessionId: string = randomUUID();
+	private history = new Map<string, { summary: SessionSummary; entries: DemoEntry[]; trashed: boolean }>();
 	private sessionName = "架构梳理与下一步";
 	private entries: DemoEntry[] = [];
 	/** Follow-up prompts queued while the scripted run is active; drained when it settles. */
-	private followUps: string[] = [];
+	private followUps: Array<{ text: string; images?: unknown[] }> = [];
 	private turns = 1;
 	private toolCalls = 0;
 	private totalTokens = 0;
@@ -103,6 +105,16 @@ export class DemoAgent {
 		this.cwd = options.cwd;
 		this.emit = options.onEvent;
 		this.seed();
+		for (const [i, title] of ["把 SSE 转发改成增量快照", "D1 里额度表的索引怎么加"].entries()) {
+			const id = "demo-" + (i + 2);
+			const path = "(" + id + ")";
+			const entry = this.userEntry(title);
+			entry.parentId = null;
+			this.history.set(path, {
+				summary: { id, path, title, cwd: this.cwd, turns: 1, messages: 1, named: true, tokens: 0, updatedAt: now() - (i + 1) * 86400000 },
+				entries: [entry], trashed: false,
+			});
+		}
 	}
 
 	/** Demo-only: follow the active workspace without rebuilding the scripted transcript. */
@@ -361,23 +373,36 @@ export class DemoAgent {
 				this.sessionName = String(payload.name ?? "").trim() || this.sessionName;
 				return {} as T;
 			case "new_session":
+				this.saveCurrent();
 				this.clearTimers();
+				this.running = false;
 				this.entries = [];
 				this.followUps = [];
 				this.sessionId = randomUUID();
-				this.sessionName = "";
+				this.sessionName = String(payload.name ?? "").trim();
 				this.turns = 0;
 				this.toolCalls = 0;
 				this.totalTokens = 0;
 				this.cacheReadTokens = 0;
-				this.emit({ type: "session_info_changed", name: "" });
+				this.emit({ type: "session_info_changed", name: this.sessionName });
 				return { cancelled: false } as T;
-			case "switch_session":
+			case "switch_session": {
+				const saved = this.history.get(String(payload.sessionPath));
+				if (!saved || saved.trashed) throw new Error("会话不存在");
+				this.saveCurrent();
 				this.followUps = [];
-				this.sessionName = "架构梳理与下一步";
+				this.sessionId = saved.summary.id;
+				this.cwd = saved.summary.cwd;
+				this.entries = saved.entries;
+				this.sessionName = saved.summary.named ? saved.summary.title : "";
+				this.turns = saved.summary.turns;
+				this.totalTokens = saved.summary.tokens;
+				this.cacheReadTokens = 0;
 				return { cancelled: false } as T;
+			}
 			case "clear_queue":
 				this.followUps = [];
+				this.emit({ type: "queue_update", steering: [], followUp: [] });
 				return { steering: [], followUp: [] } as T;
 			case "compact": {
 				this.emit({ type: "compaction_start", reason: "manual" });
@@ -435,15 +460,13 @@ export class DemoAgent {
 	}
 
 	prompt(text: string, images?: unknown[], behavior?: string): Promise<{ disposition: string }> {
-		const userEntry = this.userEntry(text, images);
 		if (this.running) {
-			this.entries.push(userEntry);
-			this.followUps.push(text);
-			this.emit({ type: "queue_update", steering: [], followUp: [...this.followUps] });
+			this.followUps.push({ text, images });
+			this.emit({ type: "queue_update", steering: [], followUp: this.followUps.map((item) => item.text) });
 			return Promise.resolve({ disposition: "queued" });
 		}
 
-		this.entries.push(userEntry);
+		this.entries.push(this.userEntry(text, images));
 		this.run(text);
 		return Promise.resolve({ disposition: "started" });
 	}
@@ -590,14 +613,11 @@ export class DemoAgent {
 		this.lastRun.ms = now() - runStart;
 		this.running = false;
 		const next = this.followUps.shift();
-		this.emit({ type: "queue_update", steering: [], followUp: [...this.followUps] });
+		this.emit({ type: "queue_update", steering: [], followUp: this.followUps.map((item) => item.text) });
 		this.emit({ type: "agent_end", messages: [], willRetry: false });
 		this.emit({ type: "agent_settled", aborted: false });
-		// In demo mode a follow-up must actually run; otherwise the queue bar clears but the prompt vanishes.
-		if (next !== undefined) {
-			this.entries.push(this.userEntry(next));
-			this.run(next);
-		}
+		// Create the history entry only when its turn starts, after the preceding response.
+		if (next) void this.prompt(next.text, next.images);
 	}
 
 	private composeReply(text: string): { thinking: string; text: string; tool?: { id: string; command: string; output: string }; afterTool?: string } {
@@ -636,43 +656,33 @@ export class DemoAgent {
 		this.running = false;
 	}
 
-	sessions(): Array<{ id: string; path: string; cwd: string; title: string; updatedAt: number; messages: number; turns: number; tokens: number; named: boolean }> {
-		const base = now();
-		return [
-			{
-				id: this.sessionId,
-				path: "(demo)",
-				cwd: this.cwd,
-				title: this.sessionName || "新会话",
-				updatedAt: base,
-				messages: this.entries.filter((entry) => entry.type === "message").length,
-				turns: this.turns,
-				tokens: this.totalTokens,
-				named: Boolean(this.sessionName),
-			},
-			{
-				id: "demo-2",
-				path: "(demo-2)",
-				cwd: this.defaultCwd,
-				title: "把 SSE 转发改成增量快照",
-				updatedAt: base - 1000 * 60 * 60 * 26,
-				messages: 42,
-				turns: 9,
-				tokens: 86400,
-				named: false,
-			},
-			{
-				id: "demo-3",
-				path: "(demo-3)",
-				cwd: this.defaultCwd,
-				title: "D1 里额度表的索引怎么加",
-				updatedAt: base - 1000 * 60 * 60 * 24 * 31,
-				messages: 18,
-				turns: 4,
-				tokens: 21400,
-				named: false,
-			},
-		];
+	private saveCurrent(): void {
+		const messages = this.entries.filter(entry => entry.type === "message");
+		if (!messages.length) return;
+		const path = "(" + (this.sessionId.startsWith("demo-") ? this.sessionId : "demo-" + this.sessionId) + ")";
+		const first = messages.find(entry => (entry.message as Record0).role === "user");
+		const content = (first?.message as Record0 | undefined)?.content;
+		const prompt = Array.isArray(content) ? content[0]?.text : content;
+		const summary = {
+			id: this.sessionId, path, cwd: this.cwd, title: this.sessionName || String(prompt || "新会话").slice(0, 34),
+			updatedAt: now(), messages: messages.length, turns: this.turns, tokens: this.totalTokens, named: !!this.sessionName,
+		};
+		this.history.set(path, { summary, entries: this.entries, trashed: false });
+	}
+
+	sessions(trash = false): SessionSummary[] {
+		this.saveCurrent();
+		return [...this.history.values()].filter(item => item.trashed === trash)
+			.map(item => item.summary).sort((a, b) => b.updatedAt - a.updatedAt);
+	}
+
+	moveHistory(paths: string[], restore: boolean): string[] {
+		for (const path of paths) {
+			const item = this.history.get(path);
+			if (!item || item.summary.id === this.sessionId) throw new Error("无法更改活动会话");
+			item.trashed = !restore;
+		}
+		return paths;
 	}
 }
 

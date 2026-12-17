@@ -1,13 +1,15 @@
 // User actions: session lifecycle, model/thinking selection, menus, dialogs.
+import { openHistory } from "./history.js";
 import { api } from "./api.js";
 import { clearDraft, focusComposer, insertText, openRawMessage, openSearch } from "./chat.js";
 import { ctx } from "./context.js";
 import { icon } from "./icons.js";
+import { closeFloatingSidebar, floatingRail } from "./panels.js";
 import { askText, confirmDialog, copyWithToast, openMenu, openModal, toast } from "./overlays.js";
 import { openRailTab, openWorkspaceFiles, toggleRail } from "./rail.js";
 import { syncExtensionRequests } from "./extensions.js";
 import { openAddWorkspaceDialog, openConnectionInfo, openSessionMenu } from "./sidebar.js";
-import { applySnapshot, policyLabel, setPolicy, setFontScale, store } from "./store.js";
+import { applySnapshot, FONT_SCALES, policyLabel, sessionFlags, setPolicy, setFontScale as applyFontScale, setTheme as applyTheme, store } from "./store.js";
 import { openEntryJson, revealInTrace } from "./trace.js";
 import { el, formatNumber, pathKey } from "./util.js";
 
@@ -26,10 +28,26 @@ function applyServerSnapshot(payload) {
 }
 
 export const actions = {
+	openHistory,
+	addFolder: openAddWorkspaceDialog,
+
+	async preferences(changes) {
+		try {
+			const result = await api.preferences(changes);
+			applyServerSnapshot(result);
+			toast("设置已保存", "success");
+			return true;
+		} catch (error) {
+			toastError(error);
+			return false;
+		}
+	},
+
 	showToast: (text, level = "info") => toast(text, level),
 	copy: (text) => copyWithToast(text),
 
 	setTab(tab) {
+		if (!store.workspace.cwd) tab = "chat";
 		store.ui.tab = tab === "trace" ? "trace" : "chat";
 		ctx.render.tabs();
 		ctx.render.allViews?.();
@@ -39,17 +57,29 @@ export const actions = {
 
 	toggleRail,
 
-	insertText(text) {
-		insertText(text);
+	focusComposer() {
+		if (!store.workspace.cwd) return;
+		closeFloatingSidebar();
+		if (floatingRail.matches && !store.ui.railCollapsed) toggleRail();
+		if (store.ui.tab !== "chat") this.setTab("chat");
 		focusComposer();
 	},
 
+	insertText(text) {
+		this.focusComposer();
+		insertText(text);
+	},
+
 	scrollToEntry(id) {
+		closeFloatingSidebar();
+		if (floatingRail.matches && !store.ui.railCollapsed) toggleRail();
 		this.setTab("chat");
 		requestAnimationFrame(() => {
 			const node = [...document.querySelectorAll("[data-entry-id]")].find((item) => item.dataset.entryId === String(id));
 			if (!node) return;
-			node.scrollIntoView({ block: "center", behavior: "smooth" });
+			const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+			node.scrollIntoView({ block: "center", behavior: reduced ? "instant" : "smooth" });
+			if (reduced) return;
 			node.animate(
 				[
 					{ background: "color-mix(in srgb, var(--accent) 10%, transparent)" },
@@ -70,6 +100,7 @@ export const actions = {
 
 	/** 新建会话：先选择工作区（或添加工作区）。 */
 	newSession(anchor) {
+		if (!store.workspaces.length) return openAddWorkspaceDialog();
 		const fallback = document.querySelector(".new-session") ?? document.querySelector(".tb-left");
 		const target = anchor instanceof Element ? anchor : fallback;
 		const workspaces = store.workspaces?.length
@@ -99,7 +130,7 @@ export const actions = {
 			clearDraft();
 			const ws = store.workspaces.find((item) => pathKey(item.cwd) === pathKey(workspaceCwd));
 			toast(`已在「${ws?.name ?? workspaceCwd}」创建新会话`, "success");
-			focusComposer();
+			this.focusComposer();
 		} catch (error) {
 			toastError(error);
 		}
@@ -110,6 +141,7 @@ export const actions = {
 		const result = await api.addWorkspace(path);
 		const added = (result.workspaces ?? []).find((ws) => !known.has(pathKey(ws.cwd)));
 		if (!applyServerSnapshot(result)) return result;
+		if (added && !store.workspace.cwd) await this.newSessionInWorkspace(added.cwd);
 		toast(added ? `已添加工作区「${added.name}」` : "已添加工作区", "success");
 		return result;
 	},
@@ -131,44 +163,178 @@ export const actions = {
 		}
 	},
 
+	async renameWorkspace(ws) {
+		if (!ws?.cwd) return;
+		const name = await askText({
+			title: "重命名工作区",
+			label: "工作区名称",
+			value: ws.name ?? "",
+			placeholder: "例如：metis / 前端项目",
+		});
+		if (!name || name.trim() === ws.name) return;
+		try {
+			const result = await api.renameWorkspace(ws.cwd, name.trim());
+			if (applyServerSnapshot(result)) toast("已重命名工作区", "success");
+		} catch (error) {
+			toastError(error);
+		}
+	},
+
+	async revealPath(path) {
+		if (!path) return;
+		try {
+			await api.revealPath(path);
+		} catch (error) {
+			toastError(error);
+		}
+	},
+
+	async deleteSession(session) {
+		return this.changeHistory([resolveSession(session)], false);
+	},
+
+	async changeHistory(items, restore, clear = false) {
+		const paths = items.map(item => item.path);
+		if (!paths.length || paths.some(path => !path)) return false;
+		if (!restore) {
+			const subject = items.length === 1 ? "「" + items[0].title + "」" : items.length + " 条会话";
+			const active = items.some(item => item.id === store.state.sessionId);
+			const ok = await confirmDialog({
+				title: clear ? "清空历史" : "移入回收站",
+				message: (clear ? "将所有已添加工作区中的 " : "将") + subject + "移入回收站？可随时恢复。" +
+					(active ? " 当前会话会关闭，未发送的草稿将丢失。" : ""),
+				confirmLabel: "移入回收站", danger: true,
+			});
+			if (!ok) return false;
+		}
+		try {
+			const result = await api.changeHistory(paths, restore);
+			applyServerSnapshot(result);
+			if (result.active) this.focusComposer();
+			if (restore) toast("已恢复 " + paths.length + " 条会话", "success");
+			else toast("已移入回收站 · " + paths.length + " 条", "success", 8000,
+				() => this.changeHistory(result.moved.map(path => ({ path })), true));
+			return true;
+		} catch (error) {
+			toastError(error);
+			return false;
+		}
+	},
+
+	togglePinSession(session) {
+		const target = resolveSession(session);
+		if (!target.id) return;
+		const pinned = sessionFlags.toggle("pinned", target.id);
+		ctx.render.sidebar();
+		toast(pinned ? "已置顶会话" : "已取消置顶", "success", 1600);
+	},
+
+	toggleUnreadSession(session) {
+		const target = resolveSession(session);
+		if (!target.id) return;
+		const unread = sessionFlags.toggle("unread", target.id);
+		ctx.render.sidebar();
+		toast(unread ? "已标为未读" : "已标为已读", "success", 1600);
+	},
+
+	toggleArchiveSession(session) {
+		const target = resolveSession(session);
+		if (!target.id) return;
+		const archived = sessionFlags.toggle("archived", target.id);
+		if (archived) sessionFlags.set("unread", target.id, false);
+		ctx.render.sidebar();
+		toast(
+			archived
+				? store.ui.sessionTree.showArchived
+					? "已归档会话"
+					: "已归档会话，可在筛选菜单中显示已归档"
+				: "已取消归档",
+			"success",
+			2000,
+		);
+	},
+
 	async switchSession(path) {
+		const target = store.sessions.find((item) => pathKey(item.path) === pathKey(path));
+		if (target?.id) sessionFlags.set("unread", target.id, false);
 		try {
 			const result = await api.switchSession(path);
 			if (!applyServerSnapshot(result)) return;
-			// A half-written draft belongs to the session it was typed in.
 			clearDraft();
-			ctx.render.trace();
+			this.focusComposer();
 			toast("已切换会话", "success");
 		} catch (error) {
 			toastError(error);
 		}
 	},
 
-	async refreshSessions() {
-		try {
-			const result = await api.sessions(true);
-			store.sessions = result.sessions ?? [];
-			ctx.render.sidebar();
-			toast("会话列表已刷新", "info", 1600);
-		} catch (error) {
-			toastError(error);
+	async renameSession(session) {
+		const target = resolveSession(session);
+		const active = !target.id || target.id === store.state.sessionId;
+		if (!active && store.mode === "demo") {
+			toast("演示模式只能重命名当前会话；连接真实 pi 后可重命名历史会话。", "info");
+			return;
 		}
-	},
-
-	async renameSession() {
+		if (!active) {
+			// set_session_name only applies to the current session, so pi has to switch to it first.
+			const ok = await confirmDialog({
+				title: "重命名会话",
+				message: `「${target.title || target.id}」不是当前会话，重命名前需要先切换到它。继续？`,
+				confirmLabel: "切换并重命名",
+			});
+			if (!ok) return;
+		}
 		const name = await askText({
 			title: "重命名会话",
 			label: "会话名称",
-			value: store.state.sessionName ?? "",
+			value: active ? store.state.sessionName ?? "" : target.title ?? "",
 			placeholder: "例如：SSE 改造 / 额度表索引",
 		});
 		if (!name) return;
 		try {
+			if (!active) {
+				const switched = await api.switchSession(target.path);
+				if (!applyServerSnapshot(switched)) return;
+				clearDraft();
+			}
 			await api.renameSession(name);
 			store.state = { ...store.state, sessionName: name };
 			ctx.render.header();
 			ctx.render.sidebar();
 			toast("已重命名", "success");
+		} catch (error) {
+			toastError(error);
+		}
+	},
+
+	async forkSession(session) {
+		const target = resolveSession(session);
+		if (store.mode === "demo") {
+			toast("演示模式不支持分叉会话；连接真实 pi 后可用。", "info");
+			return;
+		}
+		const active = !target.id || target.id === store.state.sessionId;
+		if (!active) {
+			// Forking another session means switching to it first; the fork then becomes the active session.
+			const ok = await confirmDialog({
+				title: "分叉会话",
+				message: `分叉「${target.title || target.id}」前需要先切换到它，分叉出的新会话会成为当前会话。继续？`,
+				confirmLabel: "切换并分叉",
+			});
+			if (!ok) return;
+		}
+		try {
+			if (!active) {
+				const switched = await api.switchSession(target.path);
+				if (!applyServerSnapshot(switched)) return;
+				clearDraft();
+			}
+			const result = await api.forkSession();
+			if (!applyServerSnapshot(result)) return;
+			clearDraft();
+			ctx.render.trace?.();
+			toast("已分叉出新会话", "success");
+			this.focusComposer();
 		} catch (error) {
 			toastError(error);
 		}
@@ -223,6 +389,7 @@ export const actions = {
 			await api.clearQueue();
 			store.queue = { steering: [], followUp: [] };
 			ctx.render.composer();
+			ctx.render.header();
 			toast("已清空排队消息", "info");
 		} catch (error) {
 			toastError(error);
@@ -287,7 +454,7 @@ export const actions = {
 				});
 			}
 		}
-		items.push("separator", { label: "思考等级", icon: "sparkles", disabled: true });
+		items.push("separator", { label: "思考等级", icon: "cpu", disabled: true });
 		const levels = availableLevels(current);
 		for (const level of levels) {
 			items.push({
@@ -322,7 +489,7 @@ export const actions = {
 		openMenu(
 			anchor,
 			[
-				{ label: "新建会话", icon: "plus", hint: "Ctrl N", onClick: () => void this.newSession() },
+				{ label: "新建会话", icon: "plus", onClick: () => void this.newSession() },
 				{
 					label: "附加图片",
 					icon: "image",
@@ -332,8 +499,8 @@ export const actions = {
 					},
 				},
 				"separator",
-				{ label: "文件浏览", icon: "folder", hint: "Ctrl P", onClick: () => void this.openWorkspaceFiles() },
-				{ label: "终端", icon: "terminal", hint: "Ctrl `", onClick: () => openRailTab("terminal") },
+				{ label: "文件浏览", icon: "folder", hint: "Ctrl+Shift+F", onClick: () => void this.openWorkspaceFiles() },
+				{ label: "终端", icon: "terminal", hint: "Ctrl+`", onClick: () => openRailTab("terminal") },
 				"separator",
 				{ label: "压缩上下文", icon: "layers", onClick: () => void this.compact() },
 				{ label: "清空队列", icon: "trash", onClick: () => void this.clearQueue() },
@@ -347,6 +514,8 @@ export const actions = {
 			anchor,
 			[
 				{ label: "搜索当前会话", icon: "search", onClick: () => this.openSearch() },
+				{ label: "移入回收站", icon: "trash", danger: true, disabled: store.running ||
+					!store.sessions.some(item => item.id === store.state.sessionId), onClick: () => this.deleteSession() },
 				{ label: "重命名会话", icon: "pencil", onClick: () => void this.renameSession() },
 				{ label: "导出为 HTML", icon: "download", onClick: () => void this.exportHtml() },
 				"separator",
@@ -364,8 +533,12 @@ export const actions = {
 		openMenu(
 			anchor,
 			[
-				{ label: "文件浏览", icon: "folder", hint: "Ctrl P", onClick: () => void this.openWorkspaceFiles() },
-				{ label: "终端", icon: "terminal", hint: "Ctrl `", onClick: () => openRailTab("terminal") },
+				{ label: "会话管理", icon: "clock", onClick: () => this.openHistory("all") },
+				{ label: "已归档", icon: "archive", onClick: () => this.openHistory("archive") },
+				{ label: "回收站", icon: "trash", onClick: () => this.openHistory("trash") },
+				"separator",
+				{ label: "文件浏览", icon: "folder", hint: "Ctrl+Shift+F", onClick: () => void this.openWorkspaceFiles() },
+				{ label: "终端", icon: "terminal", hint: "Ctrl+`", onClick: () => openRailTab("terminal") },
 				"separator",
 				{ label: "技能与指令", icon: "book", onClick: () => this.openCommands() },
 				{ label: "插件与能力", icon: "puzzle", onClick: () => this.openPlugins() },
@@ -391,8 +564,8 @@ export const actions = {
 							class: "palette-item",
 							type: "button",
 							onclick: () => {
-								this.insertText(`/${command.name} `);
 								modal.close();
+								this.insertText(`/${command.name} `);
 							},
 						},
 						[
@@ -460,7 +633,6 @@ export const actions = {
 	},
 
 	openSettings() {
-		const fontSizes = [0.9, 1, 1.1, 1.2, 1.3];
 		// Update the chip highlight in place so switching theme/font/policy does not flicker the modal.
 		const syncSettingsChips = () => {
 			const panel = modal?.panel;
@@ -478,9 +650,19 @@ export const actions = {
 				chip.classList.toggle("active", active);
 			}
 		};
-		const body = el("div", {}, [
+		const body = el("div", { class: "settings-options" }, [
+			el("div", { class: "rail-section-head", text: "启动时" }),
+			el("div", { class: "thinking-row" }, [["blank", "空白会话"], ["resume", "恢复上次会话"], ["choose", "选择工作区"]].map(([value, label]) =>
+				el("button", { class: "btn" + (store.startup === value ? " primary" : ""), type: "button", text: label,
+					onclick: async (event) => {
+						const button = event.currentTarget;
+						if (await this.preferences({ startup: value })) {
+							for (const item of button.parentNode?.children ?? []) item.classList.toggle("primary", item === button);
+						}
+					},
+				}))),
 			el("div", { class: "rail-section-head", text: "外观" }),
-			el("div", { class: "thinking-row", style: { padding: "0 0 10px" } }, [
+			el("div", { class: "thinking-row" }, [
 				el("button", {
 					class: `thinking-chip${store.ui.theme === "light" ? " active" : ""}`,
 					type: "button",
@@ -500,24 +682,24 @@ export const actions = {
 					},
 				}),
 			]),
-			el("div", { class: "rail-section-head", text: "界面字号" }),
+			el("div", { class: "rail-section-head", text: "界面字号（默认 100%）" }),
 			el(
 				"div",
-				{ class: "thinking-row", style: { padding: "0 0 10px" } },
-				fontSizes.map((size) =>
+				{ class: "thinking-row font-sizes" },
+				FONT_SCALES.map((size) =>
 					el("button", {
 						class: `thinking-chip${store.ui.fontScale === size ? " active" : ""}`,
 						type: "button",
 						text: `${Math.round(size * 100)}%`,
 						onclick: () => {
-							setFontScale(size);
+							applyFontScale(size);
 							syncSettingsChips();
 						},
 					}),
 				),
 			),
 			el("div", { class: "rail-section-head", text: "运行策略" }),
-			el("div", { class: "thinking-row", style: { padding: "0 0 10px" } },
+			el("div", { class: "thinking-row" },
 				["full", "plan", "readonly"].map((value) =>
 					el("button", {
 						class: `thinking-chip${store.policy === value ? " active" : ""}`,
@@ -622,12 +804,28 @@ export const actions = {
 	},
 
 	setTheme(theme) {
-		store.ui.theme = theme;
-		document.documentElement.dataset.theme = theme;
-		localStorage.setItem("pi-web-theme", theme);
+		applyTheme(theme);
 		ctx.render.chrome?.();
 	},
+
+	setFontScale(scale) {
+		applyFontScale(scale);
+		ctx.render.chrome?.();
+		toast(`界面字号已调整为 ${Math.round(store.ui.fontScale * 100)}%`, "success", 1600);
+	},
 };
+
+function resolveSession(session) {
+	if (session?.id) return session;
+	const found = store.sessions.find((item) => item.id === store.state.sessionId);
+	if (found) return found;
+	return {
+		id: String(store.state.sessionId ?? ""),
+		path: String(store.state.sessionFile ?? ""),
+		cwd: store.workspace.cwd,
+		title: store.state.sessionName ?? "",
+	};
+}
 
 function availableLevels(model) {
 	const map = model?.thinkingLevelMap;

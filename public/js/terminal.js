@@ -901,6 +901,9 @@ function onInputKeydown(event) {
 	const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
 	if (ctrl) {
 		const lower = key.toLowerCase();
+		// The terminal handles its own Ctrl keys (history, readline editing); keep them from also
+		// firing the app-wide shortcuts on document (only Ctrl+` and Ctrl+/ pass through).
+		if (lower !== "`" && lower !== "/") event.stopPropagation();
 		if (lower === "c") {
 			if (input.selectionStart !== input.selectionEnd) return; // let the browser copy the selection
 			event.preventDefault();
