@@ -21,7 +21,26 @@ function forget(id) {
 }
 
 /** Reconcile open dialogs with the pending requests in a server snapshot. */
+function renderWidgets() {
+	const dock = document.getElementById("dock");
+	if (!dock) return;
+	document.querySelectorAll(".extension-strip").forEach(node => node.remove());
+	for (const below of [false, true]) {
+		const list = (store.widgets ?? []).filter(item => item.below === below);
+		const strip = el("div", { class: "extension-strip" }, list.map(item =>
+			el("div", { title: item.key, text: item.text })));
+		if (!below && store.recovery) {
+			strip.append(el("span", { text: store.recovery }));
+			if (store.canRetry) strip.append(el("button", {
+				class: "btn", text: "重试", onclick: () => api.reconnect().catch(error => toast(error.message, "error")),
+			}));
+		}
+		if (strip.childElementCount) below ? dock.after(strip) : dock.before(strip);
+	}
+}
+
 export function syncExtensionRequests(requests) {
+	renderWidgets();
 	const list = Array.isArray(requests) ? requests : [];
 	const pending = new Set(list.filter(isDialog).map((request) => request.id));
 	for (const [id, close] of [...openDialogs]) {
@@ -33,6 +52,12 @@ export function syncExtensionRequests(requests) {
 }
 
 export function handleExtensionUi(payload) {
+	if (Number.isFinite(payload?.epoch) && payload.epoch !== store.epoch) return;
+	if (Array.isArray(payload?.widgets)) {
+		store.widgets = payload.widgets;
+		renderWidgets();
+		return;
+	}
 	const request = payload?.request;
 	if (!request || typeof request.id !== "string") return;
 	if (isDialog(request)) {
@@ -47,7 +72,6 @@ export function handleExtensionUi(payload) {
 		const level = request.notifyType === "error" ? "error" : request.notifyType === "warning" ? "warn" : "info";
 		toast(String(request.message ?? ""), level);
 	}
-	// setStatus and setWidget are fire-and-forget; ignoring them is allowed by the protocol.
 }
 
 export function handleExtensionResolved(payload) {

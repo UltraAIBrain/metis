@@ -1991,6 +1991,22 @@ body.sidebar-resizing {
 
 /* ------------------------------------------------------------------ composer dock */
 
+.extension-strip {
+	flex: none;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px 16px;
+	max-height: 14vh;
+	overflow: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	padding: 6px 16px;
+	color: var(--text-2);
+	background: var(--bg-subtle);
+	font-size: calc(12px * var(--font-scale));
+}
+
 .dock {
 	flex: none;
 	padding: 10px var(--chat-gutter) 0;
@@ -3085,6 +3101,13 @@ body.sidebar-resizing {
 
 .info-row:last-child {
 	border-bottom: 0;
+}
+
+#serverResources .v {
+	font: inherit;
+	font-variant-numeric: tabular-nums;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .info-row .k {

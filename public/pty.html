@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Metis · 交互终端</title>
+	<link rel="stylesheet" href="/vendor/xterm.css">
+	<style>
+		body { margin: 0; padding: 12px; box-sizing: border-box; height: 100dvh; background: #142023; color: #e8f3f1; font: 14px system-ui; display: flex; flex-direction: column; gap: 12px; }
+		header { display: flex; gap: 12px; align-items: center; overflow-wrap: anywhere; }
+		button { margin-left: auto; padding: 6px 12px; border: 0; border-radius: 6px; background: #c3efe5; color: #142023; white-space: nowrap; cursor: pointer; }
+		main { flex: 1; min-height: 0; }
+	</style>
+</head>
+<body>
+	<header><span>交互终端</span><button disabled>启动终端</button></header>
+	<main></main>
+	<script type="module" src="/js/pty.js"></script>
+</body>
+</html>

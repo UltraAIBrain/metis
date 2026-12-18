@@ -228,28 +228,41 @@ export function buildItems() {
 		}
 	}
 
-	if (store.live.blocks.length || (store.running && store.live.startedAt)) {
-		items.push({
-			kind: "assistant",
-			id: "live",
-			live: true,
-			blocks: store.live.blocks.filter(Boolean),
-			startAt: store.live.startedAt || lastUserAt || Date.now(),
-			endAt: Date.now(),
-			usage: 0,
-			steps: store.live.blocks.filter((block) => block?.type === "toolCall").length,
-			model: store.state.model?.id ?? "",
-			stopReason: "pending",
-			errorMessage: "",
-		});
-	}
-
+	const live = liveItem();
+	if (live) items.push(live);
 	return items;
+}
+
+function liveItem() {
+	if (!store.live.blocks.length && !(store.running && store.live.startedAt)) return null;
+	return {
+		kind: "assistant",
+		id: "live",
+		live: true,
+		blocks: store.live.blocks.filter(Boolean),
+		startAt: store.live.startedAt || Date.now(),
+		endAt: Date.now(),
+		usage: 0,
+		steps: store.live.blocks.filter((block) => block?.type === "toolCall").length,
+		model: store.state.model?.id ?? "",
+		stopReason: "pending",
+		errorMessage: "",
+	};
 }
 
 // ------------------------------------------------------------------ transcript render
 
-export function renderTranscript() {
+const WINDOW_SIZE = 100;
+let windowStart = 0;
+let messageCount = 0;
+let rendered = new Map();
+
+export function revealMessage(id) {
+	const index = buildItems().findIndex(item => String(item.id) === String(id));
+	if (index >= 0) renderTranscript(Math.max(0, index - WINDOW_SIZE / 2));
+}
+
+export function renderTranscript(requested) {
 	const root = $("#transcript");
 	if (!root) return;
 	// First paint and session switches must land at the latest message even when the
@@ -257,34 +270,64 @@ export function renderTranscript() {
 	const sessionKey = `${store.state.sessionId ?? ""}@${store.workspace.cwd ?? ""}`;
 	const freshSession = sessionKey !== lastTranscriptSession;
 	lastTranscriptSession = sessionKey;
-	const nearBottom = freshSession || isNearBottom(root);
+	const shifting = Number.isInteger(requested);
+	const nearBottom = !shifting && (freshSession || (windowStart + WINDOW_SIZE >= messageCount && isNearBottom(root)));
+	if (freshSession) {
+		rendered.clear();
+		root.replaceChildren();
+	}
 	const previousTop = root.scrollTop;
 	const items = buildItems();
 
+	messageCount = items.length;
 	if (!items.length) {
+		rendered.clear();
 		root.replaceChildren(renderEmpty());
 		updateTabsVisibility();
 		updateJumpButton();
 		return;
 	}
 
-	const thread = el("div", { class: "thread" });
-	for (const item of items) {
-		if (item.kind === "user") thread.append(renderUser(item));
-		else if (item.kind === "assistant") thread.append(renderAssistant(item));
-		else if (item.kind === "note") thread.append(el("div", { class: "notice-card", text: item.text }));
-		else if (item.kind === "orphanTool") thread.append(renderOrphanTool(item));
+const limit = Math.max(0, items.length - WINDOW_SIZE);
+	const start = Math.min(limit, Math.max(0, shifting ? requested : nearBottom ? limit : windowStart));
+	const anchor = rendered.get(Math.max(start, windowStart))?.node;
+	const offset = anchor?.getBoundingClientRect().top;
+	windowStart = start;
+	const thread = root.querySelector(".thread") ?? el("div", { class: "thread" });
+	const next = new Map();
+	for (let i = start; i < Math.min(items.length, start + WINDOW_SIZE); i++) {
+		const item = items[i];
+		const key = JSON.stringify([item, item.blocks?.filter(block => block.type === "toolCall").map(block => toolState(block.id))]);
+		const cached = rendered.get(i);
+		let node = !item.live && cached?.key === key ? cached.node : null;
+		if (!node) {
+			if (item.kind === "user") node = renderUser(item);
+			else if (item.kind === "assistant") node = renderAssistant(item);
+			else if (item.kind === "note") node = el("div", { class: "notice-card", text: item.text });
+			else node = renderOrphanTool(item);
+		}
+		next.set(i, { key, node });
 	}
-	root.replaceChildren(thread);
+	for (const [index, entry] of rendered) if (next.get(index)?.node !== entry.node) entry.node.remove();
+	rendered = next;
+	let cursor = thread.firstChild;
+	for (const { node } of next.values()) {
+		if (node !== cursor) thread.insertBefore(node, cursor);
+		cursor = node.nextSibling;
+	}
+	if (!thread.isConnected) root.replaceChildren(thread);
 	updateTabsVisibility();
 	// Keep readers in place when a snapshot re-renders the thread; only follow new output when already at the bottom.
 	if (nearBottom) {
 		root.scrollTop = root.scrollHeight;
 		// The dock and fonts settle after the first paint; follow again once layout is final.
 		requestAnimationFrame(() => {
+			if (!thread.isConnected || windowStart + WINDOW_SIZE < messageCount) return;
 			root.scrollTop = root.scrollHeight;
 			updateJumpButton();
 		});
+	} else if (shifting && anchor?.isConnected) {
+		root.scrollTop += anchor.getBoundingClientRect().top - offset;
 	} else root.scrollTop = previousTop;
 	updateJumpButton();
 }
@@ -296,11 +339,18 @@ function setupJumpButton() {
 	if (!view || !transcript) return;
 	const button = el("button", { class: "jump-latest hidden", type: "button", title: "回到底部", "aria-label": "回到底部", html: icon("arrow-down", 15) });
 	button.addEventListener("click", () => {
+		if (windowStart + WINDOW_SIZE < messageCount) renderTranscript(messageCount);
 		const behavior = matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth";
 		transcript.scrollTo({ top: transcript.scrollHeight, behavior });
 	});
 	view.append(button);
-	transcript.addEventListener("scroll", updateJumpButton, { passive: true });
+	transcript.addEventListener("scroll", () => {
+		if (transcript.clientHeight && transcript.scrollHeight > transcript.clientHeight) {
+			if (transcript.scrollTop < 80 && windowStart > 0) renderTranscript(windowStart - WINDOW_SIZE / 2);
+			else if (isNearBottom(transcript, 80) && windowStart + WINDOW_SIZE < messageCount) renderTranscript(windowStart + WINDOW_SIZE / 2);
+		}
+		updateJumpButton();
+	}, { passive: true });
 	window.addEventListener("resize", updateJumpButton);
 }
 
@@ -308,7 +358,7 @@ function updateJumpButton() {
 	const transcript = $("#transcript");
 	const button = $(".jump-latest");
 	if (!transcript || !button) return;
-	button.classList.toggle("hidden", isNearBottom(transcript, 96));
+	button.classList.toggle("hidden", windowStart + WINDOW_SIZE >= messageCount && isNearBottom(transcript, 96));
 }
 
 function renderEmpty() {
@@ -553,14 +603,15 @@ export function scheduleLiveRender() {
 export function renderLive() {
 	const root = $("#transcript");
 	if (!root) return;
+	// Tool execution can continue after the assistant message has ended.
 	const node = root.querySelector('[data-live="1"]');
 	if (!node) {
+		if (windowStart + WINDOW_SIZE < messageCount) return;
 		renderTranscript();
 		return;
 	}
 	const nearBottom = isNearBottom(root, 140);
-	const items = buildItems();
-	const live = items.find((item) => item.live);
+	const live = liveItem();
 	if (!live) return;
 	const meta = node.querySelector(".assistant-meta");
 	const body = node.querySelector(".assistant-body");
@@ -765,7 +816,7 @@ function syncSendState() {
 	if (!composerRefs) return;
 	const { textarea, sendButton, stopButton } = composerRefs;
 	const ready = textarea.value.trim().length > 0 || attachments.length > 0;
-	sendButton.disabled = !ready || sending;
+	sendButton.disabled = !ready || sending || Boolean(store.recovery);
 	sendButton.classList.toggle("hidden", sending || (store.running && !ready));
 	stopButton.classList.toggle("hidden", !store.running && !sending);
 	sendButton.title = store.running ? "排队发送 (Enter)" : ready ? "发送 (Enter)" : "输入内容后发送";
@@ -1030,7 +1081,7 @@ function renderAttachments() {
 // ------------------------------------------------------------------ send / abort
 
 export async function send() {
-	if (!composerRefs || sending) return;
+	if (!composerRefs || sending || store.recovery) return;
 	const text = composerRefs.textarea.value.trim();
 	if (!text && attachments.length === 0) return;
 	const images = attachments.map((item) => ({ type: "image", data: item.data, mimeType: item.mimeType }));
@@ -1181,7 +1232,7 @@ const loadFileSuggestions = debounce(async (trigger, seq, value) => {
 			if (stillValid()) showSuggest(items, trigger, composer);
 			return;
 		}
-		const result = await api.searchFiles(trigger.query);
+		const result = await api.searchFiles(trigger.query, "", "composer");
 		const items = (result.files ?? [])
 			.slice(0, 12)
 			.map((file) => ({ label: file.path, name: file.path, desc: file.dir ? "目录" : "文件", value: `@${file.path} `, icon: file.dir ? "folder" : "file" }));

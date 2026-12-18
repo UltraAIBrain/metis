@@ -1,3 +1,4 @@
+import { resultText } from "./stream.js";
 // Boot: wire the renderers/actions, connect SSE, translate pi events into UI state.
 import { api, connectEvents } from "./api.js";
 import { actions } from "./actions.js";
@@ -76,7 +77,7 @@ function setThemeEarly() {
 
 function renderAll() {
 	if (store.ready) {
-		if (renderedEpoch !== undefined && renderedEpoch !== store.epoch) {
+		if (!store.recovery && renderedEpoch !== undefined && renderedEpoch !== store.epoch) {
 			clearDraft();
 			store.ui.tab = "chat";
 		}
@@ -182,6 +183,7 @@ function renderTitlebarChrome() {
 }
 
 function setConnection(state) {
+	if (store.recovery) state = "offline";
 	connection = state;
 	const pill = $("#connStatus");
 	if (!pill) return;
@@ -488,19 +490,7 @@ function handleAgentEvent(record) {
 	}
 }
 
-function resultText(result) {
-	if (!result) return "";
-	if (typeof result === "string") return result;
-	const content = result.content;
-	if (typeof content === "string") return content;
-	if (Array.isArray(content)) {
-		return content
-			.map((block) => (block?.type === "text" ? block.text : block?.type === "image" ? "[图片]" : ""))
-			.filter(Boolean)
-			.join("\n");
-	}
-	return "";
-}
+
 
 /** The trajectory tab mirrors the live run too; throttle re-renders while tokens stream in. */
 let traceRenderTimer = null;

@@ -24,6 +24,7 @@ let dirPromise = null;
 let fileFilter = "";
 let globalResults = null;
 let searchTruncated = false;
+let nextPage = null;
 let searchIndex = 0;
 let searchSeq = 0;
 const previewState = new Map();
@@ -635,6 +636,7 @@ const runSearch = debounceLocal(async () => {
 		if (seq !== searchSeq) return;
 		globalResults = result.files ?? [];
 		searchTruncated = Boolean(result.truncated);
+		nextPage = result.next;
 		searchIndex = 0;
 		renderFileList();
 	} catch (error) {
@@ -1003,11 +1005,27 @@ function currentRows() {
 		if (!globalResults) return [el("div", { class: "rail-empty", text: "搜索中…" })];
 		if (!globalResults.length) return [el("div", { class: "rail-empty", text: `没有匹配“${query}”的文件` })];
 		const rows = globalResults.map((entry, index) => searchRow(entry, index === searchIndex));
+		if (nextPage) rows.push(el("button", {
+			type: "button", class: "trace-more", text: "加载更多文件",
+			onclick: async event => {
+				const seq = searchSeq;
+				const button = event.currentTarget;
+				button.disabled = true;
+				try {
+					const result = await api.searchFiles(query, nextPage);
+					if (seq !== searchSeq || fileFilter.trim() !== query) return;
+					globalResults.push(...result.files);
+					nextPage = result.next;
+					renderFileList();
+				} catch (error) { toast(error.message, "error"); }
+				finally { button.disabled = false; }
+			},
+		}));
 		if (searchTruncated) {
 			rows.push(
 				el("div", {
 					class: "rail-note",
-					text: "工作区文件超过当前索引上限，搜索结果可能不完整；可用 PI_WEB_FILE_INDEX_MAX 调高上限。",
+					text: "部分目录无法读取，搜索结果可能不完整。",
 				}),
 			);
 		}
@@ -1124,7 +1142,52 @@ function renderPreview(path) {
 
 // ------------------------------------------------------------------ info tab
 
+const profileLabels = { lite: "轻量", standard: "标准", performance: "性能" };
+let latestResources;
+let resourceTimer;
+let checkingResources = false;
+let checkedAt = 0;
+
+function showResources(panel, stats) {
+	if (!stats) return;
+	const capacity = n => n == null ? "—" : n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + " GiB" : Math.round(n / 2 ** 20) + " MiB";
+	panel.replaceChildren(
+		infoRow("运行模式", profileLabels[stats.mode], stats.requested === "auto" ? "自动识别" : "手动指定"),
+		infoRow("主机 CPU", stats.cpuPercent == null ? "采样中…" : stats.cpuPercent + "%", "配额 " + Number(stats.cores.toFixed(2)) + " 核"),
+		infoRow("可用内存", capacity(stats.free) + " / " + capacity(stats.memory)),
+		infoRow("剩余磁盘", capacity(stats.diskFree)),
+		infoRow("进程额度", "并行 " + stats.workerCount + "/" + stats.workers + " · 终端 " + stats.terminalCount + "/" + stats.terminals),
+	);
+	if (stats.lowMemory) panel.append(el("div", { class: "rail-note", text: "内存不足，已暂停新建并行会话和终端。" }));
+}
+
+async function pollResources() {
+	clearTimeout(resourceTimer);
+	if (checkingResources || !$("#serverResources") || store.ui.railCollapsed) return;
+	const remaining = 5000 - (Date.now() - checkedAt);
+	if (document.hidden || remaining > 0) {
+		resourceTimer = setTimeout(pollResources, document.hidden ? 5000 : remaining);
+		return;
+	}
+	checkingResources = true;
+	checkedAt = Date.now();
+	try {
+		latestResources = await api.resources();
+		const panel = $("#serverResources");
+		if (panel) showResources(panel, latestResources);
+	} catch {
+		const panel = $("#serverResources");
+		if (panel) panel.textContent = "暂时无法获取服务器状态";
+	} finally {
+		checkingResources = false;
+		resourceTimer = setTimeout(pollResources, 5000);
+	}
+}
+
 function renderInfo() {
+	const panel = el("div", { class: "info-card", id: "serverResources", text: "读取中…" });
+	showResources(panel, latestResources);
+	queueMicrotask(pollResources);
 	const stats = store.stats ?? {};
 	const tokens = stats.tokens ?? {};
 	const body = el("div", { class: "rail-body" });
@@ -1133,6 +1196,9 @@ function renderInfo() {
 			el("div", { class: "stat-tile" }, [el("b", { text: formatTokens(tokens.total ?? 0).replace(" tok", "") }), el("small", { text: "累计 tokens" })]),
 			el("div", { class: "stat-tile" }, [el("b", { text: `$${(Number(stats.cost) || 0).toFixed(3)}` }), el("small", { text: "估算成本" })]),
 			el("div", { class: "stat-tile" }, [el("b", { text: formatPercent(stats.contextUsage?.percent ?? 0) }), el("small", { text: "上下文" })]),
+		]),
+		el("div", { class: "rail-section" }, [
+			el("div", { class: "rail-section-head", text: "服务器资源" }), panel,
 		]),
 		el("div", { class: "rail-section" }, [
 			el("div", { class: "rail-section-head" }, [el("span", { text: "统计" }), el("span", { class: "spacer" })]),

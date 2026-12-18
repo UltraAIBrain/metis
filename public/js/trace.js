@@ -444,9 +444,12 @@ function buildRow(row) {
 	return item;
 }
 
+let traceNodes = new Map();
+
 function buildList(rows, filtered, rendered) {
 	const list = el("div", { class: "trace-list" });
 	if (!filtered.length) {
+		traceNodes.clear();
 		list.append(el("div", { class: "trace-empty", text: rows.length ? "没有匹配的条目" : "还没有轨迹数据，发送一条消息后这里会记录每一步。" }));
 	}
 	if (filtered.length > rendered.length) {
@@ -460,7 +463,16 @@ function buildList(rows, filtered, rendered) {
 			}),
 		);
 	}
-	for (const row of rendered) list.append(buildRow(row));
+	const next = new Map();
+	for (const row of rendered) {
+		const key = JSON.stringify([row.type, row.cls, row.main, row.toolName, row.argsText, row.sub,
+			row.error, row.live, rowMeta(row), row.id === selectedId]);
+		const previous = traceNodes.get(row.id);
+		const entry = previous?.key === key ? previous : { key, node: buildRow(row) };
+		list.append(entry.node);
+		next.set(row.id, entry);
+	}
+	traceNodes = next;
 	return list;
 }
 
@@ -675,6 +687,7 @@ export function renderTrace() {
 	if (!root) return;
 	if (store.epoch !== traceEpoch) {
 		traceEpoch = store.epoch;
+		traceNodes.clear();
 		traceLimit = TRACE_PAGE;
 		selectedId = null;
 		detailTab = "overview";

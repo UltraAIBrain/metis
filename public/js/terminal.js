@@ -1,5 +1,5 @@
 // Interactive local terminal: persistent shell session, inline prompt, ANSI output and readline-style keys.
-import { api, runTerminal } from "./api.js";
+import { api, scoped, runTerminal } from "./api.js";
 import { icon } from "./icons.js";
 import { store } from "./store.js";
 import { el, isNearBottom } from "./util.js";
@@ -1071,6 +1071,7 @@ function buildRoot() {
 		el("span", { class: "tab-toolbar-title" }, [el("span", { class: "tab-toolbar-icon", html: icon("terminal", 13) }), shellEl]),
 		statusEl,
 		el("span", { class: "spacer" }),
+		el("a", { class: "preview-btn", text: "交互终端", target: "_blank", rel: "noopener", href: scoped("/pty.html"), title: "新窗口打开 PTY 终端" }),
 		el("button", {
 			class: "copy-mini",
 			type: "button",
@@ -1149,7 +1150,7 @@ if (typeof window !== "undefined") {
 		sessionId = null;
 		generation += 1;
 		try {
-			fetch("/api/terminal/close", {
+			fetch(scoped("/api/terminal/close"), {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({ sessionId: id }),

@@ -3,11 +3,13 @@
 # Clones/updates the repo, creates a locked-down systemd service, a persistent
 # token and an Nginx reverse-proxy stub, then verifies the health endpoint.
 set -euo pipefail
+ORIGINAL_ARGS=("$@")
 
 REPO_URL="${PI_WEB_REPO:-https://github.com/UltraAIBrain/metis.git}"
 INSTALL_DIR="${PI_WEB_DIR:-/opt/pi-web}"
 SERVICE_USER="${PI_WEB_USER:-piweb}"
 PORT="${PI_WEB_PORT:-4321}"
+MODE="${PI_WEB_MODE:-auto}"
 WORKSPACE="${PI_WEB_CWD:-$INSTALL_DIR/workspace}"
 TOKEN_FILE="${PI_WEB_TOKEN_FILE:-/etc/pi-web/token}"
 PI_BIN="${PI_WEB_PI:-}"
@@ -24,6 +26,7 @@ usage() {
   --domain NAME      对外域名，会写入 PI_WEB_ALLOWED_HOSTS（必填）
   --dir PATH         安装目录，默认 /opt/pi-web
   --port N           本地监听端口，默认 4321
+  --mode MODE        auto（默认）、lite、standard 或 performance
   --workspace PATH   pi 的工作区目录，默认 <安装目录>/workspace
   --user NAME        运行服务的系统用户，默认 piweb
   --token-file PATH  令牌文件，默认 /etc/pi-web/token
@@ -44,6 +47,8 @@ while [[ $# -gt 0 ]]; do
 		--dir=*) INSTALL_DIR="${1#*=}"; shift ;;
 		--port) PORT="${2:-}"; shift 2 ;;
 		--port=*) PORT="${1#*=}"; shift ;;
+		--mode) MODE="${2:-}"; shift 2 ;;
+		--mode=*) MODE="${1#*=}"; shift ;;
 		--workspace) WORKSPACE="${2:-}"; shift 2 ;;
 		--workspace=*) WORKSPACE="${1#*=}"; shift ;;
 		--user) SERVICE_USER="${2:-}"; shift 2 ;;
@@ -64,6 +69,7 @@ die() { printf '错误: %s\n' "$*" >&2; exit 1; }
 [[ -n "$DOMAIN" ]] || die "必须用 --domain 指定域名（或设置 PI_WEB_DOMAIN）"
 [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || die "域名只能包含字母、数字、点与连字符"
 [[ "$PORT" =~ ^[0-9]+$ ]] || die "端口必须是数字"
+[[ "$MODE" =~ ^(auto|lite|standard|performance)$ ]] || die "无效运行模式: $MODE"
 
 run() {
 	if (( DRY_RUN )); then
@@ -91,7 +97,7 @@ if [[ $EUID -ne 0 ]]; then
 		printf '[dry-run] 真实执行时会通过 sudo 提权\n'
 	else
 		command -v sudo >/dev/null 2>&1 || die "请以 root 运行，或安装 sudo"
-		exec sudo "$0" "$@"
+		exec sudo bash "$0" "${ORIGINAL_ARGS[@]}"
 	fi
 fi
 
@@ -112,6 +118,17 @@ else
 	printf '克隆仓库到: %s\n' "$INSTALL_DIR"
 	run git clone "$REPO_URL" "$INSTALL_DIR"
 fi
+
+RESOURCE_MODULE="$INSTALL_DIR/src/resources.ts"
+if (( DRY_RUN )); then
+	RESOURCE_MODULE="$(dirname "$0")/../src/resources.ts"
+fi
+LIMITS="$("$NODE_BIN" --input-type=module -e '
+	import { pathToFileURL } from "node:url";
+	const { systemdLimits } = await import(pathToFileURL(process.argv[1]).href);
+	console.log(systemdLimits());
+' "$RESOURCE_MODULE")"
+printf '运行模式: %s\n%s\n' "$MODE" "$LIMITS"
 
 if ! id -u "$SERVICE_USER" >/dev/null 2>&1; then
 	run useradd --system --home-dir /var/lib/pi-web --shell /usr/sbin/nologin "$SERVICE_USER"
@@ -141,6 +158,8 @@ write_file "$UNIT" <<EOF
 [Unit]
 Description=pi web workspace
 After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=4
 
 [Service]
 Type=simple
@@ -148,14 +167,16 @@ User=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
 Environment="HOST=127.0.0.1"
 Environment="PORT=$PORT"
+Environment="PI_WEB_MODE=$MODE"
 Environment="PI_WEB_CWD=$WORKSPACE"
 Environment="PI_WEB_ALLOWED_HOSTS=$DOMAIN"
 Environment="PI_WEB_TOKEN_FILE=$TOKEN_FILE"
 Environment="PI_WEB_WORKSPACES_FILE=/var/lib/pi-web/workspaces.json"
 $PI_ENV
 ExecStart=$NODE_BIN $INSTALL_DIR/src/server.ts
+$LIMITS
 Restart=always
-RestartSec=2
+RestartSec=8
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

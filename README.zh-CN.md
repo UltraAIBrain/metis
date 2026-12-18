@@ -6,7 +6,7 @@ Metis 在浏览器里运行 pi 编程工作台。左侧管理工作区和会话�
 
 ## 快速开始
 
-使用 Node.js 22.19 或更高版本。服务直接运行 TypeScript，无需构建或安装 npm 运行时依赖。
+使用 Node.js 22.19 或更高版本。基础工作台可直接运行，无需构建或安装依赖。可选的交互终端需要先运行 `npm ci`。
 
 ```bash
 git clone https://github.com/UltraAIBrain/metis.git
@@ -35,6 +35,28 @@ npm run demo
 
 **清空历史会影响所有已添加且当前可用的工作区，包括归档会话。** 先停止正在运行的任务。移入回收站后可在 8 秒内撤销，之后仍可从回收站恢复。真实会话文件会在原目录改用 `.jsonl.pi-trash-…` 后缀，恢复时不会覆盖同名文件。
 
+### 运行模式与低配 VPS
+
+默认 `PI_WEB_MODE=auto`。服务启动时按可见内存上限和可用 CPU 核数选择模式，运行期间不会因短暂负载波动反复切换。可在右侧“会话信息 → 服务器资源”查看当前模式、主机 CPU 使用率、可用内存、工作区磁盘剩余空间和并发用量。面板可见时约每 5 秒刷新。
+
+| 模式 | 额外并行会话 | 终端上限 | 终端 / 并行会话空闲分钟 | 缓存条目 / 有效秒数 | 同时搜索 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lite` 轻量 | 0 | 2 | 5 / 10 | 10,000 / 30 | 1 |
+| `standard` 标准 | 1–2 | 6 | 15 / 30 | 75,000 / 15 | 2 |
+| `performance` 性能 | 3 | 16 | 30 / 60 | 200,000 / 10 | 3 |
+
+内存不足 1.5 GiB 或 CPU 少于 0.75 核时选择轻量模式。至少 6 GiB 且至少 3 核时选择性能模式。其余选择标准模式，低于 3 GiB 或 1.5 核时默认只允许 1 个额外会话。系统服务的资源限额可能使检测结果低于 VPS 标称配置。
+
+可在 Linux 下运行 `PI_WEB_MODE=lite npm start` 强制轻量模式。下表中的单项环境变量优先于模式默认值。内存余量低于可用总量的 15%（阈值最小 128 MiB、最大 384 MiB）时暂停新建额外会话和终端进程，并清理搜索缓存。每 30 秒检查空闲资源。断开连接且没有运行任务、待确认请求和活动终端的并行会话才会被自动关闭。演示模式的内存记录会随会话回收而丢失。
+
+### 并行会话与恢复
+
+在主窗口打开“更多 → 并行会话”，点击“在当前工作区新建”，再点击“打开”。每个并行窗口有独立的 pi 进程、会话和事件流，可在主窗口切换到其他工作区继续工作。关闭标签页不会停止任务。返回管理窗口，点击“刷新”查看状态，先停止任务再关闭会话。移除工作区、移入回收站或恢复历史前，请先关闭并行会话。
+
+运行策略按工作区保存。同一工作区的多个窗口共享策略和磁盘文件，避免同时修改同一个文件。切换到只读会关闭该工作区的终端，无法撤回已经发给模型的命令。
+
+刷新或短暂断线后，浏览器从服务端快照恢复本轮文本、思考、工具输出和排队状态。pi 异常退出后，工作台会在一分钟内最多尝试重连三次，优先使用已知的会话文件。失败后可手动重试。请检查任务进度，已中断的指令不会自动重发。
+
 ### 对话与轨迹
 
 - **对话**支持流式回复、Markdown、思考过程和可折叠的工具调用。可复制消息、引用到输入框或跳转到对应轨迹。向上翻阅后点击向下箭头回到最新消息。
@@ -45,7 +67,8 @@ npm run demo
 
 - **文件浏览**支持目录树和工作区搜索。单击文件夹展开，双击进入目录。搜索时用方向键选择，按 Enter 插入 `@路径`，按 Esc 返回目录列表。切换工作区会重置文件树、搜索和预览标签。
 - **文件预览**在独立标签打开最大 600 KiB 的文本文件。Markdown、JSON/JSONC、CSV/TSV、HTML 和 SVG 支持“源码”和“预览”切换。表格最多显示 300 行、40 列。点击“复制路径”复制绝对路径，点击“插入引用”将工作区相对路径以 `@路径` 形式加入输入框。
-- **终端** — 仿真实终端的交互面板，每个标签背后是一个持久 shell 会话。提示符（`cwd ❯`）内联在滚动历史中并实时跟随 shell 工作目录，`cd` / `pushd` 在命令之间保持生效。流式输出会解析 ANSI 颜色、回车覆盖（进度条）、退格与制表符。按键：↑/↓ 翻阅历史，Tab 补全 `PATH` 命令与工作区路径，`Ctrl+C` 中断正在运行的命令（杀掉 shell 进程树，下一条命令会在上次已知目录重新拉起 shell）或取消当前行，`Ctrl+L` 清屏，`Ctrl+A/E/U/K/W/D` 按 readline 习惯编辑当前行。命令运行期间仍可继续输入并 Enter 排队下一条；标签上显示运行中小圆点，工具栏状态显示队列数量。工具栏按钮可清屏和重启会话。尚未执行过命令的终端会在切换工作区时自动跟随到新工作区；已有历史的终端保留原 shell（可点击重启迁移）。
+- **内置终端**使用持久 shell。方向键浏览历史，Tab 补全，`Ctrl+L` 清屏。运行中按 `Ctrl+C` 会结束 shell 进程树，下一条命令重新启动 shell。
+- **交互终端**在仓库根目录运行 `npm ci`，从终端工具栏打开“交互终端”，确认路径后点击“启动终端”。它使用 `node-pty` 和 xterm.js，适合交互提示和全屏程序。关闭页面、切换工作区或超时会结束该终端。若系统不支持原生模块，仍可使用内置终端。
 - **会话信息** — token / 成本 / 上下文磁贴，消息与工具调用计数，缓存读/写统计，模型 / 思考等级 / 工作区 / 连接等环境信息，以及快捷操作（导出 HTML、压缩上下文、重命名、设置）。
 
 ### 外观与快捷键
@@ -65,7 +88,7 @@ npm run demo
 
 登录后可在地址末尾添加 `?rail=files`、`?rail=terminal` 或 `?rail=info` 打开指定工具，使用 `?rail=none` 收起右栏。
 
-扩展的 UI 对话框（`confirm`、`select`、`input`、`editor`）会在浏览器中弹出模态框，回答会回传给 pi；`notify` 显示为 toast，`setTitle` 更新页面标题，`set_editor_text` 替换输入框内容。`setStatus` 与 `setWidget` 会被接收但不会渲染。
+扩展的 UI 对话框（`confirm`、`select`、`input`、`editor`）会在浏览器中弹出模态框，回答会回传给 pi；`notify` 显示为 toast，`setTitle` 更新页面标题，`set_editor_text` 替换输入框内容。`setStatus` 和 `setWidget` 以纯文本显示在输入框周围。
 
 ## 与 pi 的通信方式
 
@@ -82,6 +105,9 @@ SSE 事件：`snapshot`（完整状态）、`agent`（pi 会话原始事件）�
 | GET | `/api/bootstrap` | 状态、条目、统计、模型、指令、会话、工作区 |
 | POST | `/api/bootstrap` | 强制完整重读 |
 | GET | `/api/events` | SSE 事件流 |
+| GET | `/api/resources` | 当前运行模式、资源和并发用量 |
+| GET, POST | `/api/workers` | 列出并行会话，或提交 `{action: "start", cwd}`、`{action: "abort", id}`、`{action: "close", id}` |
+| POST | `/api/reconnect` | 手动重试 pi 连接 |
 | POST | `/api/prompt` | `{text, images?, policy?, behavior?}` |
 | POST | `/api/abort` | 中止当前回合 |
 | POST | `/api/queue/clear` | 清空 steering / follow-up 队列消息 |
@@ -106,10 +132,11 @@ SSE 事件：`snapshot`（完整状态）、`agent`（pi 会话原始事件）�
 | GET | `/api/export/download?file=` | 以附件方式下载导出的 HTML |
 | POST | `/api/demo/reset` | 重建演示代理（仅演示模式） |
 | GET | `/api/files?path=` | 列出工作区目录 |
-| GET | `/api/files/search?q=` | 基于缓存索引的路径搜索；返回 `{files, truncated}` |
+| GET | `/api/files/search?q=&cursor=` | 每页 40 条，`next` 作为下一页游标。`truncated` 表示有目录无法读取 |
 | GET | `/api/files/content?path=` | 文本预览（≤ 600 KiB） |
 | GET | `/api/fs/browse?path=` | 添加工作区文件夹选择器的目录列表：`{path, parent, home, roots, entries, truncated}`（默认主目录） |
 | POST | `/api/extension/respond` | `{id, value?}` / `{id, confirmed?}` / `{id, cancelled: true}` |
+| POST | `/api/terminal/pty` | `{cwd, cols, rows}` 打开 NDJSON 流，`{id, data}` 写入，`{id, cols, rows}` 调整大小 |
 | POST | `/api/terminal/session` | `{cwd?}` 创建持久终端会话 → `{id, cwd, shell}` |
 | POST | `/api/terminal` | `{sessionId?, command, cwd?}` 在会话的持久 shell 中执行命令（NDJSON：start / out / exit） |
 | POST | `/api/terminal/interrupt` | `{sessionId}` 中断运行中的命令（杀掉 shell 进程树，下一条命令重新拉起） |
@@ -120,7 +147,7 @@ SSE 事件：`snapshot`（完整状态）、`agent`（pi 会话原始事件）�
 
 ### 运行策略
 
-pi 本身没有内置权限系统。Web 层增加了一套实用策略：
+工作台为每个工作区提供以下运行策略。
 
 - **完全权限** — 不做额外限制，全部放行。
 - **计划模式** — 在提示词前加一段指令，要求先给出方案。
@@ -153,6 +180,8 @@ cd metis
 sudo bash deploy/vps-setup.sh --domain pi.example.com --dry-run
 sudo bash deploy/vps-setup.sh --domain pi.example.com
 ```
+
+使用 `--mode lite` 可手动选档，默认 `--mode auto`。预演会输出 systemd 服务组限额，包含 pi 和终端子进程。安装时按检测内存的 65% 设置 `MemoryHigh`、80% 设置 `MemoryMax`，按 CPU 总量的 85% 设置 `CPUQuota`。达到硬上限时进程可能被终止。更改 VPS 配置后应重新生成限额。已运行的服务需要在任务结束后执行 `sudo systemctl restart pi-web` 才会应用更新。直接运行 `npm start` 不会设置系统级限额。
 
 替换示例域名。脚本在 `/opt/pi-web` 克隆或更新代码，创建 `piweb` 服务账户，写入 systemd 单元并检查 `/api/health`。重复执行会重写配置，保留已有的非空令牌文件。可用 `--pi-bin` 指定 pi 路径，或用 `--no-nginx` 跳过反向代理配置。
 
@@ -203,10 +232,13 @@ location / {
 | `PI_WEB_AUTH` | `1` | 设为 `0` 关闭鉴权（仅回环地址） |
 | `PI_WEB_ALLOWED_HOSTS` | 未设置 | 逗号分隔的 Host 白名单，公网部署强烈建议设置 |
 | `PI_WEB_COOKIE_SECURE` | `auto` | 鉴权 cookie 的 Secure 标志；`1`/`0` 强制覆盖，`auto` 跟随 `X-Forwarded-Proto` |
-| `PI_WEB_FILE_INDEX_MAX` | `200000` | 文件索引的最大条目数 |
-| `PI_WEB_FILE_INDEX_TTL_MS` | `10000` | 文件搜索索引缓存时间 |
-| `PI_WEB_TERMINAL_MAX_SESSIONS` | `16` | 终端会话最大并发数 |
-| `PI_WEB_TERMINAL_IDLE_MS` | `1800000` | 空闲终端会话超时 |
+| `PI_WEB_MODE` | `auto` | `auto`, `lite`, `standard`, `performance` |
+| `PI_WEB_WORKER_IDLE_MS` | 按模式 | 断开连接的并行会话空闲超时，单位毫秒 |
+| `PI_WEB_MAX_WORKERS` | 按模式 | 并行会话上限，0 禁用，最多 8 个 |
+| `PI_WEB_FILE_INDEX_MAX` | 按模式 | 缓存的文件和目录条目上限，不限制搜索范围 |
+| `PI_WEB_FILE_INDEX_TTL_MS` | 按模式 | 文件搜索索引缓存时间 |
+| `PI_WEB_TERMINAL_MAX_SESSIONS` | 按模式 | 终端会话最大并发数 |
+| `PI_WEB_TERMINAL_IDLE_MS` | 按模式 | 空闲终端会话超时 |
 | `PI_WEB_SSE_HEARTBEAT_MS` | `20000` | SSE 保活间隔 |
 
 pi 解析顺序：`PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `PATH` 上的 `pi`。
@@ -219,6 +251,10 @@ pi 解析顺序：`PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `PATH` �
 │   ├── server.ts      HTTP、SSE、路由、hub 状态、终端流式输出
 │   ├── pi-bridge.ts   pi --mode rpc 子进程 + JSONL 分帧 + 命令关联
 │   ├── sessions.ts    会话目录扫描与摘要
+│   ├── resources.ts
+│   ├── run-state.ts
+│   ├── file-search.ts
+│   ├── pty.ts
 │   └── demo-agent.ts  记录结构一致的脚本化演示代理
 ├── public/
 │   ├── index.html
@@ -241,15 +277,12 @@ npm run check
 node --test test/*.test.js
 ```
 
-使用 `npm run dev` 启动监听模式，服务端源码变化时自动重启。测试覆盖工作区生命周期、历史恢复和演示消息队列。
+`npm run dev` 在服务端源码变化时重启服务。测试使用模拟 RPC 进程验证重连、并行会话和状态恢复。缺少 `node-pty` 时交互终端测试会跳过。
 
 ## 已知限制
 
-- 每个服务实例只维护一个 pi 进程；切换会话使用 `switch_session`，而不是进程池。真实 pi 模式下，在另一个工作区新建会话会在该目录重启 pi，并恢复之前的模型与思考等级（原内存中的会话会先被关闭）；切到属于其他工作区的会话则留在同一个 pi 进程内，由它切换到该会话的目录。
-- 对话视图在收到快照时会整篇重渲染，只对运行中的 live 消息做局部更新；超长会话（>1000 条目）仍可能变慢。轨迹视图只渲染最新 200 条匹配条目，更早的按需加载，泳道刻度尺会把条目合并成最多约 200 段。
-- 运行中的思考/工具输出只存在客户端；服务端始终以 `get_entries` 为准。
-- 扩展对话框（`confirm` / `select` / `input` / `editor`）可以在浏览器中应答；`setStatus` / `setWidget` 仍被忽略，pi 自身在 RPC 模式下的限制（`custom()` 等）依然存在。
-- 文件搜索使用缓存索引（默认最多 200,000 项、10 秒 TTL）；超出上限的文件无法搜到，界面会给出截断提示。工作区更大时可调高 `PI_WEB_FILE_INDEX_MAX` 或调整 `PI_WEB_FILE_INDEX_TTL_MS`。
-- 终端基于管道而不是 PTY：`vim`、`htop` 这类全屏交互程序以及需要控制台的程序无法工作，交互式行提示可能会吞掉哨兵行。`Ctrl+C` 会杀掉 shell 进程树（Windows 上通过 `taskkill /T /F`），下一条命令会在上次已知工作目录重新拉起 shell，因此环境变量改动不会在中断后保留。正常命令之间共享持久 shell 状态；关闭标签、重启会话，或超过限制（最多 16 个会话、空闲 30 分钟）都会杀掉 shell。Tab 补全最多返回 500 个候选，单条命令的输出保留最新 4,000 行。
-- 正常启动必须连接 pi RPC。pi 进程意外退出时，服务会停止，请重新启动工作台。只有显式指定 `--demo` 或 `PI_WEB_DEMO=1` 才会进入演示模式。
-- 服务以你的用户权限执行 shell 命令。访问令牌能保护远程访问，但它不是沙箱；需要真正隔离时请使用容器或虚拟机。
+- 正常启动仍需可用的 pi RPC。服务重启后，内存中的运行状态、并行进程和演示会话不会恢复。单个工具的实时快照按轻量、标准、性能模式分别保留最近 20,000、50,000、100,000 个字符。
+- 对话滚动窗口最多保留 100 个消息组，轨迹初始显示 200 条匹配记录，更早的按需加载。完整快照仍包含历史条目，超长会话会增加传输和解析时间。
+- 文件搜索按目录缓存，最多监听 512 个目录，其余依赖缓存过期。超出缓存预算的目录会重新扫描。隐藏目录和构建产物等仍按忽略规则过滤。
+- 扩展支持受 pi RPC 协议限制，无法执行任意自定义终端界面。内置终端使用管道，全屏程序请使用交互终端。
+- 服务面向单用户。不同进程共享操作系统权限，访问令牌和运行策略不提供系统隔离。只在可信项目中执行命令。

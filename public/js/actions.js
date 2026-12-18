@@ -1,7 +1,7 @@
 // User actions: session lifecycle, model/thinking selection, menus, dialogs.
 import { openHistory } from "./history.js";
-import { api } from "./api.js";
-import { clearDraft, focusComposer, insertText, openRawMessage, openSearch } from "./chat.js";
+import { api, workerId } from "./api.js";
+import { revealMessage, clearDraft, focusComposer, insertText, openRawMessage, openSearch } from "./chat.js";
 import { ctx } from "./context.js";
 import { icon } from "./icons.js";
 import { closeFloatingSidebar, floatingRail } from "./panels.js";
@@ -75,6 +75,7 @@ export const actions = {
 		if (floatingRail.matches && !store.ui.railCollapsed) toggleRail();
 		this.setTab("chat");
 		requestAnimationFrame(() => {
+			revealMessage(id);
 			const node = [...document.querySelectorAll("[data-entry-id]")].find((item) => item.dataset.entryId === String(id));
 			if (!node) return;
 			const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -417,8 +418,12 @@ export const actions = {
 	},
 
 	async applyPolicy(policy) {
-		setPolicy(policy);
-		await api.setPolicy(policy).catch(() => {});
+		const cwd = store.workspace.cwd;
+		try {
+			await api.setPolicy(policy, cwd);
+			if (store.workspace.cwd !== cwd) return;
+			setPolicy(policy);
+		} catch (error) { return toastError(error); }
 		ctx.render.header();
 		ctx.render.composer();
 		ctx.render.sidebar();
@@ -514,7 +519,7 @@ export const actions = {
 			anchor,
 			[
 				{ label: "搜索当前会话", icon: "search", onClick: () => this.openSearch() },
-				{ label: "移入回收站", icon: "trash", danger: true, disabled: store.running ||
+				{ label: "移入回收站", icon: "trash", danger: true, disabled: Boolean(workerId) || store.running ||
 					!store.sessions.some(item => item.id === store.state.sessionId), onClick: () => this.deleteSession() },
 				{ label: "重命名会话", icon: "pencil", onClick: () => void this.renameSession() },
 				{ label: "导出为 HTML", icon: "download", onClick: () => void this.exportHtml() },
@@ -529,14 +534,60 @@ export const actions = {
 		);
 	},
 
+	openWorkers() {
+		const list = el("div", { class: "history-list" });
+		let busy = false;
+		const update = async body => {
+			if (busy) return;
+			busy = true;
+			try {
+				const { workers, limit, lowMemory } = await api.workers(body);
+				const reason = !limit ? "当前配置已关闭并行会话" : lowMemory ? "内存不足，暂时无法新建并行会话" :
+					workers.length >= limit ? "并行会话已达上限" : "";
+				create.disabled = !!reason || !store.workspace.cwd;
+				create.title = reason;
+				list.replaceChildren(...workers.map((w, i) => {
+					const status = w.recovery || (w.pending ? "等待确认" : w.running ? "运行中" : w.cwd ? "空闲" : "正在启动");
+					return el("div", { class: "history-item" }, [
+						el("span", {}, [
+							el("strong", { text: w.name || "并行会话 " + (i + 1) }),
+							el("small", { text: status + " · " + w.cwd }),
+						]),
+						el("a", { class: "btn", text: "打开", target: "_blank", rel: "noopener", href: "/?worker=" + w.id }),
+						el("button", { class: "btn", text: w.running ? "停止" : "关闭", disabled: !w.cwd,
+							onclick: () => update({ id: w.id, action: w.running ? "abort" : "close" }) }),
+					]);
+				}));
+				if (reason) list.append(el("p", { text: reason }));
+				else if (!workers.length) list.append(el("p", { text: "暂无并行会话。新建后点击“打开”，在独立标签中发送任务。" }));
+			} catch (error) { toastError(error); }
+			finally { busy = false; }
+		};
+		const create = el("button", { class: "btn primary", text: "在当前工作区新建", disabled: true,
+			onclick: () => update({ action: "start", cwd: store.workspace.cwd }) });
+		openModal({
+			title: "并行会话",
+			subtitle: "关闭标签后任务继续运行。断开连接的空闲会话会自动回收。",
+			content: list,
+			footer: [
+				el("button", { class: "btn", text: "刷新", onclick: () => update() }),
+				create,
+			],
+		});
+		void update();
+	},
+
 	openMoreMenu(anchor) {
 		openMenu(
 			anchor,
 			[
-				{ label: "会话管理", icon: "clock", onClick: () => this.openHistory("all") },
-				{ label: "已归档", icon: "archive", onClick: () => this.openHistory("archive") },
-				{ label: "回收站", icon: "trash", onClick: () => this.openHistory("trash") },
-				"separator",
+				...(workerId ? [] : [
+					{ label: "并行会话", icon: "layers", onClick: () => this.openWorkers() },
+					{ label: "会话管理", icon: "clock", onClick: () => this.openHistory("all") },
+					{ label: "已归档", icon: "archive", onClick: () => this.openHistory("archive") },
+					{ label: "回收站", icon: "trash", onClick: () => this.openHistory("trash") },
+					"separator",
+				]),
 				{ label: "文件浏览", icon: "folder", hint: "Ctrl+Shift+F", onClick: () => void this.openWorkspaceFiles() },
 				{ label: "终端", icon: "terminal", hint: "Ctrl+`", onClick: () => openRailTab("terminal") },
 				"separator",
@@ -698,7 +749,7 @@ export const actions = {
 					}),
 				),
 			),
-			el("div", { class: "rail-section-head", text: "运行策略" }),
+			el("div", { class: "rail-section-head", text: "当前工作区的运行策略" }),
 			el("div", { class: "thinking-row" },
 				["full", "plan", "readonly"].map((value) =>
 					el("button", {
@@ -706,8 +757,7 @@ export const actions = {
 						type: "button",
 						text: policyLabel(value),
 						onclick: () => {
-							void this.applyPolicy(value);
-							syncSettingsChips();
+							void this.applyPolicy(value).then(syncSettingsChips);
 						},
 					}),
 				),

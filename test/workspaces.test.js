@@ -86,14 +86,18 @@ test("workspace lifecycle, active deletion, undo and restart", { timeout: 30000 
 	await rm(paths[0]);
 	assert.equal((await api("session/restore", { paths: removed.moved })).sessions.length, 2);
 	assert.equal(await readFile(paths[0], "utf8"), original);
+	await api("policy", { policy: "readonly", cwd: a });
+	assert.equal((await api("bootstrap")).policy, "readonly");
 	await api("preferences", { preferred: b });
 	assert.equal((await start()).workspace.cwd, b);
+	assert.equal((await api("bootstrap")).policy, "full");
 	await api("preferences", { startup: "choose" });
 	assert.equal((await start()).workspace.cwd, "");
 	await api("session/new", { workspace: a });
 	await api("preferences", { startup: "resume" });
 	const resumed = await start();
 	assert.equal(resumed.workspace.cwd, a);
+	assert.equal(resumed.policy, "readonly");
 	assert.ok(resumed.state.args.includes("--continue"));
 	await api("session/switch", { path: paths[0] });
 	assert.deepEqual((await start()).state.args.slice(-2), ["--session", paths[0]]);

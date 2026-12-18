@@ -6,7 +6,7 @@ Metis brings the pi coding agent to your browser. Manage workspaces and sessions
 
 ## Quick start
 
-Use Node.js 22.19 or later. Node runs the TypeScript server directly, with no build step or npm runtime dependencies.
+Use Node.js 22.19 or later. The base workspace runs without a build or npm install. Run `npm ci` for the optional interactive terminal.
 
 ```bash
 git clone https://github.com/UltraAIBrain/metis.git
@@ -35,6 +35,28 @@ On first launch the workspace defaults to the launch directory. Set `PI_WEB_CWD`
 
 **Clear history affects all configured, available workspaces, including archived sessions.** Stop running tasks first. Undo a move to trash within eight seconds or restore from trash later. Live session files stay in place with a `.jsonl.pi-trash-…` suffix. Restore refuses to overwrite an existing file.
 
+### Runtime profiles and small VPS deployments
+
+The default `PI_WEB_MODE=auto` selects a profile at startup using the visible memory limit and available CPU capacity. Transient load changes do not switch profiles. Open 会话信息 → 服务器资源 to see the active profile, host CPU load, available memory, free workspace disk space and concurrency usage. The visible panel refreshes about every five seconds.
+
+| Profile | Extra workers | Terminals | Terminal / worker idle minutes | Cached entries / TTL seconds | Concurrent searches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `lite` | 0 | 2 | 5 / 10 | 10,000 / 30 | 1 |
+| `standard` | 1–2 | 6 | 15 / 30 | 75,000 / 15 | 2 |
+| `performance` | 3 | 16 | 30 / 60 | 200,000 / 10 | 3 |
+
+Auto selects lite below 1.5 GiB or 0.75 CPU cores, performance at 6 GiB or more with at least 3 cores, and standard otherwise. Standard allows one extra worker below 3 GiB or 1.5 cores. Service quotas can reduce detected capacity below the advertised VPS size.
+
+On Linux, use `PI_WEB_MODE=lite npm start` to force lite. Individual environment overrides take precedence over profile defaults. Below 15% memory headroom (threshold clamped to 128–384 MiB), new workers and terminal processes are paused and the search cache is released. Every 30 seconds the server checks idle resources. Automatic worker cleanup only closes disconnected sessions without running tasks, pending confirmations or active terminals. Reclaiming a demo worker discards its in-memory data.
+
+### Parallel sessions and recovery
+
+In the main window, open 更多 → 并行会话, create a session in the current workspace and click 打开. Each worker gets a separate pi process, session and event stream. You can switch workspaces in the main window while workers run. Closing a browser tab leaves the worker running. Refresh the list to inspect status, stop tasks and close workers. Close workers before removing workspaces or moving sessions to or from trash.
+
+Run policies persist per workspace. Windows in the same workspace share policies and files. Avoid concurrent edits to the same file. Switching to read-only closes its terminals but cannot retract commands already sent to the model.
+
+After a refresh or network interruption, the browser restores streaming text, thinking, tool output and queued messages from server memory. If pi exits unexpectedly, the server tries to reconnect up to three times per minute using the known session file when available. Retry manually if needed. Check the task before continuing. Interrupted commands are never automatically resubmitted.
+
 ### Conversation and trace
 
 - **Conversation (对话)** streams replies, Markdown, thinking and collapsible tool calls. Copy a message, quote it in the composer or jump to its trace entry. Use the down arrow to return to the latest message.
@@ -45,7 +67,8 @@ On first launch the workspace defaults to the launch directory. Set `PI_WEB_CWD`
 
 - **Files (文件浏览)** combines a folder tree and workspace search. Click to expand a folder or double-click to enter it. In search, use the arrow keys to select a result, Enter to insert `@path` and Esc to return to the tree. Switching workspaces resets the tree, search and preview tabs.
 - **File previews** open text files up to 600 KiB in separate tabs. Toggle source (源码) and preview (预览) for Markdown, JSON/JSONC, CSV/TSV, HTML and SVG. Tables show up to 300 rows and 40 columns. 复制路径 copies the absolute path. 插入引用 adds a workspace-relative `@path` to the composer.
-- **终端** — a real-terminal-style pane backed by a persistent shell session per tab. The prompt (`cwd ❯`) sits inline in the scrollback and follows the shell's live working directory; `cd`/`pushd` persist between commands. Streamed output interprets ANSI colors, carriage-return overwrites (progress bars), backspaces and tabs. Keys: ↑/↓ walk history, Tab completes commands from `PATH` and workspace paths, `Ctrl+C` interrupts the running command (kills the shell process tree, then restarts a shell in the last known directory) or cancels the current line, `Ctrl+L` clears the screen, and `Ctrl+A/E/U/K/W/D` edit the line readline-style. Typing continues while a command runs and Enter queues the next command; the tab shows a running dot and the status shows the queue count. Toolbar buttons clear the screen and restart the session. A terminal that has not run a command yet follows a workspace switch automatically; one with history keeps its shell (use restart to move it).
+- **Built-in terminal (终端)** uses a persistent shell. Use the arrow keys for history, Tab for completion and `Ctrl+L` to clear. Interrupting a running command with `Ctrl+C` ends the shell process tree. The next command starts a new shell.
+- **Interactive terminal (交互终端)** requires `npm ci` in the repository root. Open it from the terminal toolbar, verify the path and click 启动终端. It uses `node-pty` and xterm.js for interactive prompts and full-screen applications. Closing the page, changing workspaces or reaching the idle timeout ends the session. The built-in terminal remains available if the native module is unavailable.
 - **会话信息** — token/cost/context tiles, message & tool counters, cache reads/writes, environment info, and quick actions (export HTML, compact context, rename, settings).
 
 ### Appearance and shortcuts
@@ -65,7 +88,7 @@ Choose a light or dark theme in Settings (设置). Font sizes range from 80% to 
 
 After login, append `?rail=files`, `?rail=terminal` or `?rail=info` to open a tool, or `?rail=none` to collapse the panel.
 
-Extension UI dialogs (`confirm`, `select`, `input`, `editor`) open as modals and their answers are sent back to pi. `notify` becomes a toast, `setTitle` updates the document title, and `set_editor_text` replaces the composer contents. `setStatus` and `setWidget` are accepted but not rendered.
+Extension UI dialogs (`confirm`, `select`, `input`, `editor`) open as modals and their answers are sent back to pi. `notify` becomes a toast, `setTitle` updates the document title, and `set_editor_text` replaces the composer contents. `setStatus` and `setWidget` appear as plain text around the composer.
 
 ## How it talks to pi
 
@@ -82,6 +105,9 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | GET | `/api/bootstrap` | state, entries, stats, models, commands, sessions, workspace |
 | POST | `/api/bootstrap` | force a full re-read |
 | GET | `/api/events` | SSE stream |
+| GET | `/api/resources` | Current profile, capacity and usage |
+| GET, POST | `/api/workers` | List workers or send `{action: "start", cwd}`, `{action: "abort", id}` or `{action: "close", id}` |
+| POST | `/api/reconnect` | Retry a failed pi connection |
 | POST | `/api/prompt` | `{text, images?, policy?, behavior?}` |
 | POST | `/api/abort` | abort the active run |
 | POST | `/api/queue/clear` | drop steering/follow-up messages |
@@ -106,10 +132,11 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | GET | `/api/export/download?file=` | download an exported HTML as an attachment |
 | POST | `/api/demo/reset` | rebuild the seeded demo agent (demo mode only) |
 | GET | `/api/files?path=` | list a workspace directory |
-| GET | `/api/files/search?q=` | path search over a cached workspace index; returns `{files, truncated}` |
+| GET | `/api/files/search?q=&cursor=` | 40 results per page. Pass `next` as the cursor. `truncated` indicates unreadable directories |
 | GET | `/api/files/content?path=` | text preview (<= 600 KiB) |
 | GET | `/api/fs/browse?path=` | folder-only listing for the add-workspace picker: `{path, parent, home, roots, entries, truncated}` (defaults to the home directory) |
 | POST | `/api/extension/respond` | `{id, value?}` / `{id, confirmed?}` / `{id, cancelled: true}` |
+| POST | `/api/terminal/pty` | `{cwd, cols, rows}` opens an NDJSON stream, `{id, data}` writes input, `{id, cols, rows}` resizes |
 | POST | `/api/terminal/session` | `{cwd?}` create a persistent terminal session → `{id, cwd, shell}` |
 | POST | `/api/terminal` | `{sessionId?, command, cwd?}` run a command in the session's persistent shell (NDJSON: start / out / exit) |
 | POST | `/api/terminal/interrupt` | `{sessionId}` interrupt the running command (kills the shell tree; next command respawns it) |
@@ -120,7 +147,7 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 
 ### Run policy
 
-pi itself has no built-in permission system. The web layer adds a practical policy:
+The workspace supports these run policies.
 
 - **完全权限** — no changes, everything runs.
 - **计划模式** — prefixes the prompt with an instruction to propose a plan first.
@@ -153,6 +180,8 @@ cd metis
 sudo bash deploy/vps-setup.sh --domain pi.example.com --dry-run
 sudo bash deploy/vps-setup.sh --domain pi.example.com
 ```
+
+Use `--mode lite` to override `--mode auto`. The dry run prints systemd limits for the service, including pi and terminal subprocesses. Installation sets `MemoryHigh` at 65% of detected RAM, `MemoryMax` at 80%, and `CPUQuota` at 85% of CPU capacity. Processes can be terminated at the hard limit. Regenerate limits after resizing the VPS. For an already running service, finish active tasks before applying updates with `sudo systemctl restart pi-web`. Direct `npm start` does not impose system limits.
 
 Replace the example domain. The script clones or updates the code in `/opt/pi-web`, creates the `piweb` account, writes the systemd unit and checks `/api/health`. Reruns rewrite configuration and keep an existing nonempty token file. Use `--pi-bin` to specify pi or `--no-nginx` to skip proxy configuration.
 
@@ -203,10 +232,13 @@ location / {
 | `PI_WEB_AUTH` | `1` | `0` disables auth (loopback only) |
 | `PI_WEB_ALLOWED_HOSTS` | unset | comma-separated Host allowlist; strongly recommended on a public bind |
 | `PI_WEB_COOKIE_SECURE` | `auto` | `1`/`0` override for the auth cookie Secure flag; `auto` follows `X-Forwarded-Proto` |
-| `PI_WEB_FILE_INDEX_MAX` | `200000` | maximum indexed workspace entries |
-| `PI_WEB_FILE_INDEX_TTL_MS` | `10000` | file-search index cache lifetime |
-| `PI_WEB_TERMINAL_MAX_SESSIONS` | `16` | maximum concurrent terminal sessions |
-| `PI_WEB_TERMINAL_IDLE_MS` | `1800000` | idle terminal session timeout |
+| `PI_WEB_MODE` | `auto` | `auto`, `lite`, `standard`, `performance` |
+| `PI_WEB_WORKER_IDLE_MS` | profile | Idle timeout for disconnected workers in milliseconds |
+| `PI_WEB_MAX_WORKERS` | profile | Extra worker limit, 0 disables workers, maximum 8 |
+| `PI_WEB_FILE_INDEX_MAX` | profile | Maximum cached entries, independent of search coverage |
+| `PI_WEB_FILE_INDEX_TTL_MS` | profile | file-search index cache lifetime |
+| `PI_WEB_TERMINAL_MAX_SESSIONS` | profile | maximum concurrent terminal sessions |
+| `PI_WEB_TERMINAL_IDLE_MS` | profile | idle terminal session timeout |
 | `PI_WEB_SSE_HEARTBEAT_MS` | `20000` | SSE keepalive interval |
 
 pi resolution order: `PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `pi` on `PATH`.
@@ -219,6 +251,10 @@ pi resolution order: `PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `pi` o
 │   ├── server.ts      HTTP, SSE, routes, hub state, terminal streaming
 │   ├── pi-bridge.ts   pi --mode rpc subprocess + JSONL framing + command correlation
 │   ├── sessions.ts    session directory scanning and summaries
+│   ├── resources.ts
+│   ├── run-state.ts
+│   ├── file-search.ts
+│   ├── pty.ts
 │   └── demo-agent.ts  scripted stand-in with the same record shapes
 ├── public/
 │   ├── index.html
@@ -241,15 +277,12 @@ npm run check
 node --test test/*.test.js
 ```
 
-Use `npm run dev` to restart on server source changes. Tests cover the workspace lifecycle, history restoration and demo message queues.
+`npm run dev` restarts the server on source changes. Tests use a fixture RPC process to verify reconnects, parallel sessions and live state. The interactive terminal test skips if `node-pty` is unavailable.
 
 ## Limitations
 
-- One pi process per server instance; switching sessions uses `switch_session` rather than a pool. In live mode, starting a session in another workspace restarts pi in that folder, restoring the previous model and thinking level (the previous in-memory session is closed first); switching to a session owned by another workspace stays in the same pi process, which rebinds to that session's directory.
-- The transcript is fully re-rendered on snapshots and patched only for the live message; very long sessions (>1k entries) can still feel heavy. The trajectory view renders the newest 200 matching rows and loads earlier rows on demand, and its lane ruler merges rows into at most about 200 segments.
-- In-progress thinking/tool output is client-side; the server treats `get_entries` as the source of truth.
-- Extension dialogs (`confirm` / `select` / `input` / `editor`) are answered in the browser; `setStatus` / `setWidget` are ignored, and RPC-mode limitations of pi itself still apply (`custom()` etc.).
-- File search keeps a cached workspace index (200,000 entries by default, 10 s TTL); entries beyond the cap are not searchable and the UI shows a truncation warning. Raise `PI_WEB_FILE_INDEX_MAX` or tune `PI_WEB_FILE_INDEX_TTL_MS` for larger workspaces.
-- The terminal is pipe-based, not a PTY: full-screen TUIs (`vim`, `htop`) and programs that require a console will not work, and interactive line prompts may consume the sentinel line. `Ctrl+C` kills the shell process tree (on Windows via `taskkill /T /F`) and the next command starts a fresh shell in the last known working directory, so environment changes do not survive an interrupt. Normal commands share persistent shell state; closing the tab, restarting the session, or exceeding the limits (16 sessions, 30 minutes idle) kills the shell. Tab completion lists at most 500 candidates and a command's output keeps the newest 4,000 lines.
-- Normal startup requires a working pi RPC connection. If pi exits unexpectedly, restart the server. Demo mode requires an explicit `--demo` or `PI_WEB_DEMO=1`.
-- The server executes shell commands with your user privileges. Token auth protects remote access, but it is not a sandbox; use a container or VM for real isolation.
+- Live startup still requires pi RPC. In-memory runs, workers and demo sessions do not survive a server restart. Live snapshots retain the last 20,000, 50,000 or 100,000 characters per tool in lite, standard or performance mode.
+- The transcript window holds up to 100 message groups. The trace starts with 200 matches and loads earlier rows on demand. Full snapshots still transfer the history, so very long sessions cost more to transfer and parse.
+- Directory caching watches up to 512 directories and uses expiry elsewhere. Uncached directories are scanned again. Ignore rules still exclude most hidden paths and build outputs.
+- Extensions remain limited to the pi RPC protocol. Arbitrary custom terminal interfaces are unsupported. Use the interactive terminal for full-screen programs.
+- This is a single-user service. Processes share OS permissions. Access tokens and run policies do not provide system isolation. Run commands only in trusted projects.

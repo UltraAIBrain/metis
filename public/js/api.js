@@ -1,6 +1,12 @@
 // HTTP + SSE client for the local pi web server.
 
+export const workerId = new URLSearchParams(location.search).get("worker");
+export function scoped(path) {
+	return workerId ? path + (path.includes("?") ? "&" : "?") + "worker=" + encodeURIComponent(workerId) : path;
+}
+
 async function request(path, options = {}) {
+	path = scoped(path);
 	const response = await fetch(path, {
 		headers: { "content-type": "application/json" },
 		...options,
@@ -18,7 +24,12 @@ async function request(path, options = {}) {
 	return payload;
 }
 
+const searches = new Map();
+
 export const api = {
+	resources: () => request("/api/resources"),
+	workers: body => request("/api/workers", body ? { method: "POST", body: JSON.stringify(body) } : {}),
+	reconnect: () => request("/api/reconnect", { method: "POST", body: "{}" }),
 	bootstrap: () => request("/api/bootstrap"),
 	refresh: () => request("/api/bootstrap", { method: "POST", body: "{}" }),
 	prompt: (body) => request("/api/prompt", { method: "POST", body: JSON.stringify(body) }),
@@ -42,10 +53,19 @@ export const api = {
 	renameSession: (name) => request("/api/session/rename", { method: "POST", body: JSON.stringify({ name }) }),
 	compact: () => request("/api/compact", { method: "POST", body: "{}" }),
 	exportHtml: () => request("/api/export", { method: "POST", body: "{}" }),
-	setPolicy: (policy) => request("/api/policy", { method: "POST", body: JSON.stringify({ policy }) }),
+	setPolicy: (policy, cwd) => request("/api/policy", { method: "POST", body: JSON.stringify({ policy, cwd }) }),
 	respondExtension: (body) => request("/api/extension/respond", { method: "POST", body: JSON.stringify(body) }),
 	files: (path) => request(`/api/files?path=${encodeURIComponent(path ?? ".")}`),
-	searchFiles: (query) => request(`/api/files/search?q=${encodeURIComponent(query)}`),
+	searchFiles: async (query, cursor = "", source = "tree") => {
+		searches.get(source)?.abort();
+		const controller = new AbortController();
+		searches.set(source, controller);
+		try {
+			return await request("/api/files/search?" + new URLSearchParams({ q: query, cursor }), { signal: controller.signal });
+		} finally {
+			if (searches.get(source) === controller) searches.delete(source);
+		}
+	},
 	fileContent: (path) => request(`/api/files/content?path=${encodeURIComponent(path)}`),
 	browseFolders: (path) => request(`/api/fs/browse${path ? `?path=${encodeURIComponent(path)}` : ""}`),
 	terminalSession: (cwd) => request("/api/terminal/session", { method: "POST", body: JSON.stringify({ cwd: cwd ?? "" }) }),
@@ -62,7 +82,7 @@ export function connectEvents(handlers = {}) {
 	let closed = false;
 
 	const open = () => {
-		source = new EventSource("/api/events");
+		source = new EventSource(scoped("/api/events"));
 		source.addEventListener("open", () => {
 			retry = 0;
 			handlers.onOpen?.();
@@ -85,9 +105,20 @@ export function connectEvents(handlers = {}) {
 		source.addEventListener("extension_ui_resolved", (event) => {
 			handlers.onExtensionResolved?.(JSON.parse(event.data));
 		});
-		source.onerror = () => {
+		source.onerror = async () => {
 			source?.close();
 			if (closed) return;
+			if (workerId) {
+				try {
+					const response = await fetch(scoped("/api/bootstrap"));
+					if (response.status === 410) {
+						closed = true;
+						handlers.onDisconnect?.();
+						handlers.onNotice?.({ level: "info", text: "并行会话已关闭，请返回主窗口。" });
+						return;
+					}
+				} catch { /* reconnect when the network returns */ }
+			}
 			retry = Math.min(retry + 1, 6);
 			handlers.onDisconnect?.(retry);
 			setTimeout(open, Math.min(1000 * 2 ** retry, 8000));
@@ -104,7 +135,7 @@ export function connectEvents(handlers = {}) {
 }
 
 export async function runTerminal(command, sessionId, { onStart, onOutput, onExit } = {}) {
-	const response = await fetch("/api/terminal", {
+	const response = await fetch(scoped("/api/terminal"), {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify({ command, sessionId: sessionId ?? "" }),

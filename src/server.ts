@@ -10,6 +10,11 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, relative, reso
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import { spawn, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { closePtys, countPtys, sizeOf, streamPty, writePty } from "./pty.ts";
+import { configure, resourceStats, underPressure } from "./resources.ts";
+import { FileSearch } from "./file-search.ts";
+import { RunState } from "./run-state.ts";
 import { DemoAgent } from "./demo-agent.ts";
 import { type LaunchSpec, type PiRecord, PiBridge, resolvePiLaunch } from "./pi-bridge.ts";
 import { listSessions, moveSessions, sessionsRoot, type SessionSummary } from "./sessions.ts";
@@ -39,15 +44,15 @@ const TOKEN_FILE = String(process.env.PI_WEB_TOKEN_FILE ?? "").trim();
 const AUTH_TOKEN = initialAuthToken();
 const AUTH_COOKIE = FORCE_DEMO ? "pi_web_demo_" + PORT : "pi_web_auth";
 const COOKIE_SECURE_MODE = String(process.env.PI_WEB_COOKIE_SECURE ?? "auto").trim().toLowerCase();
-const FILE_INDEX_TTL_MS = envNumber("PI_WEB_FILE_INDEX_TTL_MS", 10_000, 1_000, 600_000);
-const TERMINAL_MAX_SESSIONS = envNumber("PI_WEB_TERMINAL_MAX_SESSIONS", 16, 1, 256);
-const TERMINAL_IDLE_MS = envNumber("PI_WEB_TERMINAL_IDLE_MS", 30 * 60_000, 60_000, 24 * 60 * 60_000);
+const resources = configure();
+const TERMINAL_MAX_SESSIONS = resources.terminals;
+const TERMINAL_IDLE_MS = resources.terminalIdle;
 const SSE_HEARTBEAT_MS = envNumber("PI_WEB_SSE_HEARTBEAT_MS", 20_000, 5_000, 120_000);
 
 type Json = Record<string, unknown>;
 
 function envNumber(name: string, fallback: number, min: number, max: number): number {
-	const raw = Number(process.env[name] ?? "");
+	const raw = Number(process.env[name] || fallback);
 	return Number.isFinite(raw) && raw >= min && raw <= max ? Math.floor(raw) : fallback;
 }
 
@@ -107,7 +112,7 @@ interface Metrics {
 	steps: number;
 }
 
-const sseClients = new Set<ServerResponse>();
+const requestHub = new AsyncLocalStorage<WorkspaceHub>();
 const log: string[] = [];
 
 // ---------------------------------------------------------------- workspaces
@@ -124,6 +129,8 @@ function workspaceKey(value: string): string {
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
+type Policy = "full" | "plan" | "readonly";
+const policies = new Map<string, Policy>();
 const workspaceNames = new Map<string, string>();
 
 let preferred = WORKSPACE;
@@ -143,6 +150,11 @@ function readAddedWorkspaces(): string[] {
 		}
 		const config = raw as Json;
 		if (config.version === 2) {
+			if (config.policies && typeof config.policies === "object") {
+				for (const [path, value] of Object.entries(config.policies)) {
+					if (value === "full" || value === "plan" || value === "readonly") policies.set(workspaceKey(path), value);
+				}
+			}
 			if (typeof config.preferred === "string") preferred = config.preferred;
 			if (typeof config.lastSession === "string") lastSession = config.lastSession;
 			if (typeof config.lastWorkspace === "string") lastWorkspace = config.lastWorkspace;
@@ -172,7 +184,7 @@ function writeAddedWorkspaces(): void {
 	const names: Record<string, string> = {};
 	for (const [key, value] of workspaceNames) names[key] = value;
 	const temp = WORKSPACE_CONFIG + "." + process.pid + ".tmp";
-	const config = { version: 2, workspaces: addedWorkspaces, names, preferred, lastWorkspace, lastSession, startup };
+	const config = { version: 2, workspaces: addedWorkspaces, names, policies: Object.fromEntries(policies), preferred, lastWorkspace, lastSession, startup };
 	writeFileSync(temp, JSON.stringify(config, null, 2) + "\n", "utf8");
 	renameSync(temp, WORKSPACE_CONFIG);
 }
@@ -229,23 +241,99 @@ function note(message: string, level: "info" | "warn" | "error" = "info"): void 
 	if (level !== "info") process.stderr.write(`${line}\n`);
 }
 
-function sendSse(event: string, data: unknown): void {
-	const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-	for (const client of sseClients) {
-		try {
-			client.write(payload);
-		} catch {
-			sseClients.delete(client);
+class WorkspaceHub {
+	readonly clients = new Set<ServerResponse>();
+	private congested = new WeakMap<ServerResponse, number>();
+	workerId = "";
+	lastActivity = Date.now();
+	requests = 0;
+	canRetire(now: number) {
+		return !!this.workerId && !!this.workspaceCwd && !this.requests && !this.running && !this.pendingCount &&
+			!this.clients.size && !this.sessionOpsInFlight && !this.reconnecting && !countPtys(this) &&
+			![...terminalSessions.values()].some(session => session.owner === this && session.run) &&
+			now - this.lastActivity >= resources.workerIdle;
+	}
+	sendSse(event: string, data: unknown): void {
+		if (!this.clients.size) return;
+		const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+		for (const client of this.clients) {
+			try {
+				// A stalled browser can recover from a snapshot instead of retaining an unbounded event queue.
+				if (client.writableLength > 4 * 1024 * 1024) {
+					const since = this.congested.get(client);
+					if (!since) this.congested.set(client, Date.now());
+					else if (Date.now() - since > 15000) {
+						this.clients.delete(client);
+						client.destroy();
+						continue;
+					}
+				} else this.congested.delete(client);
+				client.write(payload);
+			} catch {
+				this.clients.delete(client);
+			}
 		}
 	}
-}
+	get pendingCount() { return this.pendingUi.size; }
+	private stream = new RunState(resources.toolChars);
+	recovery = "";
+	private closed = false;
+	private failures: number[] = [];
+	private reconnecting = false;
 
-class WorkspaceHub {
+	private reconnect() {
+		if (this.closed || this.recovery || shuttingDown) return;
+		this.reconnecting = true;
+		const state = this.state;
+		const cwd = this.workspaceCwd;
+		const saved = this.sessions.find(s => s.id === state.sessionId)?.path;
+		this.agent = null;
+		this.running = false;
+		this.stopMetricsLoop();
+		this.cancelPendingExtensionUi("disconnected");
+		this.sessionEpoch++;
+		this.stream = new RunState(resources.toolChars);
+		this.recovery = "pi 已断开，正在重连。中断的任务不会自动重发。";
+		this.sendSse("snapshot", this.snapshot());
+		void this.enqueueSessionOp(async () => {
+			while (!this.closed && !this.agent) {
+				this.failures = this.failures.filter(t => Date.now() - t < 60000);
+				if (this.failures.length >= 3) break;
+				await new Promise(resolve => setTimeout(resolve, 500 * 2 ** this.failures.length));
+				if (this.closed) return;
+				this.failures.push(Date.now());
+				const path = typeof state.sessionFile === "string" ? state.sessionFile : saved;
+				if (path && !existsSync(path) && this.entries.length) break;
+				if (!await this.startBridge(this.launch, path && existsSync(path) ? ["--session", path] : [], cwd)) continue;
+				await this.restoreSelection(state);
+				await this.refreshBootstrap();
+			}
+		}).catch(error => note(String(error), "error")).finally(() => {
+			if (this.closed) return;
+			this.reconnecting = false;
+			this.recovery = this.agent ? "" : "pi 重连失败，请检查配置后重试";
+			this.sendSse("snapshot", this.snapshot());
+			if (this.agent) this.sendSse("notice", { level: "info", text: "pi 已重新连接，请确认中断的任务。" });
+		});
+	}
+
+	retry() {
+		if (this.agent || !this.recovery || this.reconnecting) return;
+		this.failures = [];
+		this.recovery = "";
+		this.reconnect();
+	}
+
 	readonly mode: "live" | "demo" = FORCE_DEMO ? "demo" : "live";
 	binary = "";
 	agent: PiBridge | DemoAgent | null = null;
 	/** Workspace of the active session; also the root for files, search and new terminals. */
-	workspaceCwd = "";
+	private cwd = "";
+	get workspaceCwd() { return this.cwd; }
+	set workspaceCwd(value: string) {
+		if (value !== this.cwd) closePtys(this);
+		this.cwd = value;
+	}
 	private demo: DemoAgent | null = null;
 	private launch: LaunchSpec | null = null;
 	state: Json = {};
@@ -255,7 +343,9 @@ class WorkspaceHub {
 	entries: unknown[] = [];
 	sessions: SessionSummary[] = [];
 	running = false;
-	policy: "full" | "readonly" | "plan" = "full";
+	get policy(): Policy {
+		return this.workspaceCwd ? policies.get(workspaceKey(this.workspaceCwd)) ?? "full" : "full";
+	}
 	private sessionEpoch = 0;
 	private sessionOpsInFlight = 0;
 	private sessionQueue: Promise<void> = Promise.resolve();
@@ -318,8 +408,7 @@ class WorkspaceHub {
 				onExit: ({ code }) => {
 					if (this.agent !== bridge) return;
 					note(`pi exited with code ${code ?? "null"}`, "error");
-					sendSse("notice", { level: "error", text: "pi 进程已退出，请重新启动工作台。" });
-					void shutdown(1);
+					this.reconnect();
 				},
 				onLog: (line) => note(`pi: ${line}`),
 			},
@@ -329,6 +418,7 @@ class WorkspaceHub {
 			await bridge.start();
 			const state = await bridge.command("get_state", {}, 12_000);
 			if (!state) throw new Error("pi did not answer get_state");
+			if (this.closed) { await bridge.dispose(); return false; }
 			this.agent = bridge;
 			this.binary = launch.label;
 			this.launch = launch;
@@ -347,6 +437,7 @@ class WorkspaceHub {
 		if (this.mode !== "demo") return;
 		this.sessionEpoch += 1;
 		this.cancelPendingExtensionUi("demo-reset");
+		this.stream = new RunState(resources.toolChars);
 		const previous = this.agent;
 		await previous?.dispose();
 		this.agent = this.demo = new DemoAgent({ cwd: this.workspaceCwd, onEvent: (record) => this.onAgentEvent(record) });
@@ -383,7 +474,7 @@ class WorkspaceHub {
 		if (epoch !== this.sessionEpoch) return;
 		if (state) this.state = state;
 		if (stats) this.stats = stats;
-		if (entries) this.entries = entries.entries ?? [];
+		if (entries && !this.running) this.entries = entries.entries?.slice() ?? [];
 		if (models) this.models = models.models ?? [];
 		if (commands) this.commands = commands.commands ?? [];
 		await this.refreshSessions();
@@ -404,7 +495,7 @@ class WorkspaceHub {
 		for (const ws of listWorkspaces()) {
 			if (ws.exists || trash) roots.set(workspaceKey(ws.cwd), ws.cwd);
 		}
-				const batches = await Promise.all(
+		const batches = await Promise.all(
 			[...roots.values()].map((cwd) =>
 				listSessions(cwd, { trash, limit: full ? Infinity : 80 }).catch(() => [] as SessionSummary[]),
 			),
@@ -422,11 +513,11 @@ class WorkspaceHub {
 		if (expectedEpoch !== this.sessionEpoch) return;
 		if (state) this.state = state;
 		if (stats) this.stats = stats;
-		if (entries) this.entries = entries.entries ?? [];
+		if (entries && !this.running) this.entries = entries.entries?.slice() ?? [];
 		await this.refreshSessions();
 		if (expectedEpoch !== this.sessionEpoch) return;
 		this.rememberWorkspace();
-		sendSse("snapshot", this.snapshot());
+		this.sendSse("snapshot", this.snapshot());
 	}
 
 	snapshot(): Json {
@@ -443,6 +534,11 @@ class WorkspaceHub {
 			commands: this.commands,
 			sessions: this.sessions,
 			running: this.running,
+			recovery: this.recovery,
+			canRetry: !!this.recovery && !this.reconnecting,
+			stream: this.running ? { live: this.stream.live, tools: [...this.stream.tools] } : null,
+			queue: this.stream.queue,
+			widgets: [...this.stream.widgets.values()],
 			metrics: this.metrics(),
 			policy: this.policy,
 			epoch: this.sessionEpoch,
@@ -478,6 +574,7 @@ class WorkspaceHub {
 
 	private onAgentEvent(record: PiRecord): void {
 		if (record.type === "extension_ui_request") {
+			if (record.method === "setWidget" || record.method === "setStatus") return this.handleExtensionUi(record);
 			if (this.sessionOpsInFlight > 0) {
 				// A dialog asked for by the old session must not block pi while we switch: cancel it.
 				const id = typeof record.id === "string" ? record.id : "";
@@ -492,6 +589,8 @@ class WorkspaceHub {
 		// Events emitted by the old session while a switch/new-session command is in flight
 		// belong to the epoch that was just replaced; dropping them keeps the new session clean.
 		if (this.sessionOpsInFlight > 0) return;
+		this.lastActivity = Date.now();
+		this.stream.update(record, this.entries);
 		switch (record.type) {
 			case "agent_start":
 				this.running = true;
@@ -532,23 +631,23 @@ class WorkspaceHub {
 				this.scheduleSnapshot(400);
 				break;
 			case "compaction_start":
-				sendSse("notice", { level: "info", text: `正在压缩上下文（${String(record.reason ?? "manual")}）…` });
+				this.sendSse("notice", { level: "info", text: `正在压缩上下文（${String(record.reason ?? "manual")}）…` });
 				break;
 			case "compaction_end":
-				sendSse("notice", { level: "info", text: "上下文压缩完成。" });
+				this.sendSse("notice", { level: "info", text: "上下文压缩完成。" });
 				this.scheduleSnapshot(200);
 				break;
 			case "auto_retry_start":
-				sendSse("notice", {
+				this.sendSse("notice", {
 					level: "warn",
 					text: `模型请求失败，第 ${String(record.attempt ?? 1)} 次重试：${String(record.errorMessage ?? "")}`,
 				});
 				break;
 			case "extension_error":
-				sendSse("notice", { level: "error", text: `扩展出错：${String(record.error ?? "")}` });
+				this.sendSse("notice", { level: "error", text: `扩展出错：${String(record.error ?? "")}` });
 				break;
 			case "web_notice":
-				sendSse("notice", { level: String(record.level ?? "info"), text: String(record.text ?? "") });
+				this.sendSse("notice", { level: String(record.level ?? "info"), text: String(record.text ?? "") });
 				break;
 			case "session_info_changed": {
 				const name = record.name;
@@ -566,15 +665,15 @@ class WorkspaceHub {
 		}
 
 		if (record.type === "web_notice") return;
-		sendSse("agent", { ...record, epoch: this.sessionEpoch });
+		this.sendSse("agent", { ...record, epoch: this.sessionEpoch });
 		if (record.type === "message_end" || record.type === "tool_execution_end") {
-			sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch });
+			this.sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch });
 		}
 	}
 
 	private startMetricsLoop(): void {
 		this.stopMetricsLoop();
-		this.metricsTimer = setInterval(() => sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch }), 500);
+		this.metricsTimer = setInterval(() => this.sendSse("metrics", { ...this.metrics(), epoch: this.sessionEpoch }), 500);
 		this.metricsTimer.unref?.();
 	}
 
@@ -607,11 +706,16 @@ class WorkspaceHub {
 	private handleExtensionUi(record: PiRecord): void {
 		const id = typeof record.id === "string" ? record.id : "";
 		const method = String(record.method ?? "");
+		if (method === "setStatus" || method === "setWidget") {
+			this.stream.widget(record);
+			this.sendSse("extension_ui", { widgets: [...this.stream.widgets.values()], epoch: this.sessionEpoch });
+			return;
+		}
 		if (!id) return;
 		if (method === "notify") {
 			const notifyType = String(record.notifyType ?? "info");
 			const level = notifyType === "error" ? "error" : notifyType === "warning" ? "warn" : "info";
-			sendSse("notice", { level, text: String(record.message ?? "") });
+			this.sendSse("notice", { level, text: String(record.message ?? "") });
 			return;
 		}
 		if (method === "select" || method === "confirm" || method === "input" || method === "editor") {
@@ -622,17 +726,17 @@ class WorkspaceHub {
 						if (!pending) return;
 						if (pending.timer) clearTimeout(pending.timer);
 						this.pendingUi.delete(id);
-						sendSse("extension_ui_resolved", { id, timedOut: true });
+						this.sendSse("extension_ui_resolved", { id, timedOut: true });
 					}, timeout)
 				: null;
 			timer?.unref?.();
 			this.pendingUi.set(id, { id, method, request: record, timer });
-			sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
+			this.sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
 			return;
 		}
 		// Fire-and-forget updates (setTitle, set_editor_text, setStatus, setWidget) are
 		// forwarded so the browser can apply the ones it supports.
-		sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
+		this.sendSse("extension_ui", { request: record, epoch: this.sessionEpoch });
 	}
 
 	/** Answer a pending extension dialog. Returns why a response was not sent otherwise. */
@@ -652,7 +756,7 @@ class WorkspaceHub {
 		if (entry.timer) clearTimeout(entry.timer);
 		this.pendingUi.delete(id);
 		if (this.agent instanceof PiBridge) this.agent.respondExtensionUi(id, response);
-		sendSse("extension_ui_resolved", { id });
+		this.sendSse("extension_ui_resolved", { id });
 		return "sent";
 	}
 
@@ -660,12 +764,13 @@ class WorkspaceHub {
 		for (const [id, entry] of this.pendingUi) {
 			if (entry.timer) clearTimeout(entry.timer);
 			if (this.agent instanceof PiBridge) this.agent.respondExtensionUi(id, { cancelled: true });
-			sendSse("extension_ui_resolved", { id, reason });
+			this.sendSse("extension_ui_resolved", { id, reason });
 		}
 		this.pendingUi.clear();
 	}
 
 	private beginSessionChange(): number {
+		this.stream = new RunState(resources.toolChars);
 		this.sessionEpoch += 1;
 		this.sessionOpsInFlight += 1;
 		this.running = false;
@@ -721,7 +826,7 @@ class WorkspaceHub {
 		if (!ok) {
 			const restored = await this.startBridge(launch, [], previousCwd);
 			if (restored) await this.restoreSelection(prevState);
-			else void shutdown(1);
+			else this.reconnect();
 			throw new HttpError(500, `无法在工作区「${workspaceDisplayName(target)}」启动 pi`);
 		}
 		this.workspaceCwd = target;
@@ -749,6 +854,7 @@ class WorkspaceHub {
 	}
 
 	private rememberWorkspace(): void {
+		if (this.workerId) return;
 		if (!this.workspaceCwd) return;
 		const current = typeof this.state.sessionId === "string" ? this.state.sessionId : "";
 		const hasHistory = this.entries.some(entry => (entry as Json)?.type === "message");
@@ -830,7 +936,7 @@ class WorkspaceHub {
 		}
 		note(`workspace added: ${real}`);
 		await this.refreshSessions();
-		sendSse("snapshot", this.snapshot());
+		this.sendSse("snapshot", this.snapshot());
 		return this.snapshot();
 	}
 
@@ -871,7 +977,7 @@ class WorkspaceHub {
 		}
 		note(`workspace removed: ${found.cwd}`);
 		await this.refreshSessions();
-		sendSse("snapshot", this.snapshot());
+		this.sendSse("snapshot", this.snapshot());
 		return this.snapshot();
 	}
 
@@ -897,7 +1003,7 @@ class WorkspaceHub {
 			throw new HttpError(500, `保存工作区失败：${(error as Error).message}`);
 		}
 		note(`workspace renamed: ${found.cwd} -> ${name}`);
-		sendSse("snapshot", this.snapshot());
+		this.sendSse("snapshot", this.snapshot());
 		return this.snapshot();
 	}
 
@@ -972,7 +1078,7 @@ class WorkspaceHub {
 			try { moved = FORCE_DEMO ? this.demo!.moveHistory(paths, restore) : await moveSessions(paths, restore); }
 			catch (error) { throw new HttpError(409, (error as Error).message); }
 			await this.refreshSessions();
-			sendSse("snapshot", this.snapshot());
+			this.sendSse("snapshot", this.snapshot());
 			return { ...this.snapshot(), moved, active };
 		});
 	}
@@ -986,8 +1092,8 @@ class WorkspaceHub {
 		if (!this.workspaceCwd || !this.agent) throw new HttpError(409, "请先选择工作区");
 		if (this.sessionOpsInFlight > 0) throw new HttpError(409, "会话正在切换，请稍后重试");
 		if (!text.trim() && !(images && images.length)) throw new HttpError(400, "消息为空");
-		this.policy = policy === "readonly" || policy === "plan" ? policy : "full";
-		const message = this.wrapPolicy(text, this.policy);
+		if (this.policy !== "full" && policy !== this.policy) throw new HttpError(409, "工作区策略已变化，请刷新");
+		const message = this.wrapPolicy(text, policy === "readonly" || policy === "plan" ? policy : this.policy);
 		const payload: Json = { message };
 		if (images && images.length) payload.images = images;
 		if (this.running) payload.streamingBehavior = behavior === "steer" ? "steer" : "followUp";
@@ -1006,6 +1112,10 @@ class WorkspaceHub {
 	}
 
 	async dispose(): Promise<void> {
+		this.closed = true;
+		for (const session of terminalSessions.values()) if (session.owner === this) closeTerminalSession(session);
+		closePtys(this);
+		for (const client of this.clients) client.end();
 		this.cancelPendingExtensionUi("shutdown");
 		this.stopMetricsLoop();
 		if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
@@ -1013,10 +1123,73 @@ class WorkspaceHub {
 	}
 }
 
-const hub = new WorkspaceHub();
+const mainHub = new WorkspaceHub();
+const workers = new Map<string, WorkspaceHub>();
+function requireHeadroom() {
+	if (!underPressure(resources)) return;
+	fileSearch.close();
+	throw new HttpError(503, "可用内存不足，已暂停创建新进程。请关闭空闲任务后重试。");
+}
+
+async function sweepIdle() {
+	if (shuttingDown) return;
+	pruneTerminalSessions();
+	if (underPressure(resources)) fileSearch.close();
+	else fileSearch.expire();
+	let removed = false;
+	for (const [id, worker] of workers) {
+		if (!worker.canRetire(Date.now())) continue;
+		workers.delete(id);
+		await worker.dispose();
+		removed = true;
+		note("reclaimed idle parallel session");
+	}
+	if (removed) {
+		await mainHub.refreshSessions();
+		mainHub.sendSse("snapshot", mainHub.snapshot());
+	}
+}
+
+async function manageWorkers(req: IncomingMessage, res: ServerResponse) {
+	if (req.method === "POST") {
+		const body = await readBody(req);
+		if (body.action === "start") {
+			if (!mainHub.workspaceCwd || body.cwd !== mainHub.workspaceCwd) throw new HttpError(409, "工作区已变化，请刷新");
+			if (!resources.workers) throw new HttpError(409, "当前配置已关闭并行会话");
+			requireHeadroom();
+			if (workers.size >= resources.workers) throw new HttpError(409, "并行会话已达上限，请先关闭空闲会话");
+			const worker = new WorkspaceHub();
+			worker.workerId = randomBytes(12).toString("hex");
+			workers.set(worker.workerId, worker);
+			try {
+				await worker.newSession(undefined, mainHub.workspaceCwd);
+			} catch (error) {
+				workers.delete(worker.workerId);
+				await worker.dispose();
+				throw error;
+			}
+		} else {
+			const worker = workers.get(String(body.id));
+			if (!worker) throw new HttpError(404, "并行会话已关闭");
+			if (body.action === "abort") await worker.abort();
+			else if (body.action === "close") {
+				if (worker.running || worker.requests || !worker.workspaceCwd) throw new HttpError(409, "请先停止任务或等待启动完成");
+				workers.delete(worker.workerId);
+				await worker.dispose();
+				await mainHub.refreshSessions();
+				mainHub.sendSse("snapshot", mainHub.snapshot());
+			} else throw new HttpError(400, "无效操作");
+		}
+	}
+	json(res, 200, { ok: true, limit: resources.workers, lowMemory: underPressure(resources), workers: [...workers.values()].map(w => ({
+		id: w.workerId, cwd: w.workspaceCwd, name: w.state.sessionName, running: w.running,
+		pending: w.pendingCount, recovery: w.recovery,
+	})) });
+}
 
 /** Files, search and new terminals follow the active session's workspace. */
 function activeWorkspaceRoot(): string {
+	const hub = requestHub.getStore()!;
 	if (!hub.workspaceCwd) throw new HttpError(409, "请先选择工作区");
 	return hub.workspaceCwd;
 }
@@ -1262,80 +1435,8 @@ async function listDirectory(target: string): Promise<Json> {
 	};
 }
 
-interface FileIndexEntry {
-	path: string;
-	name: string;
-	dir: boolean;
-	lowerPath: string;
-	lowerName: string;
-}
-
-const MAX_INDEX_ENTRIES = (() => {
-	const raw = Number(process.env.PI_WEB_FILE_INDEX_MAX ?? 200_000);
-	return Number.isFinite(raw) && raw >= 1000 ? Math.floor(raw) : 200_000;
-})();
-let fileIndex: { root: string; at: number; entries: FileIndexEntry[]; truncated: boolean } | null = null;
-
-/** One cached walk of the workspace; repeated searches filter this list instead of hitting the disk. */
-async function getFileIndex(): Promise<{ entries: FileIndexEntry[]; truncated: boolean }> {
-	const root = activeWorkspaceRoot();
-	if (fileIndex && fileIndex.root === root && Date.now() - fileIndex.at < FILE_INDEX_TTL_MS) return fileIndex;
-	const entries: FileIndexEntry[] = [];
-	let truncated = false;
-
-	async function walk(dir: string): Promise<void> {
-		if (entries.length >= MAX_INDEX_ENTRIES) {
-			truncated = true;
-			return;
-		}
-		let list: Dirent[];
-		try {
-			list = await readdir(dir, { withFileTypes: true });
-		} catch {
-			return;
-		}
-		for (const entry of list) {
-			if (entries.length >= MAX_INDEX_ENTRIES) {
-				truncated = true;
-				return;
-			}
-			if (entry.name.startsWith(".") && entry.name !== ".pi") continue;
-			if (entry.isDirectory() && IGNORED_DIRS.has(entry.name)) continue;
-			const full = join(dir, entry.name);
-			const rel = relative(root, full).split(sep).join("/");
-			const dirFlag = entry.isDirectory();
-			entries.push({ path: rel, name: entry.name, dir: dirFlag, lowerPath: rel.toLowerCase(), lowerName: entry.name.toLowerCase() });
-			if (dirFlag) await walk(full);
-		}
-	}
-
-	await walk(root);
-	fileIndex = { root, at: Date.now(), entries, truncated };
-	return fileIndex;
-}
-
-async function searchFiles(query: string): Promise<{ files: unknown[]; truncated: boolean }> {
-	const needle = query.trim().toLowerCase();
-	if (!needle) return { files: [], truncated: false };
-	const { entries, truncated } = await getFileIndex();
-	const results: Array<FileIndexEntry & { score: number }> = [];
-	for (const entry of entries) {
-		if (!entry.lowerPath.includes(needle)) continue;
-		const score = entry.lowerName === needle ? 0 : entry.lowerName.startsWith(needle) ? 1 : entry.lowerName.includes(needle) ? 2 : 3;
-		results.push({ ...entry, score });
-	}
-	const files = results
-		.sort(
-			(a, b) =>
-				a.score - b.score ||
-				Number(a.dir) - Number(b.dir) ||
-				a.path.length - b.path.length ||
-				a.path.localeCompare(b.path),
-		)
-		.slice(0, 40)
-		.map(({ path, name, dir }) => ({ path, name, dir }));
-	return { files, truncated };
-}
+let activeScans = 0;
+const fileSearch = new FileSearch(resources.entries, resources.ttl, IGNORED_DIRS, resources);
 
 async function readTextFile(target: string): Promise<Json> {
 	const info = await stat(target);
@@ -1472,7 +1573,30 @@ h1{font-size:20px}.msg{background:#fff;border:1px solid #e6e6ec;border-radius:10
 
 async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
 	const path = url.pathname;
+	const hub = requestHub.getStore()!;
+	if (hub.workerId && /^\/api\/(?:workers|workspaces|preferences|session\/(?:switch|new|fork|delete|restore)|demo)/.test(path)) {
+		throw new HttpError(409, "并行窗口仅用于当前会话，请在主窗口管理工作区和历史");
+	}
+	if (path === "/api/resources" && req.method === "GET") {
+		json(res, 200, { ok: true, ...await resourceStats(resources, hub.workspaceCwd),
+			workerCount: workers.size, terminalCount: terminalSessions.size + countPtys() });
+		return;
+	}
+	if (path === "/api/workers" && (req.method === "GET" || req.method === "POST")) {
+		await manageWorkers(req, res);
+		return;
+	}
+	if (workers.size && ["/api/workspaces/remove", "/api/session/delete", "/api/session/restore"].includes(path)) {
+		throw new HttpError(409, "请先关闭并行会话，再修改历史或移除工作区");
+	}
 
+	if (path === "/api/reconnect" && req.method === "POST") {
+		await readBody(req);
+		hub.retry();
+		json(res, 200, { ok: true });
+		return;
+	}
+	if (hub.recovery && req.method === "POST") throw new HttpError(409, hub.recovery);
 	if (path === "/api/bootstrap" && req.method === "GET") {
 		json(res, 200, { ok: true, ...hub.snapshot(), log: log.slice(-80) });
 		return;
@@ -1494,7 +1618,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		});
 		res.write("retry: 2000\n\n");
 		res.write(`event: snapshot\ndata: ${JSON.stringify(hub.snapshot())}\n\n`);
-		sseClients.add(res);
+		hub.clients.add(res);
 		const heartbeat = setInterval(() => {
 			try {
 				res.write(": ping\n\n");
@@ -1503,9 +1627,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			}
 		}, SSE_HEARTBEAT_MS);
 		heartbeat.unref?.();
-		req.on("close", () => {
+		res.on("close", () => {
 			clearInterval(heartbeat);
-			sseClients.delete(res);
+			hub.clients.delete(res);
+			hub.lastActivity = Date.now();
 		});
 		return;
 	}
@@ -1532,7 +1657,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		}
 		await hub.resetDemo();
 		await hub.refreshBootstrap();
-		sendSse("snapshot", hub.snapshot());
+		hub.sendSse("snapshot", hub.snapshot());
 		json(res, 200, { ok: true, ...hub.snapshot() });
 		return;
 	}
@@ -1554,7 +1679,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		const result = await hub.agent?.command("set_model", { provider: body.provider, modelId: body.modelId }, 25_000);
 		const state = await hub.tryCommand("get_state");
 		if (state) hub.state = state;
-		sendSse("snapshot", hub.snapshot());
+		hub.sendSse("snapshot", hub.snapshot());
 		json(res, 200, { ok: true, model: result, state });
 		return;
 	}
@@ -1564,7 +1689,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		await hub.agent?.command("set_thinking_level", { level: body.level }, 15_000);
 		const state = await hub.tryCommand("get_state");
 		if (state) hub.state = state;
-		sendSse("snapshot", hub.snapshot());
+		hub.sendSse("snapshot", hub.snapshot());
 		json(res, 200, { ok: true, state });
 		return;
 	}
@@ -1647,7 +1772,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		else if (typeof body.preferred === "string" && listWorkspaces().some(ws => ws.cwd === body.preferred && ws.exists)) preferred = body.preferred;
 		else throw new HttpError(400, "无效的启动选项");
 		try { writeAddedWorkspaces(); } catch (error) { ({ startup, preferred } = old); throw error; }
-		sendSse("snapshot", hub.snapshot());
+		hub.sendSse("snapshot", hub.snapshot());
 		json(res, 200, { ok: true, ...hub.snapshot() });
 		return;
 	}
@@ -1655,6 +1780,8 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	if (path === "/api/session/switch" && req.method === "POST") {
 		const body = await readBody(req);
 		const target = typeof body.path === "string" ? body.path : "";
+		if (!FORCE_DEMO && [...workers.values()].some(w => w.sessions.some(s => s.id === w.state.sessionId && workspaceKey(s.path) === workspaceKey(target)) ||
+			(typeof w.state.sessionFile === "string" && workspaceKey(w.state.sessionFile) === workspaceKey(target)))) throw new HttpError(409, "请在并行窗口打开此会话");
 		if (hub.mode === "demo") {
 			if (!hub.sessions.some(item => item.path === target)) {
 				error(res, 400, "演示模式只能切换到演示会话");
@@ -1783,8 +1910,22 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/policy" && req.method === "POST") {
 		const body = await readBody(req);
-		const value = String(body.policy ?? "full");
-		hub.policy = value === "readonly" || value === "plan" ? value : "full";
+		const value = String(body.policy ?? "");
+		const root = activeWorkspaceRoot();
+		if (body.cwd && body.cwd !== root) throw new HttpError(409, "工作区已变化，请刷新");
+		if (value !== "full" && value !== "plan" && value !== "readonly") throw new HttpError(400, "无效策略");
+		const key = workspaceKey(root);
+		const old = hub.policy;
+		policies.set(key, value);
+		try { writeAddedWorkspaces(); } catch (error) { policies.set(key, old); throw error; }
+		for (const owner of [mainHub, ...workers.values()]) {
+			if (!owner.workspaceCwd || workspaceKey(owner.workspaceCwd) !== key) continue;
+			if (value === "readonly") {
+				closePtys(owner);
+				for (const term of terminalSessions.values()) if (term.owner === owner || workspaceKey(term.root) === key) closeTerminalSession(term);
+			}
+			owner.sendSse("snapshot", owner.snapshot());
+		}
 		json(res, 200, { ok: true, policy: hub.policy });
 		return;
 	}
@@ -1798,7 +1939,20 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 	}
 
 	if (path === "/api/files/search" && req.method === "GET") {
-		json(res, 200, { ok: true, ...(await searchFiles(url.searchParams.get("q") ?? "")) });
+		if (activeScans >= resources.scans) throw new HttpError(429, "文件搜索繁忙，请稍后重试");
+		const controller = new AbortController();
+		const cancel = () => controller.abort();
+		res.once("close", cancel);
+		activeScans++;
+		try {
+			const result = await fileSearch.search(activeWorkspaceRoot(), url.searchParams.get("q") ?? "", url.searchParams.get("cursor"), controller.signal);
+			if (!res.destroyed) json(res, 200, { ok: true, ...result });
+		} catch (error) {
+			if (!controller.signal.aborted) throw error;
+		} finally {
+			res.off("close", cancel);
+			activeScans--;
+		}
 		return;
 	}
 
@@ -1814,6 +1968,25 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 		return;
 	}
 
+	if (path === "/api/terminal/pty" && req.method === "POST") {
+		const body = await readBody(req);
+		if (hub.policy === "readonly") throw new HttpError(403, "只读模式禁止使用终端");
+		if (body.id) {
+			if (!writePty(hub, body)) throw new HttpError(404, "终端已关闭");
+			json(res, 200, { ok: true });
+			return;
+		}
+		if (body.cwd !== activeWorkspaceRoot()) throw new HttpError(409, "工作区已变化，请刷新");
+		checkTerminalCapacity();
+		for (const [key, value] of Object.entries(securityHeaders())) res.setHeader(key, value);
+		try { streamPty(hub, res, defaultTerminalShell(), sizeOf(body), TERMINAL_IDLE_MS); }
+		catch (error) {
+			note(String(error), "warn");
+			throw new HttpError(503, "交互终端无法启动，请检查 shell 和 node-pty 安装");
+		}
+		return;
+	}
+
 	if (path === "/api/terminal/session" && req.method === "POST") {
 		const body = await readBody(req);
 		const session = await createTerminalSession(body.cwd);
@@ -1823,7 +1996,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/terminal/interrupt" && req.method === "POST") {
 		const body = await readBody(req);
-		const session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		const session = typeof body.sessionId === "string" ? ownedTerminal(body.sessionId) : undefined;
 		if (!session) {
 			error(res, 404, "终端会话不存在");
 			return;
@@ -1835,7 +2008,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/terminal/close" && req.method === "POST") {
 		const body = await readBody(req);
-		const session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		const session = typeof body.sessionId === "string" ? ownedTerminal(body.sessionId) : undefined;
 		if (session) closeTerminalSession(session);
 		json(res, 200, { ok: true });
 		return;
@@ -1843,7 +2016,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 
 	if (path === "/api/terminal/complete" && req.method === "GET") {
 		const sessionId = url.searchParams.get("sessionId") ?? "";
-		const session = sessionId ? terminalSessions.get(sessionId) : undefined;
+		const session = sessionId ? ownedTerminal(sessionId) : undefined;
 		const line = (url.searchParams.get("line") ?? "").slice(0, 4000);
 		const cursorRaw = Number(url.searchParams.get("cursor") ?? line.length);
 		const cursor = Number.isFinite(cursorRaw) ? Math.max(0, Math.min(line.length, Math.trunc(cursorRaw))) : line.length;
@@ -1862,8 +2035,11 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, url: URL): P
 			error(res, 400, "命令为空");
 			return;
 		}
-		let session = typeof body.sessionId === "string" ? terminalSessions.get(body.sessionId) : undefined;
+		let session = typeof body.sessionId === "string" ? ownedTerminal(body.sessionId) : undefined;
 		if (!session) session = await createTerminalSession(body.cwd);
+		if (requestHub.getStore()?.policy === "readonly" || policies.get(workspaceKey(session.root)) === "readonly") {
+			throw new HttpError(403, "工作区已设为只读");
+		}
 		if (session.run) {
 			error(res, 409, "终端正忙：上一条命令尚未结束");
 			return;
@@ -1946,6 +2122,8 @@ interface TerminalRun {
 }
 
 interface TerminalSession {
+	root: string;
+	owner: WorkspaceHub;
 	id: string;
 	cwd: string;
 	shell: string;
@@ -2101,21 +2279,26 @@ class CmdPromptFilter {
 	}
 }
 
+function ownedTerminal(id: string) {
+	const session = terminalSessions.get(id);
+	if (session && session.owner !== requestHub.getStore()) throw new HttpError(404, "终端不存在");
+	return session;
+}
+
 function pruneTerminalSessions(): void {
 	const cutoff = Date.now() - TERMINAL_IDLE_MS;
 	for (const session of [...terminalSessions.values()]) {
 		if (!session.run && session.lastUsed < cutoff) closeTerminalSession(session);
 	}
-	if (terminalSessions.size < TERMINAL_MAX_SESSIONS) return;
-	const idle = [...terminalSessions.values()].filter((session) => !session.run).sort((a, b) => a.lastUsed - b.lastUsed);
-	while (terminalSessions.size >= TERMINAL_MAX_SESSIONS && idle.length) {
-		const oldest = idle.shift();
-		if (oldest) closeTerminalSession(oldest);
-	}
+}
+
+function checkTerminalCapacity() {
+	requireHeadroom();
+	pruneTerminalSessions();
+	if (terminalSessions.size + countPtys() >= TERMINAL_MAX_SESSIONS) throw new HttpError(429, "终端数量已达上限");
 }
 
 async function createTerminalSession(cwdInput?: unknown): Promise<TerminalSession> {
-	pruneTerminalSessions();
 	const root = activeWorkspaceRoot();
 	let cwd = root;
 	try {
@@ -2126,7 +2309,10 @@ async function createTerminalSession(cwdInput?: unknown): Promise<TerminalSessio
 	} catch {
 		cwd = root;
 	}
+	checkTerminalCapacity();
 	const session: TerminalSession = {
+		owner: requestHub.getStore()!,
+		root,
 		id: randomBytes(9).toString("hex"),
 		cwd,
 		shell: defaultTerminalShell(),
@@ -2221,6 +2407,7 @@ function ensureShell(session: TerminalSession): ChildProcess {
 		args = name === "bash" || name === "zsh" ? ["--noprofile", "--norc"] : [];
 	}
 	const promptToken = kind === "cmd" ? `__PIW_P_${randomBytes(6).toString("hex")}__` : "";
+	requireHeadroom();
 	const child = spawn(session.shell, args, {
 		cwd: session.cwd,
 		env: promptToken ? { ...process.env, PROMPT: promptToken } : process.env,
@@ -2433,8 +2620,14 @@ async function serveStatic(req: IncomingMessage, res: ServerResponse, url: URL):
 		throw new HttpError(400, "无效的请求路径");
 	}
 	if (decoded.includes("\0")) throw new HttpError(400, "无效的请求路径");
-	const target = join(PUBLIC_DIR, decoded);
-	if (!insideDir(PUBLIC_DIR, target)) {
+	const assets = new Map([
+		["/vendor/xterm.mjs", "@xterm/xterm/lib/xterm.mjs"],
+		["/vendor/xterm.css", "@xterm/xterm/css/xterm.css"],
+		["/vendor/fit.mjs", "@xterm/addon-fit/lib/addon-fit.mjs"],
+	]);
+	const asset = assets.get(decoded);
+	const target = asset ? join(APP_DIR, "node_modules", asset) : join(PUBLIC_DIR, decoded);
+	if (!asset && !insideDir(PUBLIC_DIR, target)) {
 		error(res, 403, "forbidden");
 		return;
 	}
@@ -2475,7 +2668,7 @@ const server = createServer((req, res) => {
 			}
 			// Unauthenticated liveness probe for systemd / load balancers; no session data exposed.
 			if (url.pathname === "/api/health" && (req.method === "GET" || req.method === "HEAD")) {
-				json(res, 200, { ok: true, mode: hub.mode, uptimeMs: Date.now() - hub.startedAt });
+				json(res, 200, { ok: true, mode: mainHub.mode, uptimeMs: Date.now() - mainHub.startedAt });
 				return;
 			}
 			if (AUTH_ENABLED) {
@@ -2494,7 +2687,16 @@ const server = createServer((req, res) => {
 				}
 			}
 			if (url.pathname.startsWith("/api/")) {
-				await handleApi(req, res, url);
+				const id = url.searchParams.get("worker");
+				const selected = id ? workers.get(id) : mainHub;
+				if (!selected) throw new HttpError(410, "并行会话已关闭，请返回主窗口");
+				selected.requests++;
+				try {
+					await requestHub.run(selected, () => handleApi(req, res, url));
+				} finally {
+					selected.requests--;
+					selected.lastActivity = Date.now();
+				}
 				return;
 			}
 			if (req.method !== "GET" && req.method !== "HEAD") {
@@ -2521,11 +2723,12 @@ async function main(): Promise<void> {
 	if (BIND_ALL && HOST_ALLOWLIST.size === 0) {
 		process.stderr.write("warning: public bind without PI_WEB_ALLOWED_HOSTS; set it to your VPS hostname to block Host-header attacks\n");
 	}
-	await hub.start();
+	await mainHub.start();
 	server.on("error", (cause) => {
 		note(`server failed to listen on ${HOST}:${PORT}: ${cause.message}`, "error");
 		process.exit(1);
 	});
+	setInterval(() => void sweepIdle().catch(err => note(String(err), "warn")), 30000).unref();
 	server.listen(PORT, HOST, () => {
 		const urlHost = BIND_ALL ? "127.0.0.1" : HOST.includes(":") && !HOST.startsWith("[") ? `[${HOST}]` : HOST;
 		const base = `http://${urlHost}:${PORT}`;
@@ -2538,7 +2741,7 @@ async function main(): Promise<void> {
 					: "token (generated, changes each start)"
 			: "disabled (loopback only)";
 		process.stdout.write(
-			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  workspace  ${hub.workspaceCwd || "未选择"}\n  agent      ${hub.mode === "live" ? hub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
+			`\n  pi web  ·  ${base}\n  open       ${openUrl}\n  profile    ${resources.mode} (${resources.requested}, ${resources.cores} CPU, ${Math.round(resources.memory / 1048576)} MiB)\n  workspace  ${mainHub.workspaceCwd || "未选择"}\n  agent      ${mainHub.mode === "live" ? mainHub.binary : "演示模式（未连接 pi）"}\n  auth       ${authLabel}\n\n`,
 		);
 	});
 }
@@ -2547,21 +2750,15 @@ let shuttingDown = false;
 async function shutdown(code = 0): Promise<void> {
 	if (shuttingDown) return;
 	shuttingDown = true;
-	for (const client of sseClients) {
-		try {
-			client.end();
-		} catch {
-			// ignore
-		}
-	}
 	// Stop accepting new work, then give in-flight responses a short grace period.
 	let closeDone = (): void => {};
 	const closed = new Promise<void>((resolve) => {
 		closeDone = resolve;
 	});
 	server.close(() => closeDone());
+	fileSearch.close();
 	disposeTerminalSessions();
-	await hub.dispose();
+	await Promise.all([mainHub, ...workers.values()].map(w => w.dispose()));
 	await Promise.race([closed, new Promise<void>((resolve) => setTimeout(resolve, 5_000).unref?.())]);
 	process.exit(code);
 }

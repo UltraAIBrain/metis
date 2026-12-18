@@ -1,3 +1,4 @@
+import { workerId } from "./api.js";
 // Left sidebar: brand, quick actions, nav, workspaces + sessions, footer.
 import { api } from "./api.js";
 import { ctx } from "./context.js";
@@ -232,9 +233,9 @@ export function renderSidebar() {
 		el("div", { class: "brand" }, [
 			el("span", { class: "brand-mark", html: piMark(24) }),
 			el("span", { class: "brand-word", text: "pi" }),
-			el("span", { class: "brand-badge", text: "WORKSPACE" }),
+			el("span", { class: "brand-badge", text: workerId ? "并行会话" : "WORKSPACE" }),
 		]),
-		el(
+		workerId ? el("a", { class: "new-session", href: "/", target: "_blank", rel: "noopener", text: "打开主窗口" }) : el(
 			"button",
 			{
 				class: "new-session",
@@ -249,14 +250,14 @@ export function renderSidebar() {
 			navItem("book", "技能指令", () => ctx.actions.openCommands()),
 			navItem("puzzle", "插件", () => ctx.actions.openPlugins()),
 		]),
-		el("div", { class: "side-section" }, [
+		workerId ? null : el("div", { class: "side-section" }, [
 			el("span", { class: "label", text: "工作区" }),
 			sideAction("search", "搜索会话", () => toggleSearch(), showSearch),
 			sideAction("sliders", `筛选会话（${filter}）`, (event) => openFilterMenu(event.currentTarget), filter !== "default"),
 			sideAction("folder-plus", "添加工作区", () => openAddWorkspaceDialog()),
 		]),
 		showSearch ? renderSearch(query) : null,
-		el("div", { class: "session-list tree-container", id: "sidebarTree" }, renderWorkspaceList()),
+		el("div", { class: "session-list tree-container", id: "sidebarTree" }, workerId ? [el("p", { class: "rail-note", text: store.workspace.cwd })] : renderWorkspaceList()),
 		el("div", { class: "side-foot" }, [
 			el(
 				"button",
@@ -266,7 +267,7 @@ export function renderSidebar() {
 					title: "更多工具与设置",
 					onclick: (event) => ctx.actions.openMoreMenu(event.currentTarget),
 				},
-				[el("span", { html: icon("dots", 15) }), el("span", { text: "更多" })],
+				[el("span", { html: icon("dots", 15) }), el("span", { text: workerId ? "并行 · 更多" : "更多" })],
 			),
 			el("span", { class: "foot-spacer" }),
 			el(

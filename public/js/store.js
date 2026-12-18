@@ -1,3 +1,4 @@
+import { updateBlocks } from "./stream.js";
 // Central client state. Rendering modules read from here; mutations go through apply* helpers.
 
 const FONT_SCALE_KEY = "pi-web-font-scale-v4";
@@ -111,17 +112,18 @@ export function applySnapshot(payload) {
 	store.commands = payload.commands ?? store.commands;
 	store.sessions = payload.sessions ?? [];
 	store.entries = Array.isArray(payload.entries) ? payload.entries : [];
-	// A snapshot that lands mid-run (rename, title change, …) must not wipe the streaming blocks.
-	const keepLive = Boolean(payload.running) && store.running && (store.live.blocks.length > 0 || store.tools.size > 0);
+	store.widgets = payload.widgets ?? [];
+	store.recovery = payload.recovery ?? "";
+	store.canRetry = payload.canRetry;
 	store.running = Boolean(payload.running);
 	store.metrics = payload.metrics ?? store.metrics;
 	if (payload.policy) store.policy = payload.policy;
 	store.extensionRequests = Array.isArray(payload.extensionRequests) ? payload.extensionRequests : [];
 	if (Array.isArray(payload.log)) store.log = payload.log;
-	if (!keepLive) {
-		store.live = { blocks: [], startedAt: 0, endedAt: 0, usage: null, source: null };
-		store.tools.clear();
-	}
+	const stream = store.running ? payload.stream : null;
+	store.live = stream?.live ?? { blocks: [], startedAt: 0, endedAt: 0, usage: null, source: null };
+	store.tools = new Map(stream?.tools ?? []);
+	store.queue = payload.queue ?? { steering: [], followUp: [] };
 	store.ready = true;
 	return true;
 }
@@ -155,67 +157,7 @@ export function sessionTitle() {
 	return "新会话";
 }
 
-export function liveBlock(index, type) {
-	const blocks = store.live.blocks;
-	while (blocks.length <= index) blocks.push(null);
-	if (!blocks[index] || blocks[index].type !== type) {
-		blocks[index] = type === "thinking" ? { type, thinking: "" } : type === "text" ? { type, text: "" } : blocks[index];
-	}
-	return blocks[index];
-}
-
-export function applyAssistantUpdate(event) {
-	if (!event) return;
-	const index = typeof event.contentIndex === "number" ? event.contentIndex : 0;
-	switch (event.type) {
-		case "start":
-			break;
-		case "thinking_start":
-			store.live.blocks[index] = { type: "thinking", thinking: "" };
-			break;
-		case "thinking_delta": {
-			const block = liveBlock(index, "thinking");
-			block.thinking += event.delta ?? "";
-			break;
-		}
-		case "thinking_end": {
-			const block = liveBlock(index, "thinking");
-			block.thinking = event.content ?? block.thinking;
-			break;
-		}
-		case "text_start":
-			store.live.blocks[index] = { type: "text", text: "" };
-			break;
-		case "text_delta": {
-			const block = liveBlock(index, "text");
-			block.text += event.delta ?? "";
-			break;
-		}
-		case "text_end": {
-			const block = liveBlock(index, "text");
-			block.text = event.content ?? block.text;
-			break;
-		}
-		case "toolcall_start":
-			store.live.blocks[index] = { type: "toolCall", id: event.id, name: event.toolName, arguments: {}, partial: "" };
-			break;
-		case "toolcall_delta": {
-			const block = liveBlock(index, "toolCall");
-			block.partial = (block.partial ?? "") + (event.delta ?? "");
-			break;
-		}
-		case "toolcall_end": {
-			store.live.blocks[index] = { type: "toolCall", ...(event.toolCall ?? {}) };
-			break;
-		}
-		case "done":
-		case "error":
-			if (event.message) store.live.source = event.message;
-			break;
-		default:
-			break;
-	}
-}
+export function applyAssistantUpdate(event) { updateBlocks(store.live, event); }
 
 export function registerTool(id, patch) {
 	if (!id) return;
