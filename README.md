@@ -1,67 +1,69 @@
-# pi web workspace
+# Metis · pi web workspace
 
 **English** | [简体中文](README.zh-CN.md)
 
-A standalone, dependency-free local web interface for the pi coding agent. It drives `pi --mode rpc` in your workspace and mirrors the session as a three-pane workspace: sessions on the left, transcript and run trajectory in the middle, tools on the right.
-
-It is a single self-contained project — it does not need the pi source tree, a build step, or any npm dependencies. The only thing it expects from pi is a runnable install (`~/.pi/agent/bin/pi-launcher.js` or `pi` on `PATH`).
-
-```
-┌─────────────┬───────────────────────────────┬──────────────┐
-│ pi [WORKSPACE│  会话标题 · 运行策略 · 后台任务  │ ✦ 开始        │
-│ + 新会话     │  对话 │ 轨迹 │ ···              │ 工作区文件     │
-│ 文件/技能/插件│  流式消息 · 工具卡片 · 用量       │ 新建终端       │
-│ 工作区 + 会话 │  输入框 · 模型 · 权限 · 发送      │ 会话信息/更多工具│
-│ 更多 · 连接  │  轮次 · 速率 · token · 缓存 · 上下文│ 多标签工具面板  │
-└─────────────┴───────────────────────────────┴──────────────┘
-```
+Metis brings the pi coding agent to your browser. Manage workspaces and sessions on the left, follow conversations and run traces in the center, and preview files, run commands or inspect usage on the right.
 
 ## Quick start
 
-Prerequisites: Node.js >= 22.19 (TypeScript runs directly through type stripping) and pi installed and logged in. Run the server from (or point it at) the project you want pi to work in:
+Use Node.js 22.19 or later. Node runs the TypeScript server directly, with no build step or npm runtime dependencies.
 
 ```bash
-# from the directory you want to work in
-node /path/to/pi-web/src/server.ts
-
-# or from this repository (workspace defaults to the launch directory)
-npm start
+git clone https://github.com/UltraAIBrain/metis.git
+cd metis
+npm run demo
 ```
 
-Open the link printed in the terminal. It contains the access token (for example `http://127.0.0.1:4321/?token=...`); the first visit stores it in an HttpOnly cookie and redirects to the clean URL. The server keeps working in your terminal; `Ctrl+C` shuts pi down cleanly.
+Open the full URL on the terminal’s `open` line. The default address is `http://127.0.0.1:4321`. On first access the server exchanges the URL token for an HttpOnly cookie and redirects to a clean URL. Keep the login link private. Press `Ctrl+C` to stop the server.
 
-First launch uses the current directory or `PI_WEB_CWD` and opens a blank chat. Later launches use the saved workspaces and startup setting. Sessions, models, skills and credentials are the ones pi already knows about — run `pi` and `/login` first if you have never used pi on this machine.
+**Demo mode** uses scripted replies and needs no pi installation or model credentials. Demo sessions live in memory and reset on restart. The file browser and terminal still access your actual files and shell.
 
-No pi binary, no credentials, or just want to look around? Run the scripted demo:
+### Connect to a local pi installation
 
-```bash
-node src/server.ts --demo
-# or: npm run demo
-```
+Run `pi` in a terminal, use `/login` if needed, and verify that your model works. Exit pi, stop the demo server and run `npm start` from the repository root. Metis starts `pi --mode rpc` with your existing models, skills and credentials.
 
-The demo agent emits the same RPC records as a live bridge, so every view stays interactive.
+On first launch the workspace defaults to the launch directory. Set `PI_WEB_CWD` to choose a different folder or run `node /path/to/metis/src/server.ts` from your project. Later launches use saved workspaces and startup preferences. If discovery fails, set `PI_WEB_PI` to the full path of the executable or CLI script.
 
-## What is in the UI
+## Using the workspace
 
-**Workspaces** Use + for a blank chat. It appears in history after the first message. Rename, set a default or remove a workspace from its menu. Removal preserves project and session files and selects another available folder or shows the picker. Startup choices are blank chat, resume last session and workspace picker. Settings live in `~/.pi/agent/pi-web-workspaces.json` or `pi-web-demo-workspaces.json` in demo mode. Override with `PI_WEB_WORKSPACES_FILE`.
+### Workspaces and history
 
-**History** Archive or move selected sessions to trash. Clear history covers all available configured workspaces including archives. Stop active tasks first. Undo lasts eight seconds. Trash remains restorable thereafter. Files stay in place with a `.jsonl.pi-trash-…` suffix. Restore never overwrites existing files. Re-add a removed folder to see its history. Archive, pin and unread flags live in this browser. Demo history lives in memory.
+- Use the folder-plus button beside 工作区 to add an existing directory. The workspace menu lets you rename it, make it the default or remove it. Renaming changes the display name only. Removing a workspace leaves its directory and session files intact.
+- Click `+` beside a workspace for a blank chat. It enters history after the first message. Opening a saved session activates its workspace for file browsing, search and new terminals.
+- Under 设置 → 启动时, choose a blank chat, resume the last session or pick a workspace at startup. Resume prefers the last workspace if available. With no available directories, the picker opens.
+- Open 更多 at the bottom left for session management (会话管理), archives (已归档) and trash (回收站). Archive, pin and unread flags are local to the browser.
 
-**Active workspace** — creating a session in another workspace, or opening one of its sessions, makes that workspace active. In live mode pi restarts in the new folder with the same model and thinking level when a session is created there, and rebinds to the session's directory when an existing session is opened; the sidebar marks the active workspace with a blue dot, and the file browser, workspace search and new terminal sessions follow the active workspace root.
+**Clear history affects all configured, available workspaces, including archived sessions.** Stop running tasks first. Undo a move to trash within eight seconds or restore from trash later. Live session files stay in place with a `.jsonl.pi-trash-…` suffix. Restore refuses to overwrite an existing file.
 
-**对话 (transcript)** — streamed assistant output with thinking blocks, Markdown (headings, lists, tables, code with copy buttons), and one collapsible card per tool call that streams arguments and output. Each turn footer carries duration, steps, token usage and timestamp; the meta row expands into model/steps/tokens details. Every message can be copied, quoted back into the composer, cross-linked into the trajectory, or opened as raw JSON. Snapshots keep your reading position when you are scrolled up; a floating ↓ button returns to the latest message.
+### Conversation and trace
 
-**轨迹 (trajectory)** — the append-only session entry log: lane ruler for input / model / tool / context, per-entry rows with type chips, search (the input keeps focus while the list filters; a selected row the filter hides is deselected), a detail inspector for the selected row with 概述 / 参数 / 结果 / Schema / 计时 tabs, live run metrics (duration, turns, assistant messages, tool calls), and a live row that grows while the model streams.
+- **Conversation (对话)** streams replies, Markdown, thinking and collapsible tool calls. Copy a message, quote it in the composer or jump to its trace entry. Use the down arrow to return to the latest message.
+- **Composer** accepts pasted or dropped images. Type `@` for workspace files or `/` for commands and skills. Choose a model, thinking level and run policy. Enter queues a message while a task runs.
+- **Trace (轨迹)** shows duration, turns, assistant messages and tool calls. Click a segment in the input, model or tool lane to find its event. The list also includes configuration, system and context events. Search filters the list. Select a row for details or raw JSON.
 
-**Composer** — multi-line input with image attachments (paste or drag), `@` workspace file completion (a bare `@` lists the active workspace root; typing `/` path segments keeps suggestions alive), `/` slash commands and skills, a grouped model picker with thinking levels, and a run policy switch (完全权限 / 计划模式 / 只读模式). Enter while an IME composition is active never picks a suggestion or sends, so Chinese input behaves normally. The send button stays disabled until there is text or an attachment. While a run is active, Enter queues a follow-up and the send button becomes stop; in demo mode queued prompts still run in order. Switching sessions clears the unsent draft.
+### Right-hand tools
 
-**Right rail (tabbed tools)** — opens on the `开始` panel: a centered workspace mark and four launcher cards — 工作区文件 (Ctrl+Shift+F), 新建终端, 会话信息 and 更多工具. Opening a tool creates a tab in the rail — **文件浏览**, **终端**, **会话信息** — with an active underline, per-tab close button and a `+` button to add or switch tabs. When the tabs overflow the strip, circular left/right scroll buttons appear at both ends (disabled at each edge) and newly opened or selected tabs scroll into view automatically. Tabs keep their own state while you move between them:
-
-- **文件浏览** — a folder tree combined with workspace search. Absolute path bar (click to copy), refresh (keeps expanded folders), up-one-level. Folders show a chevron and expand/collapse inline on click, loading children lazily with a connector line for nested levels; double-click opens a folder as the root. Files use colored type icons (JS/TS, JSON, HTML, Markdown, CSS, scripts, configs, images…). The `@` button on row hover or keyboard focus inserts an `@path` reference. File previews: clicking a file opens it in its own rail tab (tab title = file name, with the same colored type icon as the tree, one tab per file, re-clicking focuses the existing tab) with a type-icon path bar, size/line count, refresh, icon-labeled copy path / insert to composer actions, and scrollable content. Common document formats render automatically: Markdown (headings, tables, code, links), JSON/JSONC (pretty-printed with syntax colors), CSV/TSV tables (capped at 300 rows × 40 columns), HTML in a script-disabled sandboxed frame, and SVG images; rendered formats have a 渲染/源码 toggle, while plain text and code open in a code panel with copy. Loading and error states show a status icon, and binary or oversized files report a clear error in the tab. The search box searches the whole workspace from a cached index and handles keyboard navigation: ↑/↓ pick a result, Enter inserts `@path` into the composer, Esc (or the clear button) returns to the directory listing. `Ctrl+Shift+F` opens this tab and focuses the search box. Directory state, search results and file preview tabs belong to the active workspace and are reset automatically when you switch workspaces.
+- **Files (文件浏览)** combines a folder tree and workspace search. Click to expand a folder or double-click to enter it. In search, use the arrow keys to select a result, Enter to insert `@path` and Esc to return to the tree. Switching workspaces resets the tree, search and preview tabs.
+- **File previews** open text files up to 600 KiB in separate tabs. Toggle source (源码) and preview (预览) for Markdown, JSON/JSONC, CSV/TSV, HTML and SVG. Tables show up to 300 rows and 40 columns. 复制路径 copies the absolute path. 插入引用 adds a workspace-relative `@path` to the composer.
 - **终端** — a real-terminal-style pane backed by a persistent shell session per tab. The prompt (`cwd ❯`) sits inline in the scrollback and follows the shell's live working directory; `cd`/`pushd` persist between commands. Streamed output interprets ANSI colors, carriage-return overwrites (progress bars), backspaces and tabs. Keys: ↑/↓ walk history, Tab completes commands from `PATH` and workspace paths, `Ctrl+C` interrupts the running command (kills the shell process tree, then restarts a shell in the last known directory) or cancels the current line, `Ctrl+L` clears the screen, and `Ctrl+A/E/U/K/W/D` edit the line readline-style. Typing continues while a command runs and Enter queues the next command; the tab shows a running dot and the status shows the queue count. Toolbar buttons clear the screen and restart the session. A terminal that has not run a command yet follows a workspace switch automatically; one with history keeps its shell (use restart to move it).
 - **会话信息** — token/cost/context tiles, message & tool counters, cache reads/writes, environment info, and quick actions (export HTML, compact context, rename, settings).
 
-**Extras** — light/dark themes (the saved theme, font size and sidebar width are applied before first paint), interface font size (80–150%, persisted locally), keyboard focus rings and reduced-motion support, `Ctrl+Shift+F` files search, `Ctrl+\`` terminal tab, `Ctrl+/` focus composer, `Ctrl+Alt+G` rename session, `Ctrl+Alt+F` fork session, `Ctrl+Alt+U` toggle unread, `Ctrl+Alt+A` toggle archive, session export to HTML (demo mode writes a real, downloadable HTML file too), context compaction, queue clearing, and prompt-template/skill discovery from `get_commands`. Deep links: `?rail=files|terminal|info` opens that tab, `?rail=none` starts collapsed.
+### Appearance and shortcuts
+
+Choose a light or dark theme in Settings (设置). Font sizes range from 80% to 150%. The new default of 100% matches the previous 120%. The browser remembers theme, font size and sidebar width.
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Ctrl+K</kbd> | Search the current conversation |
+| <kbd>Ctrl+/</kbd> | Focus the composer |
+| <kbd>Ctrl+Shift+F</kbd> | Search workspace files |
+| <kbd>Ctrl+&#96;</kbd> | Open terminal |
+| <kbd>Ctrl+Alt+G</kbd> | Rename session |
+| <kbd>Ctrl+Alt+F</kbd> | Fork session |
+| <kbd>Ctrl+Alt+U</kbd> | Toggle unread |
+| <kbd>Ctrl+Alt+A</kbd> | Toggle archive |
+
+After login, append `?rail=files`, `?rail=terminal` or `?rail=info` to open a tool, or `?rail=none` to collapse the panel.
 
 Extension UI dialogs (`confirm`, `select`, `input`, `editor`) open as modals and their answers are sent back to pi. `notify` becomes a toast, `setTitle` updates the document title, and `set_editor_text` replaces the composer contents. `setStatus` and `setWidget` are accepted but not rendered.
 
@@ -95,7 +97,7 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | POST | `/api/preferences` | `{preferred}` / `{startup}` (blank / resume / choose) |
 | GET | `/api/history` | History or `?trash=1` for trash |
 | POST | `/api/session/delete` | `{path}` / `{paths}` move to trash |
-| POST | `/api/session/restore` | `{paths}` restore sessions |
+| POST | `/api/session/restore` | `{path}` / `{paths}` restore sessions |
 | POST | `/api/session/switch` | `{path}` — must live under the session dir |
 | POST | `/api/session/rename` | `{name}` |
 | GET | `/api/sessions?all=1` | session list |
@@ -105,7 +107,7 @@ SSE events: `snapshot` (full state), `agent` (raw Pi session event), `metrics` (
 | POST | `/api/demo/reset` | rebuild the seeded demo agent (demo mode only) |
 | GET | `/api/files?path=` | list a workspace directory |
 | GET | `/api/files/search?q=` | path search over a cached workspace index; returns `{files, truncated}` |
-| GET | `/api/files/content?path=` | text preview (<= 600 KB) |
+| GET | `/api/files/content?path=` | text preview (<= 600 KiB) |
 | GET | `/api/fs/browse?path=` | folder-only listing for the add-workspace picker: `{path, parent, home, roots, entries, truncated}` (defaults to the home directory) |
 | POST | `/api/extension/respond` | `{id, value?}` / `{id, confirmed?}` / `{id, cancelled: true}` |
 | POST | `/api/terminal/session` | `{cwd?}` create a persistent terminal session → `{id, cwd, shell}` |
@@ -141,43 +143,31 @@ The server is single-user. Token authentication plus the following checks stop a
 - Browser clients without an auth cookie get `401` plus a token entry page; API clients get `401` JSON.
 - Workspace paths, initial terminal working directories and session switches are checked after `realpath` so symlinks cannot escape their root, and static assets are confined to `public/`. Once started, terminal commands behave like a normal shell and may `cd` outside the workspace.
 
-### Running on a cloud VPS
+### VPS deployment
 
-**One command** (Debian/Ubuntu with Node.js >= 22.19):
+On Debian or Ubuntu, prepare Git, curl, systemd, Node.js 22.19 or later and pi. The service account needs access to pi and its own model configuration. The default unit uses `ProtectHome=true`, so keep dependencies accessible to the service.
 
 ```bash
-git clone https://github.com/UltraAIBrain/metis.git /opt/pi-web && cd /opt/pi-web && sudo bash deploy/vps-setup.sh --domain pi.example.com
+git clone https://github.com/UltraAIBrain/metis.git
+cd metis
+sudo bash deploy/vps-setup.sh --domain pi.example.com --dry-run
+sudo bash deploy/vps-setup.sh --domain pi.example.com
 ```
 
-The script clones/updates the repo, creates a `piweb` system user and workspace, writes a persistent token (`/etc/pi-web/token`, mode `0600`), installs a hardened systemd unit and an Nginx proxy stub, enables the service and checks `/api/health`. It is idempotent: re-running only pulls updates and leaves the token intact. Use `--dry-run` to preview, `--no-nginx` to skip Nginx, `--port`, `--workspace`, `--user`, `--token-file` or `--pi-bin` to override defaults; `npm run deploy:vps -- --domain ...` is equivalent once the repo is checked out.
+Replace the example domain. The script clones or updates the code in `/opt/pi-web`, creates the `piweb` account, writes the systemd unit and checks `/api/health`. Reruns rewrite configuration and keep an existing nonempty token file. Use `--pi-bin` to specify pi or `--no-nginx` to skip proxy configuration.
 
-Bind to localhost and let a TLS reverse proxy handle public traffic. A minimal systemd unit (the same shape the script generates):
+**Check token permissions.** The root-run installer can leave the directory and token accessible only to root. If the service cannot read the file, it may use a temporary token. For the default account and paths, run the following commands and recheck after rerunning setup.
 
-```ini
-[Unit]
-Description=pi web workspace
-After=network.target
-
-[Service]
-Type=simple
-User=pi
-WorkingDirectory=/home/pi/metis
-Environment=HOST=127.0.0.1
-Environment=PORT=4321
-Environment=PI_WEB_CWD=/home/pi/work
-Environment=PI_WEB_ALLOWED_HOSTS=pi.example.com
-Environment=PI_WEB_TOKEN_FILE=/etc/pi-web/token
-ExecStart=/usr/bin/node src/server.ts
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo chown root:piweb /etc/pi-web /etc/pi-web/token
+sudo chmod 750 /etc/pi-web
+sudo chmod 640 /etc/pi-web/token
+sudo -u piweb test -r /etc/pi-web/token
+sudo systemctl restart pi-web
+curl -fsS http://127.0.0.1:4321/api/health
 ```
 
-Create `/etc/pi-web/token` once with restrictive permissions (`install -d -m 700 /etc/pi-web && umask 077 && printf '%s\n' 'your-long-random-token' > /etc/pi-web/token`), then use `https://pi.example.com/?token=...` to sign in. The token is stripped from the URL and stored in a `Secure` HttpOnly cookie because the proxy forwards `X-Forwarded-Proto: https`.
-
-Nginx example:
+The installer writes an HTTP configuration on port 80 only if Nginx is installed. Configure HTTPS before signing in over a public network. Use this proxy block within the TLS site.
 
 ```nginx
 location / {
@@ -233,12 +223,25 @@ pi resolution order: `PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `pi` o
 ├── public/
 │   ├── index.html
 │   ├── styles.css     design tokens, layout, light/dark themes
-│   └── js/            app, actions, api, chat, trace, rail, terminal, sidebar, overlays, extensions, markdown, doc-preview, icons, store, util, context, boot-error, theme-init
+│   └── js/            native ES modules including sidebar, history, chat, trace, rail and panels
+├── deploy/vps-setup.sh
+├── test/
+├── package-lock.json
 ├── package.json
 └── tsconfig.json
 ```
 
-The frontend uses native ES modules. Node runs the server directly with type stripping. Running the app requires no build or npm install. For type checking, run `npm ci` once to install the development dependencies, then `npm run check`.
+## Development and verification
+
+Run these commands from the repository root. Only type checking needs the development dependencies.
+
+```bash
+npm ci
+npm run check
+node --test test/*.test.js
+```
+
+Use `npm run dev` to restart on server source changes. Tests cover the workspace lifecycle, history restoration and demo message queues.
 
 ## Limitations
 

@@ -1,67 +1,69 @@
-# pi web 工作台
+# Metis · pi web 工作台
 
 [English](README.md) | **简体中文**
 
-面向 pi coding agent 的独立、零依赖本地 Web 界面。它在你的工作区中驱动 `pi --mode rpc`，把会话镜像成三栏工作台：左侧会话列表，中间对话与运行轨迹，右侧工具面板。
-
-这是一个完全自包含的项目——不需要 pi 源码树、不需要构建步骤、也没有任何 npm 依赖。它对 pi 的唯一要求是有一个可运行的安装（`~/.pi/agent/bin/pi-launcher.js` 或 `PATH` 上的 `pi`）。
-
-```
-┌─────────────┬───────────────────────────────┬──────────────┐
-│ pi [WORKSPACE│  会话标题 · 运行策略 · 后台任务  │ ✦ 开始        │
-│ + 新会话     │  对话 │ 轨迹 │ ···              │ 工作区文件     │
-│ 文件/技能/插件│  流式消息 · 工具卡片 · 用量       │ 新建终端       │
-│ 工作区 + 会话 │  输入框 · 模型 · 权限 · 发送      │ 会话信息/更多工具│
-│ 更多 · 连接  │  轮次 · 速率 · token · 缓存 · 上下文│ 多标签工具面板  │
-└─────────────┴───────────────────────────────┴──────────────┘
-```
+Metis 在浏览器里运行 pi 编程工作台。左侧管理工作区和会话，中间查看对话与运行轨迹，右侧预览文件、执行终端命令和查看用量。
 
 ## 快速开始
 
-前置条件：Node.js >= 22.19（直接通过类型擦除运行 TypeScript），以及已安装并登录的 pi。在希望 pi 工作的项目目录中启动服务：
+使用 Node.js 22.19 或更高版本。服务直接运行 TypeScript，无需构建或安装 npm 运行时依赖。
 
 ```bash
-# 在你想让 pi 工作的目录中执行
-node /path/to/pi-web/src/server.ts
-
-# 或在本仓库根目录执行（工作区默认为启动目录）
-npm start
+git clone https://github.com/UltraAIBrain/metis.git
+cd metis
+npm run demo
 ```
 
-打开终端里打印的链接。链接带有访问令牌（例如 `http://127.0.0.1:4321/?token=...`）；第一次访问会把它写入 HttpOnly cookie，然后跳转到去掉 token 的地址。服务会持续运行在当前终端中，按 `Ctrl+C` 会干净地关闭 pi。
+打开终端中 `open` 一行的完整链接。默认地址为 `http://127.0.0.1:4321`，首次访问会把链接中的令牌写入 HttpOnly Cookie，并从地址栏移除令牌。请勿分享登录链接。按 `Ctrl+C` 停止服务。
 
-首次启动使用当前目录（或 `PI_WEB_CWD`），默认打开空白会话。之后使用保存的工作区列表和启动设置。会话、模型、技能与凭据都沿用 pi 已知的配置——如果这台机器还没用过 pi，请先运行 `pi` 并执行 `/login`。
+**演示模式**使用脚本模拟 pi 回复，无需安装 pi 或配置模型。演示会话只保存在内存中，重启后重置。文件浏览和终端仍会访问本机真实的文件与 shell。
 
-没有 pi 可执行文件、没有凭据，或者只是想随便看看？运行脚本化的演示模式：
+### 连接本机 pi
 
-```bash
-node src/server.ts --demo
-# 或者：npm run demo
-```
+先在终端运行 `pi`，按需用 `/login` 登录，确认模型可用后退出。停止演示服务，在仓库根目录运行 `npm start`。工作台会启动 `pi --mode rpc`，使用已有的模型、技能和凭据。
 
-演示代理会发出与真实桥完全相同的 RPC 记录，所以所有视图都可以正常交互。
+首次启动默认使用启动目录，也可通过 `PI_WEB_CWD` 指定目录，或在目标项目中运行 `node /path/to/metis/src/server.ts`。之后按保存的工作区和启动设置打开。找不到 pi 时，可将 `PI_WEB_PI` 设为可执行文件或 CLI 脚本的完整路径。
 
-## 界面功能
+## 使用工作台
 
-**会话（左栏）** 用工作区旁的 + 新建会话，发送消息后才进入历史。工作区菜单支持设为默认、重命名和移除。移除会保留目录和会话文件，移除活动工作区会切换到其他可用目录，全部移除后显示添加页。可在设置中选择空白会话、恢复上次会话或启动时选择工作区。配置保存在 `~/.pi/agent/pi-web-workspaces.json`，演示模式使用独立的 `pi-web-demo-workspaces.json`。可用 `PI_WEB_WORKSPACES_FILE` 指定配置路径。
+### 工作区与历史
 
-**会话管理** 支持批量归档、移入回收站和清空已添加且可用的工作区历史（包括归档）。进行中的任务需先停止。8 秒内可撤销，之后仍可从回收站恢复。文件保留在原会话目录，后缀改为 `.jsonl.pi-trash-…`，不会自动清理。恢复时不会覆盖同名文件。移除工作区后重新添加原目录即可再次查看。归档、置顶和未读标记保存在当前浏览器。演示会话仅存于内存。
+- 点击左侧“工作区”旁的文件夹加号添加已有目录。在工作区的“…”菜单中可重命名、设为默认或移除。重命名只改显示名称，移除会保留磁盘上的目录和会话文件。
+- 点击工作区旁的 `+` 新建空白会话，发送首条消息后才进入历史。打开已有会话会切换活动工作区，文件浏览、搜索和新建终端随之切换。
+- 在“设置 → 启动时”选择“空白会话”“恢复上次会话”或“选择工作区”。恢复时优先使用上次可用的工作区。没有可用目录时会显示工作区选择页。
+- 从左下角“更多”打开“会话管理”“已归档”或“回收站”。归档、置顶和未读标记保存在当前浏览器。
 
-**活动工作区** — 在某个工作区新建会话，或打开它名下的会话，都会把该工作区设为活动工作区。真实 pi 模式下，新建会话会在新目录重启 pi 并恢复之前的模型与思考等级，打开已有会话则由 pi 在进程内切换到该会话的目录；侧栏用蓝色圆点标记活动工作区，文件浏览、工作区搜索和新建终端也会跟随活动工作区根目录。
+**清空历史会影响所有已添加且当前可用的工作区，包括归档会话。** 先停止正在运行的任务。移入回收站后可在 8 秒内撤销，之后仍可从回收站恢复。真实会话文件会在原目录改用 `.jsonl.pi-trash-…` 后缀，恢复时不会覆盖同名文件。
 
-**对话** — 流式助手输出、思考块、Markdown（标题、列表、表格、可复制的代码块），以及每次工具调用一张可折叠卡片，实时流式展示参数与输出。每轮底部显示时长、步骤、token 用量与时间戳；元信息行可展开查看模型 / 步骤 / token 明细。每条消息都可以复制、引用回输入框、跳转到轨迹，或查看原始 JSON。向上翻阅历史时快照刷新不会打断阅读位置，右下角的 ↓ 悬浮按钮可回到最新消息。
+### 对话与轨迹
 
-**轨迹** — 只追加的会话条目日志：输入 / 模型 / 工具 / 上下文四泳道刻度尺、带类型标签的条目行、搜索（输入时列表实时过滤且输入框保持焦点；被过滤掉的选中行会自动取消选中）、选中行的详情检查器（概述 / 参数 / 结果 / Schema / 计时），以及运行中的实时指标（时长、轮次、助手消息数、工具调用数）和随流式输出增长的实时行。
+- **对话**支持流式回复、Markdown、思考过程和可折叠的工具调用。可复制消息、引用到输入框或跳转到对应轨迹。向上翻阅后点击向下箭头回到最新消息。
+- **输入框**支持粘贴或拖入图片。输入 `@` 查找工作区文件，输入 `/` 选择指令或技能。可切换模型、思考等级和运行策略。任务运行中按 Enter 会将消息加入队列。
+- **轨迹**顶部显示时长、轮次、助手消息数和工具调用数。时间轴分为输入、模型、工具三行，点击色条可定位事件。配置、系统和上下文事件也会出现在下方列表中。搜索可过滤列表，点击条目查看详情或原始 JSON。
 
-**输入区** — 多行输入框，支持图片附件（粘贴或拖拽）、`@` 工作区文件补全（单独输入 `@` 会列出当前活动工作区的顶层条目，继续输入 `/` 路径层级时候选不会消失）、`/` 斜杠指令与技能、按 provider 分组的模型选择器与思考等级，以及运行策略切换（完全权限 / 计划模式 / 只读模式）。中文输入法组字期间按 Enter 只确认候选词，不会误选补全或发送消息。没有文字或附件时发送按钮保持禁用。运行中按 Enter 会把消息加入队列，发送按钮变为停止按钮；演示模式下的排队消息也会按顺序真正执行；切换会话时会清空未发送的草稿。
+### 右侧工具面板
 
-**右侧工具面板（多标签）** — 默认打开「开始」面板：居中的工作区标志和四张启动卡片——工作区文件（Ctrl+Shift+F）、新建终端、会话信息、更多工具。打开工具会在右栏创建标签——**文件浏览**、**终端**、**会话信息**——带激活下划线、独立关闭按钮和 `+` 添加/切换按钮。标签超出一行时两端会出现圆形左右滑动按钮（到边缘时对应按钮禁用），新打开或选中的标签会自动滚动到可见位置。切换标签时各自状态保持不变：
-
-- **文件浏览** — 文件夹树与工作区搜索的结合。绝对路径栏（点击复制）、刷新（保留已展开的文件夹）、上一级。文件夹带折叠箭头，单击行内展开 / 收起并懒加载子项，子级带缩进引导线；双击文件夹把它作为根目录打开。文件按类型显示彩色图标（JS/TS、JSON、HTML、Markdown、CSS、脚本、配置、图片等）。行悬停或键盘聚焦时右侧出现 `@` 按钮，用于插入 `@path` 引用。文件预览：点击文件会在独立的右栏标签中打开（标签标题为文件名，并沿用文件树同款彩色类型图标；每个文件一个标签，重复点击只聚焦已有标签），带有类型图标路径栏、大小/行数、刷新、带图标的复制路径 / 插入输入框操作和可滚动内容。常见文档格式会自动渲染：Markdown（标题、表格、代码块、链接）、JSON/JSONC（格式化与语法着色）、CSV/TSV 表格（最多显示 300 行 × 40 列）、HTML 使用禁用脚本的沙箱 iframe 预览、SVG 图片；可渲染格式带「渲染 / 源码」切换，普通文本和代码以带复制按钮的代码面板展示。加载与错误状态会显示对应状态图标，二进制或超大文件会在标签内给出明确的错误提示。搜索框基于缓存索引搜索整个工作区，并支持键盘操作：↑/↓ 选择结果，Enter 把 `@path` 插入输入框，Esc（或清空按钮）回到目录列表。`Ctrl+Shift+F` 打开该标签并聚焦搜索框。目录展开状态、搜索结果和文件预览标签都属于当前活动工作区，切换工作区时会自动重置。
+- **文件浏览**支持目录树和工作区搜索。单击文件夹展开，双击进入目录。搜索时用方向键选择，按 Enter 插入 `@路径`，按 Esc 返回目录列表。切换工作区会重置文件树、搜索和预览标签。
+- **文件预览**在独立标签打开最大 600 KiB 的文本文件。Markdown、JSON/JSONC、CSV/TSV、HTML 和 SVG 支持“源码”和“预览”切换。表格最多显示 300 行、40 列。点击“复制路径”复制绝对路径，点击“插入引用”将工作区相对路径以 `@路径` 形式加入输入框。
 - **终端** — 仿真实终端的交互面板，每个标签背后是一个持久 shell 会话。提示符（`cwd ❯`）内联在滚动历史中并实时跟随 shell 工作目录，`cd` / `pushd` 在命令之间保持生效。流式输出会解析 ANSI 颜色、回车覆盖（进度条）、退格与制表符。按键：↑/↓ 翻阅历史，Tab 补全 `PATH` 命令与工作区路径，`Ctrl+C` 中断正在运行的命令（杀掉 shell 进程树，下一条命令会在上次已知目录重新拉起 shell）或取消当前行，`Ctrl+L` 清屏，`Ctrl+A/E/U/K/W/D` 按 readline 习惯编辑当前行。命令运行期间仍可继续输入并 Enter 排队下一条；标签上显示运行中小圆点，工具栏状态显示队列数量。工具栏按钮可清屏和重启会话。尚未执行过命令的终端会在切换工作区时自动跟随到新工作区；已有历史的终端保留原 shell（可点击重启迁移）。
 - **会话信息** — token / 成本 / 上下文磁贴，消息与工具调用计数，缓存读/写统计，模型 / 思考等级 / 工作区 / 连接等环境信息，以及快捷操作（导出 HTML、压缩上下文、重命名、设置）。
 
-**其他** — 明暗主题（已保存的主题、界面字号和侧栏宽度会在首次绘制前生效）、界面字号（80–150%，本地持久化）、键盘焦点描边与减少动画偏好支持、`Ctrl+Shift+F` 文件搜索、`Ctrl+\`` 打开终端标签、`Ctrl+/` 聚焦输入框、`Ctrl+Alt+G` 重命名会话、`Ctrl+Alt+F` 分叉会话、`Ctrl+Alt+U` 切换未读标记、`Ctrl+Alt+A` 切换归档、会话导出 HTML（演示模式也会生成可下载的真实 HTML 文件）、上下文压缩、清空队列，以及基于 `get_commands` 的提示词模板/技能发现。深链接：`?rail=files|terminal|info` 直接打开对应标签，`?rail=none` 默认收起右栏。
+### 外观与快捷键
+
+在“设置”中切换浅色或深色主题。界面字号可选 80% 至 150%，默认 100% 对应旧版的 120%。主题、字号和侧栏宽度保存在浏览器中。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| <kbd>Ctrl+K</kbd> | 搜索当前会话 |
+| <kbd>Ctrl+/</kbd> | 聚焦输入框 |
+| <kbd>Ctrl+Shift+F</kbd> | 搜索工作区文件 |
+| <kbd>Ctrl+&#96;</kbd> | 打开终端 |
+| <kbd>Ctrl+Alt+G</kbd> | 重命名会话 |
+| <kbd>Ctrl+Alt+F</kbd> | 分叉会话 |
+| <kbd>Ctrl+Alt+U</kbd> | 切换未读标记 |
+| <kbd>Ctrl+Alt+A</kbd> | 归档或取消归档 |
+
+登录后可在地址末尾添加 `?rail=files`、`?rail=terminal` 或 `?rail=info` 打开指定工具，使用 `?rail=none` 收起右栏。
 
 扩展的 UI 对话框（`confirm`、`select`、`input`、`editor`）会在浏览器中弹出模态框，回答会回传给 pi；`notify` 显示为 toast，`setTitle` 更新页面标题，`set_editor_text` 替换输入框内容。`setStatus` 与 `setWidget` 会被接收但不会渲染。
 
@@ -95,7 +97,7 @@ SSE 事件：`snapshot`（完整状态）、`agent`（pi 会话原始事件）�
 | POST | `/api/preferences` | `{preferred}` / `{startup}` (blank / resume / choose) |
 | GET | `/api/history` | 历史列表，添加 `?trash=1` 查看回收站 |
 | POST | `/api/session/delete` | `{path}` / `{paths}` 移入回收站 |
-| POST | `/api/session/restore` | `{paths}` 恢复会话 |
+| POST | `/api/session/restore` | `{path}` / `{paths}` 恢复会话 |
 | POST | `/api/session/switch` | `{path}` — 必须位于会话目录内 |
 | POST | `/api/session/rename` | `{name}` |
 | GET | `/api/sessions?all=1` | 会话列表 |
@@ -105,7 +107,7 @@ SSE 事件：`snapshot`（完整状态）、`agent`（pi 会话原始事件）�
 | POST | `/api/demo/reset` | 重建演示代理（仅演示模式） |
 | GET | `/api/files?path=` | 列出工作区目录 |
 | GET | `/api/files/search?q=` | 基于缓存索引的路径搜索；返回 `{files, truncated}` |
-| GET | `/api/files/content?path=` | 文本预览（≤ 600 KB） |
+| GET | `/api/files/content?path=` | 文本预览（≤ 600 KiB） |
 | GET | `/api/fs/browse?path=` | 添加工作区文件夹选择器的目录列表：`{path, parent, home, roots, entries, truncated}`（默认主目录） |
 | POST | `/api/extension/respond` | `{id, value?}` / `{id, confirmed?}` / `{id, cancelled: true}` |
 | POST | `/api/terminal/session` | `{cwd?}` 创建持久终端会话 → `{id, cwd, shell}` |
@@ -141,43 +143,31 @@ pi 本身没有内置权限系统。Web 层增加了一套实用策略：
 - 浏览器没有鉴权 cookie 时会收到 `401` 和令牌输入页；API 客户端收到 `401` JSON。
 - 工作区路径、终端的初始工作目录与会话切换都会在 `realpath` 之后校验，防止符号链接逃逸；静态资源限制在 `public/` 内。终端启动后就像普通 shell 一样，可以 `cd` 到工作区之外。
 
-### 部署在云 VPS 上
+### 部署到 VPS
 
-**一键命令**（Debian/Ubuntu，已安装 Node.js >= 22.19）：
+在 Debian 或 Ubuntu 上准备 Git、curl、systemd、Node.js 22.19 以上版本及可用的 pi。确保服务账户能运行 pi 并读取自己的模型配置。默认服务启用 `ProtectHome=true`，请将依赖放在服务可访问的位置。
 
 ```bash
-git clone https://github.com/UltraAIBrain/metis.git /opt/pi-web && cd /opt/pi-web && sudo bash deploy/vps-setup.sh --domain pi.example.com
+git clone https://github.com/UltraAIBrain/metis.git
+cd metis
+sudo bash deploy/vps-setup.sh --domain pi.example.com --dry-run
+sudo bash deploy/vps-setup.sh --domain pi.example.com
 ```
 
-脚本会克隆/更新仓库、创建 `piweb` 系统用户与工作区、生成持久化令牌（`/etc/pi-web/token`，权限 `0600`）、写入加固后的 systemd 单元与 Nginx 反代配置、启用服务并检查 `/api/health`。重复执行只会拉取更新，不会重置令牌。可用 `--dry-run` 预览、`--no-nginx` 跳过 Nginx，或用 `--port`、`--workspace`、`--user`、`--token-file`、`--pi-bin` 覆盖默认值；仓库内也可运行 `npm run deploy:vps -- --domain ...`。
+替换示例域名。脚本在 `/opt/pi-web` 克隆或更新代码，创建 `piweb` 服务账户，写入 systemd 单元并检查 `/api/health`。重复执行会重写配置，保留已有的非空令牌文件。可用 `--pi-bin` 指定 pi 路径，或用 `--no-nginx` 跳过反向代理配置。
 
-建议只绑定回环地址，由 TLS 反向代理对外服务。systemd 示例（脚本生成的配置与之相同）：
+**检查令牌权限。** 脚本以 root 创建的目录和令牌默认可能只有 root 可读。如果服务账户无法读取，服务可能使用临时令牌。以下命令适用于默认账户和路径，重跑部署脚本后也需复查。
 
-```ini
-[Unit]
-Description=pi web workspace
-After=network.target
-
-[Service]
-Type=simple
-User=pi
-WorkingDirectory=/home/pi/metis
-Environment=HOST=127.0.0.1
-Environment=PORT=4321
-Environment=PI_WEB_CWD=/home/pi/work
-Environment=PI_WEB_ALLOWED_HOSTS=pi.example.com
-Environment=PI_WEB_TOKEN_FILE=/etc/pi-web/token
-ExecStart=/usr/bin/node src/server.ts
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
+```bash
+sudo chown root:piweb /etc/pi-web /etc/pi-web/token
+sudo chmod 750 /etc/pi-web
+sudo chmod 640 /etc/pi-web/token
+sudo -u piweb test -r /etc/pi-web/token
+sudo systemctl restart pi-web
+curl -fsS http://127.0.0.1:4321/api/health
 ```
 
-先创建一次令牌文件并收紧权限：`install -d -m 700 /etc/pi-web && umask 077 && printf '%s\n' 'your-long-random-token' > /etc/pi-web/token`，然后用 `https://pi.example.com/?token=...` 登录。代理转发 `X-Forwarded-Proto: https` 后，令牌会从 URL 中移除并写入 `Secure` HttpOnly cookie。
-
-Nginx 示例：
+脚本仅在已安装 Nginx 时写入 HTTP 配置，默认监听 80 端口。请先配置 HTTPS，再通过公网登录。以下是 TLS 站点内的反向代理片段。
 
 ```nginx
 location / {
@@ -233,12 +223,25 @@ pi 解析顺序：`PI_WEB_PI` → `~/.pi/agent/bin/pi-launcher.js` → `PATH` �
 ├── public/
 │   ├── index.html
 │   ├── styles.css     设计变量、布局、明暗主题
-│   └── js/            app、actions、api、chat、trace、rail、terminal、sidebar、overlays、extensions、markdown、doc-preview、icons、store、util、context、boot-error、theme-init
+│   └── js/            原生 ES 模块，包括 sidebar、history、chat、trace、rail、panels 等
+├── deploy/vps-setup.sh
+├── test/
+├── package-lock.json
 ├── package.json
 └── tsconfig.json
 ```
 
-前端使用原生 ES 模块，服务端通过 Node 的类型擦除直接运行 TypeScript。启动应用无需构建或安装依赖。开发时如需类型检查，首次执行 `npm ci` 安装开发依赖，然后运行 `npm run check`。
+## 开发与验证
+
+在仓库根目录执行以下命令。仅类型检查需要安装开发依赖。
+
+```bash
+npm ci
+npm run check
+node --test test/*.test.js
+```
+
+使用 `npm run dev` 启动监听模式，服务端源码变化时自动重启。测试覆盖工作区生命周期、历史恢复和演示消息队列。
 
 ## 已知限制
 
